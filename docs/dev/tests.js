@@ -14,7 +14,7 @@ import { buildDirectLink, parseDirectHash } from "../js/ui/direct-link.js";
 import { mediaLogLine } from "../js/ui/media-event.js";
 import { DECODE_QUEUE_CATCHUP_THRESHOLD, JitterBuffer, MAX_DECODE_QUEUE, clampCatchUpSpeedPercent, clampMaxJitterBufferMs } from "../js/core/jitter.js";
 import { CanvasRenderer, VideoReceiver } from "../js/core/video-rx.js";
-import { ENCODER_PRESETS } from "../js/core/video-tx.js";
+import { ENCODER_PRESETS, frameSource } from "../js/core/video-tx.js";
 import { avatarBg, avatarColors, avatarHue, balancePoint, pickEmoji, sliderCtl, snapVolumePct, wheelStepVolumePct, volumeWheel, VOLUME_MAX_PCT } from "../js/ui/dom.js";
 import * as G from "../js/ui/stage-geom.js";
 import { panPos, previewAllowed, autoWatchKeys, pickUpWatchKeys, shareTargets, inCallAfterConnect, pipPairs, shareLabel, peopleOf, numberIdentical } from "../js/ui/stage-state.js";
@@ -2452,11 +2452,33 @@ test("settings: a stored balanced or low_latency preset loads as quality, qualit
     localStorage.removeItem(key);
     eq(loadSettings().stream.preset, "quality", "the default");
     eq(loadSettings().emoji, "", "no emoji by default");
+    eq(loadSettings().bw, { mode: "per_stream", total: 12000, floor: 3000 }, "bandwidth defaults to per-stream");
+    localStorage.setItem(key, JSON.stringify({ bw: { mode: "absolute", total: 9000, floor: 3000 } }));
+    eq([loadSettings().bw.mode, loadSettings().bw.total], ["per_stream", 9000], "an old file with absolute (never chosen) is reset once");
+    localStorage.setItem(key, JSON.stringify({ bwDefault2: true, bw: { mode: "absolute", total: 9000, floor: 3000 } }));
+    eq(loadSettings().bw.mode, "absolute", "a choice made since then sticks");
+    localStorage.removeItem(key);
     localStorage.setItem(key, JSON.stringify({ emoji: " 🦊 " }));
     eq(loadSettings().emoji, "🦊", "the saved emoji");
   } finally {
     if (before == null) localStorage.removeItem(key);
     else localStorage.setItem(key, before);
+  }
+});
+test("video-tx: frameSource is the track processor where it exists, else the hidden <video> (iPhone), else null", () => {
+  const had = Object.getOwnPropertyDescriptor(window, "MediaStreamTrackProcessor");
+  const rvfc = HTMLVideoElement.prototype.requestVideoFrameCallback;
+  try {
+    if (!had) window.MediaStreamTrackProcessor = class {};
+    eq(frameSource(), "processor", "the processor wins when present");
+    delete window.MediaStreamTrackProcessor;
+    eq(frameSource(), typeof rvfc === "function" ? "element" : null, "no processor: the element path");
+    delete HTMLVideoElement.prototype.requestVideoFrameCallback;
+    eq(frameSource(), null, "neither");
+  } finally {
+    if (rvfc) HTMLVideoElement.prototype.requestVideoFrameCallback = rvfc;
+    delete window.MediaStreamTrackProcessor;
+    if (had) Object.defineProperty(window, "MediaStreamTrackProcessor", had);
   }
 });
 test("i18n: every stage string has an English and a German text and the same placeholders", () => {
