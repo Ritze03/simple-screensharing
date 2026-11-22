@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { track } from "./reap.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -166,7 +167,8 @@ export async function launchBrowser({ url = "about:blank", headed = false, flags
   if (headed && !process.env.SSS_GUI_LOCKED) throw new Error("headed Chromium runs only inside the headless sway rig: client/scripts/hs-rig.sh run -- env SSS_GUI_LOCKED=1 HEADED=1 node ... (see docs/dev/README.md)");
   const dir = userDataDir || mkdtempSync(join(tmpdir(), "sss-cdp-"));
   const args = [...BASE_FLAGS, ...(headed ? [] : ["--headless=new"]), "--remote-debugging-port=0", `--user-data-dir=${dir}`, ...flags, "about:blank"];
-  const proc = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const proc = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], detached: true });
+  const reap = track(proc, userDataDir ? null : dir); // every exit path kills it and removes the profile (reap.mjs)
   const netLines = [];
   let buf = "";
   proc.stderr.on("data", (d) => {
@@ -180,6 +182,7 @@ export async function launchBrowser({ url = "about:blank", headed = false, flags
   });
   const portFile = join(dir, "DevToolsActivePort");
   for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(50);
+  if (!existsSync(portFile)) reap();
   if (!existsSync(portFile)) throw new Error(`Chromium did not start:\n${netLines.slice(-10).join("\n")}`);
   const [port, path] = readFileSync(portFile, "utf8").trim().split("\n");
   const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
@@ -245,15 +248,7 @@ export async function launchBrowser({ url = "about:blank", headed = false, flags
       try {
         ws.close();
       } catch {}
-      try {
-        proc.kill("SIGKILL");
-      } catch {}
-      if (!userDataDir) {
-        await sleep(200);
-        try {
-          rmSync(dir, { recursive: true, force: true });
-        } catch {}
-      }
+      reap();
     },
   };
 }

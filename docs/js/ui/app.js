@@ -426,7 +426,13 @@ function pickUpRoom(r) {
 /** Hang up: leave the call, stay connected, at once and never with a confirm (cheap to undo: pick up again). */
 function hangUpRoom(r) {
   S.menu = null;
+  const was = r.inCall;
   hangUp(r);
+  if (was) {
+    // The header still says Connected and the bar only swaps two buttons, so say that the call ended. Any older toast (the join's "Connected to ...") goes first.
+    S.toasts = [];
+    toast(t("ui.toast.left_call", { room: r.name }), "call_end");
+  }
   render();
 }
 /** Disconnect a room: the confirm modal when something would be lost (an outgoing share or a live watch, native rule), else at once. */
