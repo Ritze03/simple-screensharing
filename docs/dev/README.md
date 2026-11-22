@@ -21,7 +21,7 @@ under `/<repo>/` (as GitHub Pages does) works: `dev/headless.mjs` serves it unde
 | `decbench.html` + `decbench.js`, `xbench.mjs` | decoder/render bench for one browser: Chromium encodes synthetic frames, the browser under test decodes them back-to-back (`--mode decode`), measures the cost of putting a frame on screen (`--mode draw`: 2D vs WebGL vs ImageBitmap) or feeds them at a fixed fps through the real `VideoReceiver` + `CanvasRenderer` (`--mode pipeline`: decoded/drawn fps, backstop drops). Needs no relay. Added for task #67 |
 | `relay.sh` | start/restart/stop a throwaway relay in tmux and print its certificate hash |
 | `pagelog.js` | page -> runner reporting (`/log`, `/result`, `/kv`) |
-| `cdp.mjs`, `e2e-lib.mjs`, `e2e/`, `motion.html` | drive the REAL site UI and the native app end to end (see "End to end") |
+| `cdp.mjs`, `e2e-lib.mjs`, `reap.mjs`, `e2e/`, `motion.html` | drive the REAL site UI and the native app end to end (see "End to end") |
 
 ## Running
 
@@ -94,6 +94,8 @@ the rig" below). `motion.html` is full-window moving content for portal captures
 shares). Needs: `E2E_OUT` (scratch dir, default `/tmp/sss-e2e`, keep it small), `NATIVE_BIN`, `RELAY_BIN`/`RELAY_DIR`. The browser-only
 runs (`sharer.mjs`, `viewer.mjs`, `full-room.mjs`, `links.mjs`, `ui-reconnect.mjs`, `browser-to-browser.mjs`) use headless Chromium and
 are unaffected.
+
+**No browser is left behind (row 221):** `reap.mjs` registers every Chromium that `cdp.mjs` (`launchBrowser`) and `headless.mjs` (`launchChromium`) start; they run `detached` (own process group). A normal exit, a failed check, a thrown timeout, an uncaught exception, an unhandled rejection, SIGINT, SIGTERM and SIGHUP all kill the whole group (renderers too) and delete the throwaway `sss-cdp-*` profile dir under `$TMPDIR`. Only a SIGKILL of node itself cannot be caught. *Why:* scripts that timed out left headless Chromiums re-parented to systemd. Check with `pgrep -af 'user-data-dir=.*sss-cdp-'`. `browser-to-browser.mjs` now takes `<relay host:port> <certhash>` like the other runs (it had `127.0.0.1:14433` hardcoded) and writes its screenshots to `E2E_OUT`.
 
 ### No audio on the host (2026-11-04)
 

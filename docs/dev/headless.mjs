@@ -19,6 +19,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { track } from "./reap.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DOCS = resolve(HERE, "..");
@@ -168,7 +169,8 @@ function launchChromiumBin(url, { flags = [], userDataDir, bin = "/usr/bin/chrom
     throw new Error("HEADED=1 runs only inside the headless sway rig: client/scripts/hs-rig.sh run -- env SSS_GUI_LOCKED=1 HEADED=1 node ... (see the testing notes)");
   }
   const base = process.env.HEADED ? DEFAULT_FLAGS.filter((f) => !f.startsWith("--headless")) : DEFAULT_FLAGS;
-  const proc = spawn(bin, [...base, `--user-data-dir=${dir}`, ...flags, url], { stdio: ["ignore", "ignore", "pipe"] });
+  const proc = spawn(bin, [...base, `--user-data-dir=${dir}`, ...flags, url], { stdio: ["ignore", "ignore", "pipe"], detached: true });
+  const reap = track(proc, userDataDir ? null : dir); // every exit path kills it and removes the profile (reap.mjs)
   let stderr = "";
   proc.stderr.on("data", (d) => (stderr += d));
   return {
@@ -176,16 +178,7 @@ function launchChromiumBin(url, { flags = [], userDataDir, bin = "/usr/bin/chrom
     get stderr() {
       return stderr;
     },
-    kill() {
-      try {
-        proc.kill("SIGKILL");
-      } catch {}
-      if (!userDataDir) {
-        try {
-          rmSync(dir, { recursive: true, force: true });
-        } catch {}
-      }
-    },
+    kill: reap,
   };
 }
 
