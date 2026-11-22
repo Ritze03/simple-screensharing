@@ -2452,6 +2452,12 @@ test("settings: a stored balanced or low_latency preset loads as quality, qualit
     localStorage.removeItem(key);
     eq(loadSettings().stream.preset, "quality", "the default");
     eq(loadSettings().emoji, "", "no emoji by default");
+    eq(loadSettings().bw, { mode: "per_stream", total: 12000, floor: 3000 }, "bandwidth defaults to per-stream");
+    localStorage.setItem(key, JSON.stringify({ bw: { mode: "absolute", total: 9000, floor: 3000 } }));
+    eq([loadSettings().bw.mode, loadSettings().bw.total], ["per_stream", 9000], "an old file with absolute (never chosen) is reset once");
+    localStorage.setItem(key, JSON.stringify({ bwDefault2: true, bw: { mode: "absolute", total: 9000, floor: 3000 } }));
+    eq(loadSettings().bw.mode, "absolute", "a choice made since then sticks");
+    localStorage.removeItem(key);
     localStorage.setItem(key, JSON.stringify({ emoji: " 🦊 " }));
     eq(loadSettings().emoji, "🦊", "the saved emoji");
   } finally {

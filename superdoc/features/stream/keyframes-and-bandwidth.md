@@ -203,6 +203,8 @@ values. Switching back to Per-Stream re-applies each destination's own rate
 rates are **not** persisted across launches (nothing about active streams is); the mode and
 the Absolute total/floor are.
 
+The browser client (`docs/js/ui/store.js` `loadSettings`) defaults to Per-Stream Maximum too, on every device. `Why:` in Absolute mode the budget splits the bitrate, so a stream's bitrate cannot be set freely; phone users in particular must be able to just set a bitrate. The settings file is saved whole, so older files held `absolute` for people who never opened the card; a one-time marker (`bwDefault2`) resets those to per-stream, and a later deliberate Absolute choice sticks.
+
 ### The allocator wiring
 
 Once per frame, `App::apply_bandwidth_allocation`:
