@@ -308,6 +308,28 @@ function positionCard(win) {
   tip.style.top = Math.max(8, r.top - tip.offsetHeight - 12) + "px";
 }
 
+/** Render now, or (for a finger's pointerdown, `deferRender`) once the tap is over. Why: a render replaces every element, and a pressed element that is replaced
+ *  between pointerdown and pointerup loses its click (a mouse click is lost for sure; WebKit touch is not proven to deliver it). The state (`S.card`, `vpop`) is
+ *  already changed, so only the DOM catches up late: on the tap's click (after its handler ran), on pointercancel, or after 600 ms for a press that makes no click. */
+let deferRender = null; // the window of the finger's pointerdown being handled, else null
+let tapRenderArmed = false;
+function rerender() {
+  if (!deferRender) return A.render();
+  if (tapRenderArmed) return;
+  tapRenderArmed = true;
+  const win = deferRender;
+  const go = () => {
+    if (!tapRenderArmed) return;
+    tapRenderArmed = false;
+    clearTimeout(timer);
+    for (const ev of ["click", "pointercancel"]) win.removeEventListener(ev, onEnd, true);
+    A.render();
+  };
+  const onEnd = () => setTimeout(go, 0); // after the click's own handlers, which render on their own
+  const timer = setTimeout(go, 600);
+  for (const ev of ["click", "pointercancel"]) win.addEventListener(ev, onEnd, true);
+}
+
 /** Pointer geometry for the hover card (native `card_keeps`): opens on a person's cell; stays while the pointer is on the card, the avatar or the gap straight above it. */
 function cardPointer(e, host) {
   if (drag) return;
@@ -321,13 +343,13 @@ function cardPointer(e, host) {
     if (keeps && !(over && over.dataset.person !== S.card.person)) return;
     if (!over || over.dataset.person !== S.card.person) {
       S.card = null;
-      if (!over) return A.render();
+      if (!over) return rerender();
     }
   }
   if (over && !S.card && !(chromeOn && !chromeShown)) {
     const stg = over.closest(".stg");
     S.card = { person: over.dataset.person, view: stg ? stg.dataset.view : null, hostId: host.id };
-    A.render();
+    rerender();
   }
 }
 
@@ -676,8 +698,13 @@ export function bindWindow(win, hostId) {
   win.addEventListener("pointerdown", (e) => {
     lastTouch = e.pointerType !== "mouse";
     if (e.pointerType === "mouse") return;
-    cardPointer(e, host);
-    vpopPointer(e, host);
+    deferRender = win;
+    try {
+      cardPointer(e, host);
+      vpopPointer(e, host);
+    } finally {
+      deferRender = null;
+    }
   }, true);
   win.addEventListener("pointercancel", up);
   win.addEventListener("pointerdown", () => S.stage.fullscreen && hostId === "main" && chromeSync(true), true);
@@ -748,6 +775,6 @@ export function overlays(hostId) {
 function vpopPointer(e) {
   if (vpop && !(e.target.closest && e.target.closest(".vpop, .viewers"))) {
     vpop = null;
-    A.render();
+    rerender();
   }
 }

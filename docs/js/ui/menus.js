@@ -221,11 +221,11 @@ function roomMenu() {
     menuItem({ icon: "open_in_browser", label: t("ui.room.copy_direct"), disabled: !joined, title: joined ? null : t("ui.room.copy_invite_offline_tip"), onclick: done(() => A.copyDirectLink(r)) }),
     // A connected room: "Pick up" or "Leave call" (the bar's green / red button), and Disconnect (native `room_menu`).
     ...(joined ? [r.inCall
-      ? menuItem({ icon: "call_end", label: t("ui.bar.hang_up_item"), onclick: done(() => A.hangUpRoom(r)) })
+      ? menuItem({ icon: "call_end", label: t("ui.bar.hang_up_item"), onclick: done(() => { S.drawer = false; A.hangUpRoom(r); }) }) // the phone drawer closes, so the result is in view
       : menuItem({ icon: "call", label: t("ui.bar.pick_up_item"), cls: "primary", onclick: done(() => A.pickUpRoom(r)) })] : []),
     r.state === "disconnected"
       ? menuItem({ icon: "login", label: t("ui.room.connect"), onclick: done(() => connectRoom(r)) })
-      : menuItem({ icon: "logout", label: t("ui.bar.disconnect_item"), onclick: done(() => A.leaveRoom(r)) }),
+      : menuItem({ icon: "logout", label: t("ui.bar.disconnect_item"), onclick: done(() => { S.drawer = false; A.leaveRoom(r); }) }),
     sep(),
     menuItem({ icon: "delete", label: t("ui.room.forget"), sub: t("ui.popup.forget_sub"), cls: "danger", onclick: done(() => A.openModal({ kind: "forget", room: r.id })) }),
   ];

@@ -268,6 +268,7 @@ const en = {
   "ui.toast.watch_failed": "Could not watch: %{error}",
   "ui.toast.popout_failed": "Could not pop out: %{error}",
   "ui.toast.left": "Left %{room}",
+  "ui.toast.left_call": "Left the call. Still connected to %{room}.",
   "ui.toast.forgot": "Forgot %{room}",
 
   // stage (task I6): the native strings, same key and text
@@ -700,6 +701,7 @@ const de = {
   "ui.toast.watch_failed": "Ansehen fehlgeschlagen: %{error}",
   "ui.toast.popout_failed": "Auslagern fehlgeschlagen: %{error}",
   "ui.toast.left": "%{room} verlassen",
+  "ui.toast.left_call": "Anruf verlassen. Du bist weiterhin mit %{room} verbunden.",
   "ui.toast.forgot": "%{room} vergessen",
 
   // stage (task I6): the native strings, same key and text

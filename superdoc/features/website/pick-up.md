@@ -21,7 +21,7 @@ whole stage code already reads `state`.
   audio-only) is watched; off, they stay listed with Watch buttons.
 - **`hangUp(r)`** (the red button in the call / Room menu "Leave call"): `inCall = false`, `resume` cleared, `capture.js:stopDestsInRoom` (shares into this room only; a capture that also feeds
   another room keeps running; a staged, not yet live share here is discarded and its setup modal closes), every watch and listen stopped (`unwatchStream`, which unsubscribes). The room stays
-  connected. `app.js:hangUpRoom` hangs up at once, never with a confirm (row 207: cheap to undo, same as native and the `--ctl hangup` hotkey); only Disconnect (`leaveRoom`) asks.
+  connected. `app.js:hangUpRoom` hangs up at once, never with a confirm (row 207: cheap to undo, same as native and the `--ctl hangup` hotkey); only Disconnect (`leaveRoom`) asks. It also shows the toast `ui.toast.left_call` ("Left the call. Still connected to <room>.", de "Anruf verlassen. Du bist weiterhin mit <room> verbunden."), clearing older toasts first (row 221): the header still says Connected and the bar only swaps two buttons, so on a phone nothing else says the call ended (the user took the first tap for a leave that did not work). Default pending the user's choice between "keep two steps but make them visible" and "one tap disconnects on phones"; the two-step behaviour itself is unchanged, and the Room menu's Leave call / Disconnect close the phone drawer.
 - **Disconnect**: `app.js:leaveRoom` (unchanged flow, strings now say "Disconnect"): Room menu item, and the red button while not in the call (no confirm: nothing to lose).
 
 ## What is gated (every "may watch / share / hear" reads `inCall`)
