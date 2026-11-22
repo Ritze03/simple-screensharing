@@ -9,6 +9,9 @@ All notable user-facing changes, newest first. Categories:
 
 ## 2026-11-22
 
+### Added
+- **Webcam on iPhone**: the website can now share the camera of an iPhone.
+
 ### Fixed
 - **Website bitrate**: the website now starts with a bitrate per stream, like the app, so
   the bitrate is easy to set, also on a phone.

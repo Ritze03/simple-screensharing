@@ -113,6 +113,14 @@ export class MediaClock {
 
 const AV1_TD = Uint8Array.of(0x12, 0x00);
 
+/** Can this browser read frames from a MediaStreamTrack at all? `MediaStreamTrackProcessor` on the main thread (Chromium), else a hidden <video>
+ *  (`requestVideoFrameCallback` + `new VideoFrame(video)`; WebKit/iOS, which has the processor only in workers). `null` = neither. */
+export function frameSource() {
+  if (typeof MediaStreamTrackProcessor !== "undefined") return "processor";
+  if (typeof document !== "undefined" && typeof VideoFrame !== "undefined" && typeof HTMLVideoElement !== "undefined" && "requestVideoFrameCallback" in HTMLVideoElement.prototype) return "element";
+  return null;
+}
+
 export class VideoSender {
   /**
    * @param {object} o
@@ -143,9 +151,13 @@ export class VideoSender {
     this.lastFrame = null; // newest captured frame, kept open so a static source can still be re-encoded as a keyframe
     this.lastFrameAt = -Infinity;
     this.keepaliveTimer = null;
+    this.video = null; // element frame source
+    this.vfcHandle = null;
+    this.onVisible = null;
+    this.lastCaptureTs = 0;
     this.stats = {
       captured: 0, encoded: 0, keepaliveKeyframes: 0, skippedIdle: 0, skippedRate: 0, droppedBackpressure: 0, keyframes: 0,
-      bytes: 0, keyframesWithoutParams: 0, reconfigures: 0, codecString: null, av1TdAdded: 0, av1SeqHdrAdded: 0,
+      bytes: 0, keyframesWithoutParams: 0, reconfigures: 0, codecString: null, frameSource: "processor", av1TdAdded: 0, av1SeqHdrAdded: 0,
     };
     this.encTimes = [];
     this.byteTimes = [];
@@ -167,10 +179,84 @@ export class VideoSender {
     this.width = s.width || 1920;
     this.height = s.height || 1080;
     await this.#configure(this.width, this.height);
-    const processor = new MediaStreamTrackProcessor({ track: this.track });
-    this.reader = processor.readable.getReader();
-    this.#pump();
+    if (frameSource() === "processor") {
+      const processor = new MediaStreamTrackProcessor({ track: this.track });
+      this.reader = processor.readable.getReader();
+      this.#pump();
+    } else {
+      await this.#startElement();
+    }
     this.keepaliveTimer = setInterval(() => this.#keepalive(), 100);
+  }
+
+  // Frame source without MediaStreamTrackProcessor: a hidden muted playsinline <video> plays the track, requestVideoFrameCallback fires per new
+  // frame and `new VideoFrame(video)` copies it. One frame at a time (the next callback is armed after the previous frame was handled, which also
+  // serialises an encoder reconfigure). In a hidden page the callbacks stop: the keepalive then keeps re-sending the last picture as keyframes, and
+  // the callbacks resume on their own when frames flow again (visibilitychange only nudges a paused element to play).
+  async #startElement() {
+    if (frameSource() !== "element") throw new Error("this browser cannot read frames from a camera track (no MediaStreamTrackProcessor, no requestVideoFrameCallback)");
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute("playsinline", "");
+    v.dataset.frameSource = "1";
+    v.style.cssText = "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none";
+    v.srcObject = new MediaStream([this.track]);
+    document.body.appendChild(v);
+    this.video = v;
+    this.onVisible = () => {
+      if (!document.hidden && this.video) this.video.play().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", this.onVisible);
+    try {
+      await v.play();
+    } catch (e) {
+      this.#stopElement();
+      throw e;
+    }
+    this.stats.frameSource = "element";
+    this.#armElement();
+  }
+
+  #armElement() {
+    const v = this.video;
+    if (this.stopped || !v) return;
+    this.vfcHandle = v.requestVideoFrameCallback(async () => {
+      this.vfcHandle = null;
+      if (this.stopped) return;
+      let frame = null;
+      try {
+        let ts = Math.round(performance.now() * 1000);
+        if (ts <= this.lastCaptureTs) ts = this.lastCaptureTs + 1;
+        this.lastCaptureTs = ts;
+        frame = new VideoFrame(v, { timestamp: ts });
+      } catch {} // no picture yet / element not ready: wait for the next callback
+      if (frame) {
+        try {
+          await this.#handleFrame(frame);
+        } catch (e) {
+          if (!this.stopped) this.onError(e);
+        }
+      }
+      this.#armElement();
+    });
+  }
+
+  #stopElement() {
+    const v = this.video;
+    this.video = null;
+    if (this.onVisible) document.removeEventListener("visibilitychange", this.onVisible);
+    this.onVisible = null;
+    if (!v) return;
+    try {
+      if (this.vfcHandle != null) v.cancelVideoFrameCallback(this.vfcHandle);
+    } catch {}
+    this.vfcHandle = null;
+    try {
+      v.pause();
+      v.srcObject = null;
+      v.remove();
+    } catch {}
   }
 
   // Screen capture is damage-driven: a static screen delivers NO frames, so a keyframe requested for a new viewer (or the
@@ -200,21 +286,26 @@ export class VideoSender {
 
   async #configure(width, height) {
     let chosen = null;
-    for (const cand of encoderCandidates(this.codec, { width, height, fps: this.fps })) {
-      const cfg = {
-        ...cand, width, height, framerate: this.fps, bitrate: Math.round(this.bitrateKbps * 1000),
-        bitrateMode: "variable", latencyMode: this.latencyMode, hardwareAcceleration: this.hardwareAcceleration,
-      };
-      let r;
-      try {
-        r = await VideoEncoder.isConfigSupported(cfg);
-      } catch {
-        continue;
+    // First every candidate with the variable bitrate mode; only if none is supported, once more without it (an engine that does not know the
+    // option, WebKit is the suspect, would otherwise report "cannot encode" for a codec it can encode). Desktop Chromium never gets to the second pass.
+    for (const withMode of [true, false]) {
+      for (const cand of encoderCandidates(this.codec, { width, height, fps: this.fps })) {
+        const cfg = {
+          ...cand, width, height, framerate: this.fps, bitrate: Math.round(this.bitrateKbps * 1000),
+          ...(withMode ? { bitrateMode: "variable" } : {}), latencyMode: this.latencyMode, hardwareAcceleration: this.hardwareAcceleration,
+        };
+        let r;
+        try {
+          r = await VideoEncoder.isConfigSupported(cfg);
+        } catch {
+          continue;
+        }
+        if (r.supported) {
+          chosen = r.config ? { ...cfg, ...r.config } : cfg;
+          break;
+        }
       }
-      if (r.supported) {
-        chosen = r.config ? { ...cfg, ...r.config } : cfg;
-        break;
-      }
+      if (chosen) break;
     }
     if (!chosen) throw new Error(`this browser cannot encode ${this.codec.toUpperCase()} at ${width}x${height}@${this.fps}`);
     if (this.encoder && this.encoder.state !== "closed") {
@@ -280,7 +371,6 @@ export class VideoSender {
   }
 
   async #pump() {
-    const minGapUs = (1e6 / this.fps) * 0.75; // never encode meaningfully faster than requested
     try {
       for (;;) {
         const { value: frame, done } = await this.reader.read();
@@ -288,53 +378,59 @@ export class VideoSender {
           if (frame) frame.close();
           break;
         }
-        this.stats.captured++;
-        // Keep the newest frame open (released when the next one arrives) for #keepalive.
-        if (this.lastFrame) this.lastFrame.close();
-        this.lastFrame = frame;
-        this.lastFrameAt = this.now();
-        try {
-          if (this.onCapturedFrame) this.onCapturedFrame(frame);
-          const active = this.isActive();
-          if (!active) {
-            this.wasActive = false;
-            this.stats.skippedIdle++;
-            continue;
-          }
-          if (!this.wasActive) {
-            this.wasActive = true;
-            this.wantKeyframe = true; // resuming from idle: viewers need an IDR
-          }
-          if (frame.timestamp - this.lastEncodedTs < minGapUs) {
-            this.stats.skippedRate++;
-            continue;
-          }
-          const w = frame.displayWidth;
-          const h = frame.displayHeight;
-          if ((w !== this.width || h !== this.height) && w > 0 && h > 0) {
-            this.stats.reconfigures++;
-            await this.#configure(w, h);
-          }
-          const enc = this.encoder;
-          if (!enc || enc.state !== "configured") continue;
-          if (enc.encodeQueueSize > this.maxEncodeQueue || this.isBackedUp()) {
-            // Encoder can't keep up (or the sender is spreading a big frame out): drop this INPUT frame. Nothing was encoded, so no reference chain is broken
-            // (a keyframe is only needed when an already-encoded frame is lost, see RoomClient#sendMedia).
-            this.stats.droppedBackpressure++;
-            continue;
-          }
-          const t = this.now();
-          const key = this.wantKeyframe || t - this.lastKeyframeAt >= this.gopMs;
-          this.wantKeyframe = false;
-          this.lastEncodedTs = frame.timestamp;
-          enc.encode(frame, key ? { keyFrame: true } : undefined);
-        } finally {
-          // `frame` stays open as lastFrame; it is closed when superseded (or on stop)
-        }
+        await this.#handleFrame(frame);
       }
     } catch (e) {
       if (!this.stopped) this.onError(e);
     }
+  }
+
+  // One captured frame (from either source). Takes ownership of `frame`: it stays open as lastFrame and is closed when superseded or on stop.
+  async #handleFrame(frame) {
+    if (this.stopped) {
+      frame.close();
+      return;
+    }
+    const minGapUs = (1e6 / this.fps) * 0.75; // never encode meaningfully faster than requested
+    this.stats.captured++;
+    // Keep the newest frame open (released when the next one arrives) for #keepalive.
+    if (this.lastFrame) this.lastFrame.close();
+    this.lastFrame = frame;
+    this.lastFrameAt = this.now();
+    if (this.onCapturedFrame) this.onCapturedFrame(frame);
+    const active = this.isActive();
+    if (!active) {
+      this.wasActive = false;
+      this.stats.skippedIdle++;
+      return;
+    }
+    if (!this.wasActive) {
+      this.wasActive = true;
+      this.wantKeyframe = true; // resuming from idle: viewers need an IDR
+    }
+    if (frame.timestamp - this.lastEncodedTs < minGapUs) {
+      this.stats.skippedRate++;
+      return;
+    }
+    const w = frame.displayWidth;
+    const h = frame.displayHeight;
+    if ((w !== this.width || h !== this.height) && w > 0 && h > 0) {
+      this.stats.reconfigures++;
+      await this.#configure(w, h);
+    }
+    const enc = this.encoder;
+    if (!enc || enc.state !== "configured") return;
+    if (enc.encodeQueueSize > this.maxEncodeQueue || this.isBackedUp()) {
+      // Encoder can't keep up (or the sender is spreading a big frame out): drop this INPUT frame. Nothing was encoded, so no reference chain is broken
+      // (a keyframe is only needed when an already-encoded frame is lost, see RoomClient#sendMedia).
+      this.stats.droppedBackpressure++;
+      return;
+    }
+    const t = this.now();
+    const key = this.wantKeyframe || t - this.lastKeyframeAt >= this.gopMs;
+    this.wantKeyframe = false;
+    this.lastEncodedTs = frame.timestamp;
+    enc.encode(frame, key ? { keyFrame: true } : undefined);
   }
 
   setBitrate(kbps) {
@@ -365,6 +461,7 @@ export class VideoSender {
     try {
       this.reader && this.reader.cancel();
     } catch {}
+    this.#stopElement();
     try {
       if (this.encoder && this.encoder.state !== "closed") this.encoder.close();
     } catch {}

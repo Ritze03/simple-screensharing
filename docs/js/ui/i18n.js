@@ -244,7 +244,8 @@ const en = {
   "ui.err.browser_unsupported": "This browser can't join rooms: it needs WebTransport and WebCodecs over https. Use a current Chrome, Edge or another Chromium-based browser.",
   "ui.err.no_screen_share": "This browser can't share a screen (phones can't). You can still watch, and share your webcam.",
   "ui.err.missing": "Missing in this browser: %{list}.",
-  "ui.err.cannot_share": "This browser can't share its screen here (needs WebCodecs encoding, MediaStreamTrackProcessor and getDisplayMedia).",
+  "ui.err.cannot_cam": "This browser can't share a camera here (needs a camera, WebCodecs encoding and https).",
+  "ui.err.cannot_share": "This browser can't share its screen here (needs WebCodecs encoding and getDisplayMedia).",
   "ui.err.no_popout": "This browser has neither Picture-in-Picture windows nor fullscreen.",
 
   "ui.toast.connected": "Connected to %{room}",
@@ -675,7 +676,8 @@ const de = {
   "ui.err.browser_unsupported": "Dieser Browser kann keinen Räumen beitreten: er braucht WebTransport und WebCodecs über https. Nutze ein aktuelles Chrome, Edge oder einen anderen Chromium-Browser.",
   "ui.err.no_screen_share": "Dieser Browser kann keinen Bildschirm teilen (Handys können das nicht). Zuschauen und die Webcam teilen geht trotzdem.",
   "ui.err.missing": "In diesem Browser fehlt: %{list}.",
-  "ui.err.cannot_share": "Dieser Browser kann hier keinen Bildschirm teilen (braucht WebCodecs-Kodierung, MediaStreamTrackProcessor und getDisplayMedia).",
+  "ui.err.cannot_cam": "Dieser Browser kann hier keine Kamera teilen (braucht eine Kamera, WebCodecs-Kodierung und https).",
+  "ui.err.cannot_share": "Dieser Browser kann hier keinen Bildschirm teilen (braucht WebCodecs-Kodierung und getDisplayMedia).",
   "ui.err.no_popout": "Dieser Browser hat weder Bild-im-Bild-Fenster noch Vollbild.",
 
   "ui.toast.connected": "Mit %{room} verbunden",

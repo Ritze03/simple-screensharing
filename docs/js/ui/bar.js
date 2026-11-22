@@ -83,11 +83,11 @@ export function renderBar(view, host, { fullscreen = false } = {}) {
   // acts on (from another room it MOVES); the next click stops it. The arrow only offers the cameras and "All webcam settings...".
   const wc = shareRoom ? webcamInRoom(shareRoom.id) : null;
   const wcElsewhere = !wc && !!webcamCap();
-  const canCam = camSupported() && caps.webCodecsEncode && caps.trackProcessor && caps.canWatch && joined;
+  const canCam = camSupported() && caps.canShareStream && joined;
   if (canCam && !camsRequested()) setTimeout(refreshCameras, 0);
   const camName = (camChoice() && camChoice().name) || "";
   const noCam = !wc && !cameras().length;
-  const camTitle = !camSupported() ? t("ui.err.cannot_share") : wc ? t("ui.bar.stop_webcam_tip", { camera: camName }) : noCam ? (!camsRequested() || camsListing() ? t("ui.bar.webcam_looking") : t("ui.bar.webcam_none")) : wcElsewhere ? t("ui.bar.move_webcam_tip", { camera: camName }) : t("ui.bar.share_webcam_tip", { camera: camName });
+  const camTitle = !camSupported() || !caps.canShareStream ? t("ui.err.cannot_cam") : wc ? t("ui.bar.stop_webcam_tip", { camera: camName }) : noCam ? (!camsRequested() || camsListing() ? t("ui.bar.webcam_looking") : t("ui.bar.webcam_none")) : wcElsewhere ? t("ui.bar.move_webcam_tip", { camera: camName }) : t("ui.bar.share_webcam_tip", { camera: camName });
   const camBtn = !r && !wc ? null : split({
     main: {
       id: "btn-webcam", title: camTitle, icon: wc ? "videocam" : "videocam_off",

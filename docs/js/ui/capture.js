@@ -268,13 +268,20 @@ async function startDest(c, room, cfg, { state = "starting" } = {}) {
   if (!prev) c.dests.set(room.id, d);
   invalidate();
   const kbps = allocated(d);
-  try {
-    d.share = await room.client.startShare({
-      stream: new MediaStream(clones), audio: !!c.audio, codec: cfg.codec, fps: cfg.fps, bitrateKbps: kbps, preset: cfg.preset, latencyMode: cfg.latencyMode, gopMs: cfg.gopMs, label: c.label,
+  const startOnce = (codec) => room.client.startShare({
+      stream: new MediaStream(clones), audio: !!c.audio, codec, fps: cfg.fps, bitrateKbps: kbps, preset: cfg.preset, latencyMode: cfg.latencyMode, gopMs: cfg.gopMs, label: c.label,
       // a webcam's encoder is fixed (plan D8): Performance, a keyframe every 2000 ms; an audio share has no video encoder at all
       ...(c.kind === "webcam" ? { gopMs: WEBCAM_GOP_MS, latencyMode: "realtime" } : {}),
       ...(audioOnly ? { audioOnly: true } : {}),
     });
+  try {
+    try {
+      d.share = await startOnce(cfg.codec);
+    } catch (e) {
+      // A stored webcam codec this browser cannot encode (a phone: H.264 only, maybe) falls back to H.264 instead of failing the share.
+      if (c.kind === "webcam" && cfg.codec !== "h264" && /cannot encode/.test(e.message || "")) d.share = await startOnce("h264");
+      else throw e;
+    }
     d.appliedKbps = kbps;
     if (c.audioMuted) d.share.muteAudio(true);
   } catch (e) {
