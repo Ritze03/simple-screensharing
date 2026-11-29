@@ -468,7 +468,7 @@ pub fn start_listener(ctx: egui::Context) {
         return;
     };
     if let Err(e) = std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir) {
-        tracing::warn!("ctl: cannot create {}: {e}", dir.display());
+        tracing::warn!("ctl: cannot create the socket folder: {e}");
         return;
     }
     // A folder somebody else made (or one with wider rights) is not ours to put a control socket in.
@@ -478,7 +478,7 @@ pub fn start_listener(ctx: egui::Context) {
         m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0
     });
     if !dir_safe {
-        tracing::warn!("ctl: {} is not a private folder of ours (owner or mode): Hotkey control (ctl) is off", dir.display());
+        tracing::warn!("ctl: the socket folder is not a private folder of ours (owner or mode): Hotkey control (ctl) is off");
         return;
     }
     let path = dir.join(format!("{}.sock", std::process::id()));
@@ -492,12 +492,12 @@ pub fn start_listener(ctx: egui::Context) {
     let listener = match bound {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!("ctl: cannot bind {}: {e}", path.display());
+            tracing::warn!("ctl: cannot bind the socket: {e}");
             return;
         }
     };
     *MY_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
-    tracing::info!("ctl: listening on {}", path.display());
+    tracing::info!("ctl: listening");
     let spawned = std::thread::Builder::new().name("ctl-listener".into()).spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else {

@@ -403,6 +403,11 @@ impl Shared {
         })
     }
 
+    /// The stream named in the timing report (0 until set); the decoder's log lines carry it too.
+    pub(super) fn timing_stream(&self) -> u64 {
+        self.timeline_stream.load(Ordering::Relaxed)
+    }
+
     /// Names the stream in the timing report.
     pub(super) fn set_timing_stream(&self, stream_id: u8) {
         self.timeline_stream.store(u64::from(stream_id), Ordering::Relaxed);

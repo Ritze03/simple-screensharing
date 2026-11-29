@@ -35,6 +35,7 @@ mod end_to_end_test;
 pub mod fragment;
 pub mod leveller;
 pub mod logbuf;
+pub mod logfile;
 pub mod net;
 pub mod nack;
 pub mod presets;

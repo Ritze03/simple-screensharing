@@ -1141,22 +1141,14 @@ impl Drop for StreamDecoder {
 }
 
 fn log_bus_message(msg: &Message) {
+    // The debug strings can carry device names and paths: only the message is logged
+    // (superdoc/features/log-file.md).
     match msg.view() {
         MessageView::Error(e) => {
-            tracing::warn!(
-                "decode pipeline error from {:?}: {} ({:?})",
-                e.src().map(|s| s.path_string()),
-                e.error(),
-                e.debug()
-            );
+            tracing::warn!("decode pipeline error from {:?}: {}", e.src().map(|s| s.path_string()), e.error());
         }
         MessageView::Warning(w) => {
-            tracing::debug!(
-                "decode pipeline warning from {:?}: {} ({:?})",
-                w.src().map(|s| s.path_string()),
-                w.error(),
-                w.debug()
-            );
+            tracing::warn!("decode pipeline warning from {:?}: {}", w.src().map(|s| s.path_string()), w.error());
         }
         _ => {}
     }

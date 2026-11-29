@@ -325,6 +325,8 @@ struct Active {
     /// Access units pushed since the first keyframe while the HW decoder is
     /// still on probation; `None` once it has proven itself (or for software).
     replay: Option<Vec<(u64, bool, Vec<u8>)>>,
+    /// For the log lines only.
+    stream: u64,
 }
 
 impl Active {
@@ -357,6 +359,13 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
+        tracing::info!(
+            "stream {}: {} decoder pipeline ({}, {}) being torn down",
+            self.stream,
+            self.codec.name(),
+            self.decoder_name,
+            if self.backend == Backend::Hardware { "hardware" } else { "software" }
+        );
         let _ = self.pipeline.set_state(State::Null);
     }
 }
@@ -444,7 +453,10 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
                 };
                 if !cached.as_ref().is_some_and(|(c, _)| c.as_ref() == caps) {
                     match VideoInfo::from_caps(caps) {
-                        Ok(info) => cached = Some((caps.to_owned(), info)),
+                        Ok(info) => {
+                            tracing::info!("{} decoder output is {}x{} {:?}", codec.name(), info.width(), info.height(), info.format());
+                            cached = Some((caps.to_owned(), info));
+                        }
                         Err(e) => {
                             tracing::warn!("decoded sample had unusable caps {caps}: {e}");
                             return Ok(gstreamer::FlowSuccess::Ok);
@@ -478,6 +490,7 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
         .set_state(State::Playing)
         .map_err(|e| anyhow!("{decoder_name}: pipeline failed to start: {e:?}"))?;
 
+    let stream = shared.timing_stream();
     Ok(Active {
         pipeline,
         appsrc,
@@ -488,6 +501,7 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
         built_at: Instant::now(),
         decoded_at_build,
         replay: (backend == Backend::Hardware).then(Vec::new),
+        stream,
     })
 }
 
@@ -606,7 +620,8 @@ impl Worker {
     fn adopt(&mut self, active: Active) {
         let hardware = active.backend == Backend::Hardware;
         tracing::info!(
-            "{} decoding via {} ({})",
+            "stream {}: {} decoder pipeline built: decoding via {} ({})",
+            active.stream,
             active.codec.name(),
             active.decoder_name,
             if hardware { "hardware" } else { "software" }
@@ -651,16 +666,12 @@ impl Worker {
                 match msg.view() {
                     MessageView::Error(e) => {
                         let text = format!("{} ({:?})", e.error(), e.debug());
-                        tracing::warn!("decode pipeline error from {:?}: {text}", e.src().map(|s| s.path_string()));
+                        // `text` (with the debug string) can carry paths: it feeds the failure, the log gets the message only.
+                        tracing::warn!("decode pipeline error from {:?}: {}", e.src().map(|s| s.path_string()), e.error());
                         failure.get_or_insert(text);
                     }
                     MessageView::Warning(w) => {
-                        tracing::debug!(
-                            "decode pipeline warning from {:?}: {} ({:?})",
-                            w.src().map(|s| s.path_string()),
-                            w.error(),
-                            w.debug()
-                        );
+                        tracing::warn!("decode pipeline warning from {:?}: {}", w.src().map(|s| s.path_string()), w.error());
                     }
                     _ => {}
                 }

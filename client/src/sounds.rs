@@ -275,7 +275,7 @@ impl RoomSounds {
         }
         for (sound, cause) in &played {
             if audible {
-                tracing::info!("notification sound {sound:?}: {cause}");
+                tracing::info!("notification sound {sound:?}");
             } else {
                 tracing::debug!("notification sound {sound:?} not played (not in the call): {cause}");
             }

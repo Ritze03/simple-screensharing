@@ -925,11 +925,11 @@ fn sync_links(
     let (to_add, kept) = link_diff(&matching, linked);
     for id in linked.iter().filter(|id| !kept.contains(id) && present.iter().any(|s| s.id == **id)) {
         let n = unlink_node_from_sink(objects, *id, loopback_input_node_id);
-        tracing::info!("audio share '{name}': stream node {id} is no longer wanted (excluded); unlinked {n} link(s)");
+        tracing::info!("audio share: stream node {id} is no longer wanted (excluded); unlinked {n} link(s)");
     }
     for id in lost_links(objects, &kept, loopback_input_node_id) {
         match link_source_into_loopback(objects, id, loopback_input_node_id) {
-            Ok(()) => tracing::info!("audio share '{name}': re-linked stream node {id} (it re-created its ports)"),
+            Ok(()) => tracing::info!("audio share: re-linked stream node {id} (it re-created its ports)"),
             Err(e) => tracing::debug!("audio share '{name}': stream node {id} not re-linked yet: {e:#}"),
         }
     }
@@ -937,7 +937,7 @@ fn sync_links(
     for id in to_add {
         match link_source_into_loopback(objects, id, loopback_input_node_id) {
             Ok(()) => {
-                tracing::info!("audio share '{name}': mixed in stream node {id}");
+                tracing::info!("audio share: mixed in stream node {id}");
                 linked.insert(id);
             }
             Err(e) => tracing::debug!("audio share '{name}': stream node {id} not linked yet: {e:#}"),
@@ -1393,7 +1393,7 @@ async fn wait_for_capture_link(
             last_capture_node = Some(capture_node_id);
             if nodes_are_linked(&objects, loopback_output_node_id, capture_node_id) {
                 tracing::info!(
-                    "audio capture stream '{capture_node_name}' (node {capture_node_id}) is linked to sink monitor node {loopback_output_node_id}"
+                    "audio capture stream (node {capture_node_id}) is linked to sink monitor node {loopback_output_node_id}"
                 );
                 return Ok(());
             }
@@ -1919,13 +1919,20 @@ fn handle_bus_message(msg: &gst::Message, bus_done: &mut bool, level: &AudioLeve
             }
         }
         gst::MessageView::Error(err) => {
+            // The debug string can carry device names and paths: not logged (superdoc/features/log-file.md).
             tracing::error!(
-                "audio capture pipeline error from {}: {} ({})",
+                "audio capture pipeline error from {}: {}",
                 msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into()),
                 err.error(),
-                err.debug().unwrap_or_default(),
             );
             *bus_done = true;
+        }
+        gst::MessageView::Warning(w) => {
+            tracing::warn!(
+                "audio capture pipeline warning from {}: {}",
+                msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into()),
+                w.error()
+            );
         }
         gst::MessageView::Eos(_) => {
             tracing::info!("audio capture pipeline reached EOS");

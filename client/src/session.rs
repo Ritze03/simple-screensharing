@@ -2512,6 +2512,7 @@ impl AppState {
     fn stage_share_of(&mut self, node: Option<capture::gamescope::Node>) -> CaptureSourceId {
         let capture_id = self.alloc_capture_id();
         let framerate = self.framerate;
+        tracing::info!("screen share starting: capture {capture_id:?}, {framerate} fps, {}", if node.is_some() { "direct node" } else { "portal" });
         let (tx, rx) = oneshot::channel();
         self.captures.insert(
             capture_id,
@@ -2715,6 +2716,15 @@ impl AppState {
         let ShareStatus::Active(ShareHandle::Video(handle)) = &capture.status else {
             unreachable!("just checked the capture is an active video capture");
         };
+        tracing::info!(
+            "room#{}: share destination {destination_id:?} (stream {stream_id}) starting: {:?} {}x{} at {} fps, {} kbps",
+            room_handle.0,
+            params.codec,
+            params.width,
+            params.height,
+            params.framerate,
+            params.bitrate_kbps
+        );
         let rx = handle.spawn_add_destination(&client, stream_id, DestKey(destination_id.0), params);
 
         capture.destinations.insert(
@@ -3314,6 +3324,7 @@ impl AppState {
     ) -> Result<(), String> {
         let capture_id = self.alloc_capture_id();
         let destination_id = self.alloc_destination_id();
+        tracing::info!("audio share starting: capture {capture_id:?}");
 
         let Some(room) = self.rooms.get_mut(&room_handle) else { return Ok(()) };
         let stream_id = room.next_stream_id;
@@ -3505,6 +3516,7 @@ impl AppState {
         let Some(capture) = self.captures.get_mut(&capture_id) else {
             return;
         };
+        tracing::info!("share stop: capture {capture_id:?} ({:?})", capture.kind);
         if matches!(capture.status, ShareStatus::Starting(_)) {
             // Cancel a capture whose start is still in flight (e.g. the OS
             // screen picker is open). Tear-down-on-arrival, not cancel-early:
@@ -4201,6 +4213,12 @@ impl AppState {
     fn start_webcam_now(&mut self, room_handle: RoomHandle, spec: capture::webcam::Spec) {
         let capture_id = self.alloc_capture_id();
         let destination_id = self.alloc_destination_id();
+        tracing::info!(
+            "webcam share starting: capture {capture_id:?}, {}x{} at {} fps",
+            spec.mode.width,
+            spec.mode.height,
+            spec.mode.framerate()
+        );
         let Some(room) = self.rooms.get_mut(&room_handle) else { return };
         let stream_id = room.next_stream_id;
         room.next_stream_id = room.next_stream_id.wrapping_add(1);
@@ -4542,6 +4560,7 @@ impl AppState {
         event_rx: mpsc::UnboundedReceiver<ClientEvent>,
         join_string: String,
     ) {
+        tracing::info!("room#{}: connected", handle.0);
         client.set_avatar(&self.emoji);
         let watches: Arc<Mutex<HashMap<(ConnId, StreamId), WatchEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let audio_watches: Arc<Mutex<HashMap<(ConnId, StreamId), AudioWatch>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -4620,6 +4639,7 @@ impl AppState {
             return;
         }
         let Some(room) = self.rooms.shift_remove(&handle) else { return };
+        tracing::info!("room#{}: leaving", handle.0);
         spawn_leave(room.client.clone());
         for destination_id in room.destinations {
             let Some((capture_id, capture, _)) = find_destination(&self.captures, destination_id) else {
@@ -4786,6 +4806,7 @@ impl AppState {
                 ConnectOutcome::Joined(handle)
             }
             Err(e) => {
+                tracing::warn!("connecting to a room failed ({:?})", e.cause);
                 self.status = Status::Error(e.message.clone());
                 self.refresh_status();
                 ConnectOutcome::Failed { error: e.message, from_add_card: pending.from_add_card }
@@ -5048,6 +5069,7 @@ impl AppState {
     fn suspend_room(&mut self, handle: RoomHandle, reason: String, cause: CloseCause) {
         let Some(join_string) = self.rooms.get(&handle).map(|r| r.join_string.clone()) else { return };
         let reconnect = !self.shutting_down && retry_delay(cause, 0).is_some() && self.room_store.name_for(&join_string).is_some();
+        tracing::warn!("room#{}: connection lost ({cause:?}); {}", handle.0, if reconnect { "will reconnect" } else { "closing the room" });
         if !reconnect {
             self.status = Status::Error(t!("errors.disconnected", reason = reason).to_string());
             self.disconnect_room(handle);
@@ -5272,6 +5294,7 @@ impl AppState {
         match result {
             Ok((client, snapshot, event_rx)) => {
                 let Some(entry) = self.reconnects.shift_remove(&handle) else { return ConnectOutcome::None };
+                tracing::info!("room#{}: reconnected", handle.0);
                 self.insert_room_at(handle, client, snapshot, event_rx, entry.join_string.clone());
                 self.restore_after_reconnect(handle, entry);
                 self.status = Status::Idle;

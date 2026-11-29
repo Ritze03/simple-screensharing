@@ -2902,7 +2902,7 @@ pub async fn start_gamescope_capture(framerate: u32, kind: gamescope::Kind, name
         Some(n) => anyhow!("the {what} capture \"{n}\" is gone"),
         None => anyhow!("no {what} capture found"),
     })?;
-    tracing::info!("capturing {what} node {:?} (object.serial {:?})", node.name, node.serial);
+    tracing::info!("capturing {what} node (object.serial {:?})", node.serial);
     start_capture_with_source(framerate, CaptureSource::Gamescope(node)).await
 }
 
@@ -3040,6 +3040,7 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
     // `launch_fragment` does its own clamp for `keepalive-time`.
     let framerate = framerate.clamp(MIN_FRAMERATE, MAX_FRAMERATE);
 
+    tracing::info!("capture starting at {framerate} fps (portal flow or source setup begins)");
     let source_fragment = capture_source.launch_fragment(framerate);
     let restore_token = capture_source.restore_token();
     // `Why spawn_blocking (inside `start_pipeline_bounded`):` the start synchronously blocks on
@@ -3411,6 +3412,7 @@ impl LivePreview {
                     .field("width", size.0 as i32)
                     .field("height", size.1 as i32)
                     .build();
+                tracing::info!("live preview branch: rewriting its caps to {}x{} (source {w}x{h})", size.0, size.1);
                 self.caps.set_property("caps", &caps);
                 st.1 = size;
             }
@@ -3421,7 +3423,11 @@ impl LivePreview {
             self.valve.set_property("drop", true);
         }
         st.0 = on;
-        tracing::debug!(on, frames = self.frames.load(Ordering::Relaxed), "live preview branch");
+        tracing::info!(
+            "live preview branch {} ({} frames so far)",
+            if on { "opened" } else { "closed" },
+            self.frames.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -5314,7 +5320,8 @@ fn handle_bus_message(msg: &gst::Message, errors: &CaptureErrors) {
         gst::MessageView::Error(err) => {
             let path = msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into());
             let detail = err.debug().map(|d| d.to_string()).unwrap_or_default();
-            tracing::error!("capture pipeline error from {path}: {} ({detail})", err.error());
+            // `detail` (the debug string) can carry device names and paths: used below, never logged.
+            tracing::error!("capture pipeline error from {path}: {}", err.error());
             let text = format!(
                 "{}: {}",
                 msg.src().map(|s| s.name().to_string()).unwrap_or_else(|| "unknown".into()),
@@ -5336,6 +5343,10 @@ fn handle_bus_message(msg: &gst::Message, errors: &CaptureErrors) {
                 // silent, which the silence watchdog diagnoses.
                 tracing::warn!("capture pipeline reached EOS without being asked to");
             }
+        }
+        gst::MessageView::Warning(w) => {
+            let path = msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into());
+            tracing::warn!("capture pipeline warning from {path}: {}", w.error());
         }
         _ => {}
     }
@@ -5602,7 +5613,9 @@ impl PreparedMedia {
     async fn send(self, framerate: u32, bitrate_kbps: u32, factor: f64) -> Result<()> {
         let plan = pace_plan(self.datagrams.len(), self.bytes(), self.keyframe, framerate, bitrate_kbps, factor);
         if self.keyframe && self.datagrams.len() >= PACE_MIN_DATAGRAMS {
-            tracing::info!(
+            // debug, not info: with a struggling viewer this is ~10 lines a second and would roll the log file over
+            // within minutes (superdoc/features/log-file.md).
+            tracing::debug!(
                 "sending a keyframe of {} datagrams (~{} kB), {}",
                 self.datagrams.len(),
                 self.bytes() / 1000,
@@ -7901,6 +7914,15 @@ pub mod branch {
             settings.quality_level,
             settings.codec,
         );
+        tracing::info!(
+            "encode branch {id:?} (bin {index}) building: {:?} via the {:?} encoder, {}x{} at {framerate} fps, {} kbps, quality {:?}",
+            settings.codec,
+            settings.backend,
+            settings.width,
+            settings.height,
+            settings.bitrate_kbps,
+            settings.quality_level
+        );
         let raw_format = settings.backend.raw_format();
         // What the encoder element selected above will *actually* emit —
         // not `settings.codec` itself, since [`EncoderBackend::Software`]
@@ -8107,7 +8129,15 @@ pub mod branch {
         id: BranchId,
         settings: EncodeSettings,
     ) -> Result<EncodeBranch> {
-        match add_branch(pipeline, tee, id, settings) {
+        let began = Instant::now();
+        let first = add_branch(pipeline, tee, id, settings);
+        tracing::info!(
+            "encode branch {id:?} ({:?} encoder) build {} in {} ms",
+            settings.backend,
+            if first.is_ok() { "finished" } else { "failed" },
+            began.elapsed().as_millis()
+        );
+        match first {
             Ok(branch) => Ok(branch),
             Err(e) if settings.backend == EncoderBackend::Vaapi => {
                 tracing::warn!(
@@ -8198,7 +8228,8 @@ pub mod branch {
     ) -> Result<EncodeBranch> {
         let pipeline = pipeline.clone();
         let tee = tee.clone();
-        match tokio::time::timeout(
+        let began = Instant::now();
+        let result = match tokio::time::timeout(
             BRANCH_CONSTRUCTION_TIMEOUT,
             tokio::task::spawn_blocking(move || add_branch_with_fallback(&pipeline, &tee, id, settings)),
         )
@@ -8213,7 +8244,25 @@ pub mod branch {
                  to finish on its own (best-effort); it will not touch a valid tee pad the caller can see \
                  again since this branch was never returned to it"
             )),
-        }
+        };
+        tracing::info!(
+            "encode branch {id:?} construction {} after {} ms",
+            if result.is_ok() { "returned" } else { "failed or timed out" },
+            began.elapsed().as_millis()
+        );
+        result
+    }
+
+    /// [`EncodeBranch::wait_for_first_idr`] with its outcome and wait written to the log.
+    async fn first_idr_logged(branch: &mut EncodeBranch, id: BranchId, backend: EncoderBackend) -> Result<gst::Sample> {
+        let began = Instant::now();
+        let result = branch.wait_for_first_idr(FIRST_IDR_TIMEOUT).await;
+        tracing::info!(
+            "encode branch {id:?} ({backend:?} encoder): {} after {} ms",
+            if result.is_ok() { "first keyframe arrived" } else { "no first keyframe" },
+            began.elapsed().as_millis()
+        );
+        result
     }
 
     /// [`add_branch_with_fallback`], then actually wait for the branch to
@@ -8364,7 +8413,7 @@ pub mod branch {
     ) -> Result<(EncodeBranch, gst::Sample)> {
         wait_for_source_frame(pipeline, tee, source_wait).await?;
         let mut branch = construct_branch_bounded(pipeline, tee, id, settings).await?;
-        match branch.wait_for_first_idr(FIRST_IDR_TIMEOUT).await {
+        match first_idr_logged(&mut branch, id, settings.backend).await {
             Ok(sample) => Ok((branch, sample)),
             Err(e) if settings.backend == EncoderBackend::Vaapi => {
                 tracing::warn!("VAAPI encode branch {id:?} produced no IDR ({e:#}); retrying on software");
@@ -8398,7 +8447,7 @@ pub mod branch {
                 // parallel encoders on one capture. Mirrors the `let _ =
                 // remove_branch(...)` in the VAAPI-dud arm above and the
                 // generic `Err(e)` arm below.
-                match fallback.wait_for_first_idr(FIRST_IDR_TIMEOUT).await {
+                match first_idr_logged(&mut fallback, id, EncoderBackend::Software).await {
                     Ok(sample) => Ok((fallback, sample)),
                     Err(e) => {
                         let _ = remove_branch(pipeline, tee, fallback).await;
