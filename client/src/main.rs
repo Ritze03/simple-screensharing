@@ -151,14 +151,31 @@ fn init_logging() {
         }),
         Err(_) => Targets::new().with_default(LevelFilter::INFO),
     };
+    // The log file (superdoc/features/log-file.md): ours INFO and above, nothing from other crates (quinn and
+    // friends can print addresses), whatever RUST_LOG says, so the file is always safe to hand to someone.
+    let file_layer = simple_screensharing_client::logfile::log_dir()
+        .and_then(|dir| {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            simple_screensharing_client::logfile::LogFile::open(&dir, std::process::id(), secs).ok()
+        })
+        .map(|f| {
+            let f: &'static _ = Box::leak(Box::new(f));
+            let only_ours = Targets::new()
+                .with_target("simple_screensharing_client", LevelFilter::INFO)
+                .with_target("simple_screensharing_protocol", LevelFilter::INFO);
+            tracing_subscriber::fmt::layer().with_ansi(false).with_thread_names(true).with_writer(f).with_filter(only_ours)
+        });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_ansi(ansi).with_writer(writer).with_filter(filter))
         .with(simple_screensharing_client::logbuf::layer())
+        .with(file_layer)
         .init();
+    tracing::info!("simple-screensharing client {} (commit {})", env!("CARGO_PKG_VERSION"), env!("SSS_GIT_COMMIT"));
     // The default hook prints to stderr only (absent in a Windows release build, and not in the
     // ring): log the panic, then let the default hook do its usual job.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Message and location only (never a backtrace or state).
         tracing::error!("panic: {info}");
         default_hook(info);
     }));

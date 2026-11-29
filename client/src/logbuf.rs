@@ -126,7 +126,7 @@ pub fn fact(key: &'static str, value: impl Into<String>) {
 
 /// Strip the key (and certhash, name) from anything shaped like a join link
 /// (`server|room-id|key[|…]`): a whitespace/punctuation-delimited token with two or more `|`.
-fn redact(line: &str) -> Cow<'_, str> {
+pub(crate) fn redact(line: &str) -> Cow<'_, str> {
     if line.matches('|').count() < 2 {
         return Cow::Borrowed(line);
     }

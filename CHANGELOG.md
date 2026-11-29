@@ -7,6 +7,11 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-11-29
+
+### Added
+- **Log file**: the app now keeps a log file that helps find the cause of a crash.
+
 ## 2026-11-22
 
 ### Added
