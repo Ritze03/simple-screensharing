@@ -97,6 +97,7 @@ use crate::theme::{self, Weight, font};
 use crate::widgets::{self, BandEdge};
 
 mod apply;
+mod ctl_apply;
 pub mod audio_settings;
 pub mod drive_dump;
 pub mod menu;
@@ -313,11 +314,15 @@ pub enum UiAction {
     /// Mint a new room on `server` and save it as `room_name` (no connect);
     /// result in `Shell::create_result`. Join it with `JoinRoom`.
     CreateRoom { server: String, room_name: String },
-    /// "Leave": leave now, or open [`Modal::LeaveConfirm`] if the room has
-    /// shares/watches.
+    /// "Disconnect" (the Room menu, the red button outside the call): disconnect now, or open
+    /// [`Modal::LeaveConfirm`] if the room has shares/watches. Named `Leave` from before the call existed.
     Leave(RoomHandle),
-    /// Leave without asking (the confirm modal's button). Closes the modal.
+    /// Disconnect without asking (the confirm modal's button). Closes the modal.
     LeaveConfirmed(RoomHandle),
+    /// The green pick-up button: into the call (`AppState::pick_up`), then watch what is running (`App::pick_up_room`).
+    PickUp(RoomHandle),
+    /// The red button in the call: out of the call at once, the room stays connected (`AppState::hang_up`), no confirm.
+    HangUp(RoomHandle),
     /// Leave (if connected) and remove from the saved list. Closes the modal.
     Forget(RoomKey),
     Rename { room: RoomKey, name: String },
@@ -385,10 +390,10 @@ pub enum UiAction {
     SetBandwidthFloor(u32),
 
     // --- webcam (task I8) ---------------------------------------------------
-    /// Start the webcam in `room` (or move it there from another room). Its own share, no screen needed.
+    /// Turn the webcam on in `room` only (one camera capture feeds every room it is on in). No screen needed.
     StartWebcam(RoomHandle),
-    /// Stop the webcam.
-    StopWebcam,
+    /// Turn the webcam off in `room` only; the last room gone releases the camera.
+    StopWebcam(RoomHandle),
     /// The webcam menu's choices: saved, and a running webcam follows them (a new camera or mode restarts it).
     SetWebcam(simple_screensharing_client::rooms::WebcamSettings),
     /// Re-list the cameras (async; result in `cx.state.webcams`).
@@ -572,6 +577,9 @@ pub struct Shell {
     /// [`App::poll_staged`]; a node found asks [`Modal::SharePick`], none stages the portal share as before.
     pub gamescope_probe: Option<(RoomHandle, bool, oneshot::Receiver<Vec<simple_screensharing_client::capture::gamescope::Node>>)>,
     pub toasts: Vec<Toast>,
+    /// Where `--ctl webcam toggle` turned the webcam off ([`simple_screensharing_client::ctl::WebcamMemory`]); the
+    /// app's own webcam buttons clear it.
+    pub webcam_memory: simple_screensharing_client::ctl::WebcamMemory,
     /// Rooms whose "Live in <room>" toast was already shown for the current
     /// on-air spell ([`newly_on_air`]).
     announced_live: Vec<RoomHandle>,
@@ -604,6 +612,13 @@ pub struct Shell {
     auto_seen: HashMap<RoomHandle, AutoWatchSeen>,
 }
 
+/// Start watching `s` unless it already is (`toggle_watch` would stop it).
+fn watch_if_not_watched(room: &mut simple_screensharing_client::session::RoomSession, s: &StreamInfo) {
+    if !room.watches.lock().unwrap().contains_key(&(s.owner, s.stream_id)) {
+        room.toggle_watch(s.owner, s.stream_id);
+    }
+}
+
 /// What auto-watch has already seen in one room: the `(owner, stream id)` of every stream on the roster at the last
 /// pass, and the own `ConnId` they were seen under (a reconnect gives a new one and starts a new baseline).
 #[derive(Default)]
@@ -614,20 +629,18 @@ pub struct AutoWatchSeen {
 
 impl AutoWatchSeen {
     /// Return the video streams to watch now (not mine), then remember the roster. Streams that appeared since the
-    /// last call are returned. The first call for a room is the join list: only its webcams are returned (a screen
-    /// share already running is listed, not watched; row 181). The first call after a reconnect (`me` changed) is a
-    /// plain baseline: nothing, so a webcam stopped by hand stays stopped (the resume restores the rest). A stream
-    /// that stops leaves the set, so a restart is new; one that keeps running stays seen, so a watch the user stopped
-    /// is not started again. Audio-only streams are never returned.
+    /// last call are returned. The first call for a room and the first after a reconnect (`me` changed) are plain
+    /// baselines that return nothing: what is already running is watched by the pick-up (`App::pick_up_room`) or, after
+    /// a reconnect, by the resume. A stream that stops leaves the set, so a restart is new; one that keeps running
+    /// stays seen, so a watch the user stopped is not started again. Audio-only streams are never returned.
     pub fn take_new(&mut self, me: u64, streams: &[StreamInfo]) -> Vec<StreamInfo> {
-        let first = self.me.is_none();
         let baseline = self.me != Some(me);
         self.me = Some(me);
         let now: std::collections::HashSet<(u64, u8)> = streams.iter().map(|s| (s.owner, s.stream_id)).collect();
         let fresh = streams
             .iter()
             .filter(|s| s.owner != me && s.kind == StreamKind::Video)
-            .filter(|s| if baseline { first && simple_screensharing_client::capture::webcam::is_webcam_label(&s.label) } else { !self.ids.contains(&(s.owner, s.stream_id)) })
+            .filter(|s| !baseline && !self.ids.contains(&(s.owner, s.stream_id)))
             .cloned()
             .collect();
         self.ids = now;
@@ -647,7 +660,7 @@ mod auto_watch_seen_tests {
     fn baseline_own_audio_and_known_are_not_news() {
         let mut seen = AutoWatchSeen::default();
         let early = info(101, 1, StreamKind::Video);
-        assert!(seen.take_new(1, &[early.clone()]).is_empty(), "a screen already running at join: listed, not watched");
+        assert!(seen.take_new(1, &[early.clone()]).is_empty(), "the first pass is a baseline: what runs at join is the pick-up's job");
         let late = info(102, 1, StreamKind::Video);
         let mine = info(1, 2, StreamKind::Video);
         let audio = info(103, 3, StreamKind::Audio);
@@ -661,20 +674,17 @@ mod auto_watch_seen_tests {
     }
 
     #[test]
-    fn join_list_watches_only_foreign_webcams() {
+    fn baseline_returns_no_webcam_either() {
         let mut seen = AutoWatchSeen::default();
-        let screen = info(101, 1, StreamKind::Video);
         let theirs = cam(101, 2);
-        let mine = cam(1, 3);
-        assert_eq!(seen.take_new(1, &[screen.clone(), theirs.clone(), mine.clone()]), vec![theirs.clone()], "join list: their webcam only");
-        assert!(seen.take_new(1, &[screen, theirs, mine]).is_empty(), "then nothing again");
+        assert!(seen.take_new(1, &[info(101, 1, StreamKind::Video), theirs.clone(), cam(1, 3)]).is_empty(), "join list: nothing, webcams included");
+        assert_eq!(seen.take_new(1, &[theirs.clone(), cam(102, 1)]), vec![cam(102, 1)], "a later webcam is new");
     }
 
     #[test]
     fn a_reconnect_baseline_watches_nothing() {
         let mut seen = AutoWatchSeen::default();
-        let theirs = cam(101, 2);
-        assert_eq!(seen.take_new(1, &[theirs.clone()]).len(), 1);
+        assert!(seen.take_new(1, &[cam(101, 2)]).is_empty());
         assert!(seen.take_new(9, &[cam(201, 2)]).is_empty(), "after a reconnect a webcam stopped by hand is not pulled back");
         assert_eq!(seen.take_new(9, &[cam(201, 2), cam(202, 1)]), vec![cam(202, 1)], "a later webcam is new as ever");
     }
@@ -965,7 +975,7 @@ impl<'a> Cx<'a> {
         self.live_rooms().into_iter().filter(|h| self.my_phase(*h) == Some(MyPhase::OnAir)).collect()
     }
 
-    /// Our screen captures that have at least one destination (a webcam is not one: [`Self::webcam_share`]).
+    /// Our screen captures that have at least one destination (a webcam is not one: [`AppState::webcam_in`]).
     pub fn live_captures(&self) -> Vec<(CaptureSourceId, &'a LocalCapture)> {
         self.state
             .captures
@@ -975,13 +985,11 @@ impl<'a> Cx<'a> {
             .collect()
     }
 
-    /// Our webcam share in `room`, if there is one (task I8): its capture, destination and the capture. A
-    /// stopping one is gone already ([`AppState::webcam_share`]).
+    /// Our webcam in `room`, if it is on there (task I8): the shared capture, this room's destination and the capture. A
+    /// stopping one is gone already ([`AppState::webcam_in`]).
     pub fn webcam_share(&self, room: RoomHandle) -> Option<(CaptureSourceId, DestinationId, &'a LocalCapture)> {
-        let (id, r) = self.state.webcam_share()?;
-        let c = self.state.captures.get(&id)?;
-        let dest = c.destinations.iter().find(|(_, d)| d.room == room).map(|(d, _)| *d);
-        (r == room).then_some(dest).flatten().map(|d| (id, d, c))
+        let (id, dest) = self.state.webcam_in(room)?;
+        Some((id, dest, self.state.captures.get(&id)?))
     }
 
     /// A capture by id.
@@ -1343,6 +1351,8 @@ impl App {
         // SIGTERM/SIGINT/SIGHUP close the window, so `on_exit` leaves every
         // room cleanly and peers drop us at once instead of on a timeout.
         simple_screensharing_client::session::install_shutdown_signal_handlers(cc.egui_ctx.clone());
+        // `simple-screensharing --ctl ...`: the Hotkey control socket (`ctl_apply.rs` applies what arrives).
+        simple_screensharing_client::ctl::start_listener(cc.egui_ctx.clone());
         // The one place notification sounds may reach a sound card: tests build the app through `with_state`.
         simple_screensharing_client::sounds::enable_output();
         Self::with_state(AppState::default())
@@ -1380,6 +1390,11 @@ impl App {
         let on = self.shell.auto_watch;
         let mut starts = Vec::new();
         for (h, room) in self.state.rooms.iter() {
+            // Not in the call: nothing is watched and nothing is marked seen, so a stream that starts now is still
+            // news at pick-up (`App::pick_up_room` watches everything running anyway).
+            if !self.state.in_call(*h) {
+                continue;
+            }
             let seen = self.shell.auto_seen.entry(*h).or_default();
             for s in seen.take_new(room.client.conn_id(), &room.streams) {
                 if on {
@@ -1388,10 +1403,28 @@ impl App {
             }
         }
         for (h, s) in starts {
-            let Some(room) = self.state.rooms.get_mut(&h) else { continue };
-            if !room.watches.lock().unwrap().contains_key(&(s.owner, s.stream_id)) {
-                room.toggle_watch(s.owner, s.stream_id);
+            if let Some(room) = self.state.rooms.get_mut(&h) {
+                watch_if_not_watched(room, &s);
             }
+        }
+    }
+
+    /// The pick-up (button or rig hook, [`drive_dump::auto_pickup`]): into the call, then, with "Automatically watch
+    /// new streams" on, watch every video stream already running in the room (screens and webcams; not ours, not
+    /// audio-only). Why: pick-up is the explicit consent that the old "the join list stays unwatched" rule lacked.
+    fn pick_up_room(&mut self, handle: RoomHandle) {
+        if self.state.in_call(handle) {
+            return;
+        }
+        self.state.pick_up(handle);
+        if !self.shell.auto_watch {
+            return;
+        }
+        let Some(room) = self.state.rooms.get_mut(&handle) else { return };
+        let me = room.client.conn_id();
+        let running: Vec<StreamInfo> = room.streams.iter().filter(|s| s.owner != me && s.kind == StreamKind::Video).cloned().collect();
+        for s in running {
+            watch_if_not_watched(room, &s);
         }
     }
 
@@ -1546,6 +1579,9 @@ impl App {
             self.nav.view = View::Room(js);
             self.state.active_room = Some(handle);
         }
+        if drive_dump::auto_pickup() {
+            self.pick_up_room(handle);
+        }
         let name = self.state.rooms.get(&handle).map(|r| room_label(&self.state.room_store, &r.join_string)).unwrap_or_default();
         self.toast(tr_with("ui.toast.connected", "Connected to %{room}", &[("room", &name.to_string())]), "check_circle");
     }
@@ -1582,13 +1618,18 @@ impl App {
         let mut orphaned = Vec::new();
         self.shell.staged.retain(|room, s| {
             let capture_ok = state.captures.get(&s.capture).is_some_and(|c| c.destinations.is_empty() && !matches!(c.status, ShareStatus::Stopping(_)));
-            let room_ok = state.rooms.contains_key(room) || state.reconnects.contains_key(room);
+            // Out of the call (hung up while the picker or the settings modal was open) counts like a vanished room:
+            // a staged share must not go live into a room the user left (D3/D4).
+            let room_ok = (state.rooms.contains_key(room) || state.reconnects.contains_key(room)) && state.in_call(*room);
             if capture_ok && !room_ok {
                 orphaned.push(s.capture);
             }
             capture_ok && room_ok
         });
         for capture in orphaned {
+            if matches!(self.nav.modal, Some(Modal::StreamSettings { capture: c, .. }) if c == capture) {
+                self.nav.modal = None;
+            }
             self.state.stop_share(capture);
         }
         let selected = match &self.nav.view {
@@ -1779,6 +1820,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.now = ctx.input(|i| i.time);
+        self.drain_ctl();
         self.poll(ctx);
 
         // Escape closes the popover before anything else sees it (a modal
@@ -1834,6 +1876,7 @@ impl eframe::App for App {
     /// once) and stop every capture, blocking up to 1.5 s. Also the path a
     /// SIGTERM/SIGINT/SIGHUP takes (see `App::new`).
     fn on_exit(&mut self) {
+        simple_screensharing_client::ctl::cleanup();
         self.state.shutdown_blocking(std::time::Duration::from_millis(1500));
     }
 }

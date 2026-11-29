@@ -34,11 +34,11 @@ impl Dump {
         let path = dir.join(format!("{kind}-{stream}-{ms}.{ext}"));
         match File::create(&path) {
             Ok(f) => {
-                tracing::info!("audio dump: writing {}", path.display());
+                tracing::info!("audio dump: writing a file");
                 Some(Self { out: BufWriter::new(f), opened: Instant::now() })
             }
             Err(e) => {
-                tracing::warn!("audio dump: cannot create {}: {e}", path.display());
+                tracing::warn!("audio dump: cannot create the file: {e}");
                 None
             }
         }

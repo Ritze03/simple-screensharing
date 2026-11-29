@@ -14,7 +14,7 @@ import {
 } from "./protocol.js";
 import { ConnectError, JoinRejectedError, RelaySession, classifyClose, supportsWebTransport } from "./session.js";
 import { CanvasRenderer, VideoReceiver } from "./video-rx.js";
-import { ENCODER_PRESETS, MediaClock, VideoSender, probeEncoders } from "./video-tx.js";
+import { ENCODER_PRESETS, MediaClock, VideoSender, probeEncoders, frameSource } from "./video-tx.js";
 
 const STATS_INTERVAL_MS = 1000;
 const MAX_TX_QUEUE = 8; // frames waiting for encrypt+send per stream before we drop
@@ -55,11 +55,13 @@ export function capabilities() {
     webCodecsEncode: typeof VideoEncoder !== "undefined",
     audioCodecs: typeof AudioDecoder !== "undefined" && typeof AudioEncoder !== "undefined",
     trackProcessor: typeof MediaStreamTrackProcessor !== "undefined",
+    frameSource: frameSource(), // "processor" | "element" (iPhone: hidden <video>) | null: how a track's frames can be read
     getDisplayMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia),
     secureContext: typeof isSecureContext === "undefined" ? true : isSecureContext,
   };
   c.canWatch = c.webTransport && c.webCodecsDecode && c.secureContext;
-  c.canShare = c.canWatch && c.webCodecsEncode && c.trackProcessor && c.getDisplayMedia;
+  c.canShare = c.canWatch && c.webCodecsEncode && c.trackProcessor && c.getDisplayMedia; // a screen: Chromium only (WebKit has no getDisplayMedia on iPhone)
+  c.canShareStream = c.canWatch && c.webCodecsEncode && !!c.frameSource; // a stream the page already holds (the webcam)
   return c;
 }
 
@@ -1218,7 +1220,7 @@ export class RoomClient extends EventTarget {
     if (this.state !== "connected") throw new Error("join a room before sharing");
     const caps = capabilities();
     const audioOnly = !!o.audioOnly;
-    if (!caps.canShare && !o.stream) throw new Error("Sharing needs WebCodecs, MediaStreamTrackProcessor and getDisplayMedia (a current Chromium-based browser).");
+    if (!(o.stream ? caps.canShareStream : caps.canShare)) throw new Error("Sharing needs WebCodecs, a way to read video frames and getDisplayMedia (a current Chromium-based browser; a camera needs only the first two).");
     const fps = o.fps ?? 60;
     const bitrateKbps = o.bitrateKbps ?? 8000;
     const preset = ENCODER_PRESETS[o.preset ?? "quality"] ?? ENCODER_PRESETS.quality;

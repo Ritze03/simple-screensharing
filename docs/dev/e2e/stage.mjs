@@ -714,7 +714,7 @@ try {
   await P.click("#btn-room");
   await P.waitFor("document.querySelector('.menu.m-room')", { what: "room menu" });
   const rm = await P.eval(`[...document.querySelectorAll('.menu.m-room .mi')].map((e) => e.innerText.replace(/\\s+/g, ' ').trim())`);
-  check(["Auto-connect", "Rename", "Copy invite link", "Leave room", "Forget room"].every((x) => rm.some((m) => m.includes(x))), "the Room settings menu: Auto-connect, Rename, Copy invite link, Leave room, Forget room", JSON.stringify(rm));
+  check(["Auto-connect", "Rename", "Copy invite link", "Leave call", "Disconnect", "Forget room"].every((x) => rm.some((m) => m.includes(x))), "the Room settings menu: Auto-connect, Rename, Copy invite link, Leave call, Disconnect, Forget room", JSON.stringify(rm));
   // a second click on the opener closes it again
   await P.click("#btn-room");
   await sleep(150);
@@ -732,7 +732,7 @@ try {
   const gr = await rowRect(/ghost/);
   await rightClick(P, gr.cx, gr.cy);
   const rc = await P.eval(`({ menu: !!document.querySelector('.menu.m-room'), head: document.querySelector('.menu.m-room .mh')?.innerText.replace(/\\s+/g, ' '), items: [...document.querySelectorAll('.menu.m-room .mi')].map((e) => e.innerText.replace(/\\s+/g, ' ').trim()), sel: __sss.S.selected, x: Math.round(document.querySelector('.menu.m-room')?.getBoundingClientRect().x || 0) })`);
-  check(rc.menu && /ghost/.test(rc.head) && rc.sel === openBefore && rc.items.some((m) => m.includes("Connect")) && !rc.items.some((m) => m.includes("Leave room")) && Math.abs(rc.x - gr.cx) < 4, "right click on a room row opens that room's menu at the pointer (Connect for a disconnected room); the open room stays", JSON.stringify({ ...rc, gr }));
+  check(rc.menu && /ghost/.test(rc.head) && rc.sel === openBefore && rc.items.some((m) => m.includes("Connect")) && !rc.items.some((m) => m.includes("Disconnect")) && Math.abs(rc.x - gr.cx) < 4, "right click on a room row opens that room's menu at the pointer (Connect for a disconnected room); the open room stays", JSON.stringify({ ...rc, gr }));
   await shot(P, "14b_room_row_menu");
   const fr = await rowRect(/stage/);
   await rightClick(P, fr.cx, fr.cy);
@@ -1253,7 +1253,7 @@ try {
   await B.page.waitFor("document.querySelectorAll('.st-tile').length >= 3", { timeout: 20000, what: "Bob's stage" });
   const bobTiles = () => B.page.eval(`[...document.querySelectorAll('.arena > .st-tile')].map((t) => ({ id: t.dataset.id, idle: t.classList.contains('idle') }))`);
   const bob0 = await bobTiles();
-  check(!(await B.page.eval("!!document.querySelector('.pip')")) && bob0.some((t) => /Webcam$/.test(t.id) && t.idle) && bob0.some((t) => /\/Alice\/video\/Screen$/.test(t.id) && t.idle), "a viewer who has watched neither stream sees both as tiles (a webcam you cannot see playing in a picture would have no Watch button)", JSON.stringify(bob0.map((t) => t.id.split("/").pop())));
+  check(!(await B.page.eval("!!document.querySelector('.pip')")) && bob0.some((t) => /Webcam$/.test(t.id) && t.idle) && bob0.some((t) => /\/Alice\/video\/Screen$/.test(t.id) && t.idle), "a viewer who has watched neither stream sees both as tiles (a webcam you cannot see playing in a picture would have no Watch button)", JSON.stringify(bob0.map((t) => t.id.split("/").slice(-3).join("/") + (t.idle ? "" : " PLAYING"))) + " " + (await B.page.eval(`JSON.stringify({ pip: !!document.querySelector('.pip'), watches: [...__sss.S.rooms[0].watches.keys()], inCall: __sss.S.rooms[0].inCall, autoWatch: __sss.S.settings.autoWatch })`)));
   await B.page.click({ js: "document.querySelector('.st-tile[data-id$=\"/Webcam\"] [data-watch]')" });
   await B.page.waitFor("__sss.S.rooms[0].watches.size === 1", { what: "Bob watches the webcam only" });
   await sleep(500);

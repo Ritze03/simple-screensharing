@@ -7,6 +7,66 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-11-29
+
+### Added
+- **Log file**: the app now keeps a log file that helps find the cause of a crash.
+
+## 2026-11-22
+
+### Added
+- **Leaving a call**: when you leave a call, a notice now says you are still connected to the
+  room.
+- **Webcam on iPhone**: the website can now share the camera of an iPhone.
+
+### Fixed
+- **Taps on a phone**: taps right after closing a person's card are more reliable on phones.
+- **Website bitrate**: the website now starts with a bitrate per stream, like the app, so
+  the bitrate is easy to set, also on a phone.
+
+## 2026-11-21
+
+### Fixed
+
+- **Notification sounds**: the "someone joined" and "someone left" sounds no longer play on their own when nobody
+  joined or left, for example when a viewer's picture recovers or a share restarts.
+
+## 2026-11-19
+
+### Fixed
+
+- **Gamescope sharing**: a gamescope share now recovers by itself within a few seconds when the picture changes
+  size, instead of freezing.
+
+## 2026-11-15
+
+### Added
+
+- **Hotkeys**: stop your webcam, screen share or audio, leave every call or quit the app
+  with a keyboard shortcut you set up on your desktop.
+
+### Fixed
+
+- **Leave call**: leaving a call no longer asks for confirmation.
+
+## 2026-11-14
+
+### Added
+
+- **Webcam in several rooms**: your webcam can now be on in several rooms at once; its button
+  turns it on or off just for that room.
+- **Pick up on the website**: the website now also connects you without putting you in the
+  call; press the green button to join in and watch.
+
+## 2026-11-13
+
+### Added
+
+- **Pick up**: connecting to a room (by hand or at start-up) no longer puts you in the call. You
+  see who is there and who is sharing, and press the green button to join in and watch.
+- **Leave call**: the red button now only leaves the call and keeps you connected to the room;
+  disconnecting is the red button when you are not in the call, or "Disconnect" in the Room menu.
+
 ## 2026-11-12
 
 ### Added

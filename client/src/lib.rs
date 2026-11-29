@@ -27,6 +27,7 @@ pub mod audio_dump;
 pub mod audio_gain;
 pub mod bandwidth;
 pub mod capture;
+pub mod ctl;
 pub mod decode;
 pub mod diag_upload;
 #[cfg(test)]
@@ -34,6 +35,7 @@ mod end_to_end_test;
 pub mod fragment;
 pub mod leveller;
 pub mod logbuf;
+pub mod logfile;
 pub mod net;
 pub mod nack;
 pub mod presets;

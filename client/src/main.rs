@@ -37,8 +37,13 @@ const USAGE: &str = "\
 Simple Screensharing client
 
 Usage: simple-screensharing-client [OPTIONS]
+       simple-screensharing-client --ctl <command>
 
 Opens the desktop (egui) window.
+
+`--ctl` controls every running instance at once, to bind Hotkeys on your desktop
+(webcam start/stop/toggle, screenshare stop, audio stop, hangup, kill); see
+`--ctl help`. Linux only.
 
 Options:
       --gallery          Open the widget gallery (design QC) instead of the app.
@@ -146,14 +151,31 @@ fn init_logging() {
         }),
         Err(_) => Targets::new().with_default(LevelFilter::INFO),
     };
+    // The log file (superdoc/features/log-file.md): ours INFO and above, nothing from other crates (quinn and
+    // friends can print addresses), whatever RUST_LOG says, so the file is always safe to hand to someone.
+    let file_layer = simple_screensharing_client::logfile::log_dir()
+        .and_then(|dir| {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            simple_screensharing_client::logfile::LogFile::open(&dir, std::process::id(), secs).ok()
+        })
+        .map(|f| {
+            let f: &'static _ = Box::leak(Box::new(f));
+            let only_ours = Targets::new()
+                .with_target("simple_screensharing_client", LevelFilter::INFO)
+                .with_target("simple_screensharing_protocol", LevelFilter::INFO);
+            tracing_subscriber::fmt::layer().with_ansi(false).with_thread_names(true).with_writer(f).with_filter(only_ours)
+        });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_ansi(ansi).with_writer(writer).with_filter(filter))
         .with(simple_screensharing_client::logbuf::layer())
+        .with(file_layer)
         .init();
+    tracing::info!("simple-screensharing client {} (commit {})", env!("CARGO_PKG_VERSION"), env!("SSS_GIT_COMMIT"));
     // The default hook prints to stderr only (absent in a Windows release build, and not in the
     // ring): log the panic, then let the default hook do its usual job.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Message and location only (never a backtrace or state).
         tracing::error!("panic: {info}");
         default_hook(info);
     }));
@@ -170,6 +192,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run() -> anyhow::Result<()> {
+    // `--ctl` is a plain command line: it returns before any window, tokio, GStreamer, logging or GPU setup.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--ctl") {
+        #[cfg(windows)]
+        attach_parent_console();
+        std::process::exit(simple_screensharing_client::ctl::run(&args[1..]));
+    }
     #[cfg(windows)]
     use_bundled_gstreamer();
     let mode = match parse_args(std::env::args().skip(1)) {

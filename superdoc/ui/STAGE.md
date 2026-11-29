@@ -157,6 +157,19 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
   username"); "profile picture" is the app's existing avatar. Browser twin: `docs/js/ui/stage.js`
   `viewersChip`, `features/website/viewer-features.md` "Who watches my share".
 
+**The control bar while you are not in the call** (row 192, `Bar::idle`, a joined room whose `AppState::in_call` is false): the
+middle holds **only** Room settings (its own small group), the green **Pick up** button (`ctl.pickup`, `call`, `theme::SUCCESS`,
+64x50, the twin of Leave, `call_btn`) and the red button, which is then **Disconnect** (`logout` icon, still rect `ctl.leave`,
+`UiAction::Leave`, no confirm: nothing is at stake). No Share, Audio, Webcam, Layout, Level or people button; hide sidebar, Copy invite
+link, pop out and fullscreen stay at the sides. The people strip stays and streams are **preview tiles without Watch, Listen or
+Pop out** (`tile::idle_tile` returns before the button row and the `⋯` menu), so no `watch.N` rect exists, and a **right click on such a tile opens no menu** (`stage/mod.rs`, only rooms in the call). The people strip is **always shown while not in the call**, even if you had hidden it with the People button (that button is gone then; the saved `strip_hidden` is untouched, so the strip is hidden again after pick-up). In the call the red button is
+**Leave call** (hang up, `call_end`, `UiAction::HangUp`: watches and your shares into the room stop, the room stays connected;
+`AppState::hang_up` at once, **no confirm**). *Why no confirm (row 207):* hang-up is cheap to undo (the room stays connected; pick up again), and the `--ctl hangup` hotkey command hangs up with no dialog, so the button behaves the same; only Disconnect (`Modal::LeaveConfirm`) still asks. *Why (user, row 192):* D4 "Dont disconnect the room, only
+switch to 'not in call'"; D6 "If already disconnected, the red button should turn into a disconnect button" (read as: already out of
+the call): red is hang-up in the call and disconnect outside it, next to the green pick-up. The state is read from `in_call` where
+needed; there is no fifth `ConnState`. `apply.rs` also drops a stray `Watch`, `ToggleListen`, share, webcam or audio action for a room not
+in the call (also `GoLive`, `MoveDestination`, `MoveCaptureHere`). Share targets (`share::is_target`) list only rooms in the call. **Hang-up drops a staged share:** `App::poll_staged` treats a room that left the call like a vanished room, drops the staged entry, stops its capture and closes its "Set up your stream" modal, so a picker answered afterwards cannot go live into the room you left.
+
 **The control bar** (task I3, `stage/bar.rs`; the replica's `.ctlrow`): `[hide sidebar][Copy invite link]` left (a right click opens a small menu: Copy join link, Copy browser direct link; `BarMenu::Invite`), two button
 groups and Leave in the middle, `[pop out][fullscreen]` right (Watched has no Invite, Room settings or Leave and shows
 Share and audio only while you have a share to act on, in the room you share in). **Share screen, Share audio, Webcam,
@@ -179,16 +192,16 @@ destination's live params, so an automatic codec fallback (AV1 -> H.265 -> H.264
 never went live stay unsaved. Its arrow opens the **Share menu** (Off / Ready / Live header with pill, size,
 codec and rate; Preset (with its caption) and then FPS for the live destination or the next stream (2026-11-05: Preset above FPS, a preset lit only on an exact FPS + encoding + keyframe match); Change source, All stream settings…, Go live
 in / Stop sharing; a recovering or encoder-bound note). *Share audio* (I7) is a share of its own, **no screen needed** (it was "next to a screen only" until 2026-11-04): one click turns **Desktop audio** on (the icon goes `music_note`, green), the next turns it off; its arrow opens the **audio menu** (`share::audio_menu`: heading "Audio source", No audio, Desktop audio with the sub-line "Everything you hear" / "... minus N excluded", then every app under its **source group** heading (Games, Browsers, Media, Voice chat, Devices, Other) with a live level meter, a Mute shared audio switch while sharing, and "All audio settings…"). Picking a row starts, switches or stops the share in the room the bar acts on at once. "All audio settings…" opens the **audio settings menu** (`audio_settings.rs`, `Modal::AudioSettings`): Source card (the Audio dropdown, `menu::select`), Volume card (**Boost** 50-200 %, moved here from Settings > Shared audio), Desktop audio card (the **exclusion list**: Add opens a popover, `PopoverKind::AudioExclude`, with the sources detected now and an "Or enter a name" field; every entry has Remove), footer `[Stop sharing audio | Share desktop audio][fill][Done]`. Why and the audio side: `features/audio/desktop-audio.md` "desktop audio ... (task I7)"; Linux only. *Webcam* (I8) is a share of its own, no screen needed: click starts it (the saved
-camera in its saved mode, into the room the bar acts on; from another room it **moves**) and the next click stops it; its
+camera in its saved mode, into the room the bar acts on, **in addition to** any room it is already on in: one camera, one destination per room) and the next click stops it in **that room only**; its
 arrow opens **only** the camera list (name and `/dev/video0` under it, the current one ticked; a new camera resets the
 mode) and "All webcam settings…" (`share::webcam_menu`, `BarMenu::Webcam`). It is disabled with the reason as its tooltip
 when there is no `v4l2src` plugin, no camera ("Looking for cameras…" while the first listing runs) or off Linux, and a
 running webcam lights it green. Layout menu: Split / Crop / Floating (two-line items), **Webcam in picture** (per view, on by default),
 Always show names, **Show stats** (numbers on every stream's name tag while hovered), Hide my own streams (removes your screen and webcam, in-picture webcam included, from your stage only,
-others still see them), **Hide when unfocused** (on by default: your own screen's live preview stops while the window is unfocused; off keeps it running; your webcam never stops; `features/self-preview.md`, user request 2026-11-11), Reset sizes and positions (also forgets the PIP spots and sizes). Room settings menu: header, Auto-connect, Rename, Copy invite link, Copy browser direct link (the web client's address with the invite link in its `#join=` fragment, `ui/direct_link.rs`; `architecture/protocol-spec.md` §11.4; browser twin: `features/website/direct-link.md`), Leave room, Forget room (the modals
+others still see them), **Hide when unfocused** (on by default: your own screen's live preview stops while the window is unfocused; off keeps it running; your webcam never stops; `features/self-preview.md`, user request 2026-11-11), Reset sizes and positions (also forgets the PIP spots and sizes). Room settings menu: header, Auto-connect, Rename, Copy invite link, Copy browser direct link (the web client's address with the invite link in its `#join=` fragment, `ui/direct_link.rs`; `architecture/protocol-spec.md` §11.4; browser twin: `features/website/direct-link.md`), Pick up / Leave call (joined rooms), Disconnect, Forget room (the modals
 the old header used). Bar layout and narrow windows: see "Narrow windows" in `APP-SHELL.md`.
 
-**Right click on a sidebar room row** (2026-11-05) opens this same Room settings menu at the pointer, for the clicked room (open or not, connected or not: Connect instead of Leave); a left click still selects, a right click never changes the open room. Native: `PopoverKind::RoomMenu(RoomKey)`, set by `sidebar.rs` `paint_lines` (`secondary_clicked`), drawn by `stage/menus.rs` `room_key_popover` at the top of `sidebar::show_body` (before the rows, so a right click on another row queues its open after the old menu's click-outside close); body is the shared `room_menu`. *Why:* user, "on desktop, make sure that right clicking a room in the left view opens the same context menu, as the bottom button bar has".
+**Right click on a sidebar room row** (2026-11-05) opens this same Room settings menu at the pointer, for the clicked room (open or not, connected or not; a room that is not connected shows Disconnect greyed out, the Connect button lives in the room body, `room.rs` `room_body`); a left click still selects, a right click never changes the open room. Native: `PopoverKind::RoomMenu(RoomKey)`, set by `sidebar.rs` `paint_lines` (`secondary_clicked`), drawn by `stage/menus.rs` `room_key_popover` at the top of `sidebar::show_body` (before the rows, so a right click on another row queues its open after the old menu's click-outside close); body is the shared `room_menu`. *Why:* user, "on desktop, make sure that right clicking a room in the left view opens the same context menu, as the bottom button bar has".
 
 **The people strip and hover card** (task I3, `stage/strip.rs`): one 64 px cell per person (you first); ring, avatar, LIVE
 badge and name hang off **one centre line** (the pixel-snapped avatar rect's) with and without audio, and the green ring is
@@ -290,14 +303,14 @@ and the pop-out windows keep their older twin (`popout::overlay_shown`).
 
 - **Your webcam** is an item of your own stage like your screen (`Kind::Mine`, `ItemId.label == "Webcam"`, `who == ""`):
   a tile `You · Webcam` with the live preview (while the window is focused, else the placeholder "Your webcam · live"),
-  a viewer chip and a Webcam settings button (not Stream settings), its `⋯` menu says Webcam settings… / Stop webcam.
+  a viewer chip and a Webcam settings button (not Stream settings), its `⋯` menu says Webcam settings… / Stop webcam (this room only; `UiAction::StopWebcam(room)`).
   Someone else's webcam is a stream whose label starts with `Webcam` (`webcam::is_webcam_label`): an idle tile with a
   Watch button, a watched tile with a `videocam` icon in its tag and no audio row ("No audio in this stream").
 - **The webcam modal** (width `MODAL_W_WIDE`): *Source* card with **Camera** and **Mode** dropdowns (`menu::select`; the Mode
   list holds every mode the camera really offers, `1280×720 · 30 fps · MJPG`, usable ones first, and opens scrolled to
   the current one), *Compression* with **Codec** (when the machine encodes more than one) and **Bitrate** (200-12000,
-  `Set by upload budget` in Absolute bandwidth mode), the fixed-encoder note, footer `[Start webcam | Stop webcam][fill][Done]`.
-  Everything acts at once; camera and mode restart a running webcam, codec and bitrate change it live.
+  `Set by upload budget` in Absolute bandwidth mode), the fixed-encoder note, footer `[Start webcam | Stop webcam][fill][Done]` (acts on the modal's room only; picking up a room never turns the webcam on there).
+  Everything acts at once; camera and mode restart a running webcam in every room it was on in, codec and bitrate change it live.
   Opened from the arrow's item, the tile's gear and `⋯`, and the sidebar's Outgoing popover (`Modal::WebcamSettings`).
 - **Webcam in picture** (Layout menu checkbox, **per view** and **on until switched off** since 2026-11-04 (#131): `StageSettings::pip`,
   `UiAction::SetStagePip`) moves a person's webcam into their first screen share that is **playing on this stage**

@@ -37,6 +37,9 @@ appending. This file stays in context for the whole session.
 - **Gamescope capture** (row 142) — sharing a gamescope session's PipeWire `Video/Source` node directly, with no portal or picker. `features/stream/capture-sources.md`.
 - **Wanted stream** — a watch carried over a reconnect, identified by owner name + kind + label, never by `ConnId`/`StreamId`. `session::WantedStream`, `architecture/client-reconnect-and-watches.md`.
 
+- **In the call / not in the call** — a connected room is "not in the call" until you pick up: you see people and previews, watch nothing, share nothing. `AppState::in_call`; `ui/STAGE.md`.
+- **Pick up** — the green bar button that puts a connected room into the call (and, with auto-watch, watches what runs). `ui/STAGE.md`.
+- **Hang up vs Disconnect** — red button in the call = hang up (room stays connected); outside it = Disconnect (room closes). Room menu has both. `ui/STAGE.md`.
 - **Join link** — `server|room-id|key[|certhash[|name]]`: everything a client needs to enter a room; the optional name is a percent-encoded suggestion. `architecture/protocol-spec.md` §11.4.
 - **Cert hash** (`certhash`) — SHA-256 of the relay's leaf TLS certificate, base64url; what a browser pins via WebTransport `serverCertificateHashes`. `architecture/protocol-spec.md` §11.3.
 - **vbox / hbox / slot / fill** — the egui layout model: vertical container, `HBox` row, fixed-width cell, and the cell taking the remaining width (browser: `V`/`H`/`SL`/`FILL`). `ui/STYLING-GUIDE.md`.
@@ -50,6 +53,7 @@ appending. This file stays in context for the whole session.
 - **Capture domain** — which memory the capture tee carries (`CaptureDomain`): GPU (DMA-BUF to VA memory) or System (CPU, software x264). `features/stream/capture-pipeline.md`.
 - **RateCap** — `capture::branch::RateCap`: the per-destination fps limiter on a branch's valve; a cap, never a floor. `features/stream/capture-pipeline.md`.
 - **stableKey** (browser) — a stream's identity across reconnects: room + sharer name + kind + label; the native equivalent is **Wanted stream**. `features/website/stage.md`.
+- **Hotkeys / ctl** — `simple-screensharing --ctl <command>`: a CLI that controls every running native instance (webcam, screenshare, audio, hangup, kill) for desktop key bindings. `features/ctl.md`.
 - **Live preview** (own-tile preview, #78) — the sharer's own Stage tile with a live picture of what they capture, while focused; not the ~30 s room-preview thumbnails. `features/self-preview.md`.
 - **On air vs starting** (UI) — a share's phase in a room (`ui::MyPhase`): on air = a destination is Live, Rebuilding or Stalled; starting = only Starting ones. `meta/glossary-details.md`, `ui/SHARE-FLOW.md`.
 - **Direct link** (browser direct link, row 179) — `<site URL>#join=<encoded join link>`: opens and saves the room in the browser; the key stays in the fragment. `features/website/direct-link.md`.

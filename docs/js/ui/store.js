@@ -113,7 +113,10 @@ export function loadSettings() {
     // Notification sounds volume, percent 0-100 (0 = silent), separate from every stream's volume (I9; `sounds.js`). Default 50.
     soundVol: Number.isFinite(s.soundVol) ? Math.min(100, Math.max(0, Math.round(s.soundVol))) : 50,
     // Upload bandwidth, same two modes as native: per-stream maximum, or one absolute total split across every stream.
-    bw: Object.assign({ mode: "absolute", total: 12000, floor: 3000 }, s.bw || {}),
+    // Default Per-stream maximum (like native `BandwidthMode`). `bwDefault2` marks settings written since that default: saveSettings stores the whole
+    // object, so an older file holds "absolute" for people who never opened the card; it is reset to per-stream once, a later choice sticks.
+    bw: Object.assign({ mode: "per_stream", total: 12000, floor: 3000 }, s.bw || {}, s.bwDefault2 === true ? {} : { mode: "per_stream" }),
+    bwDefault2: true,
     // Defaults for the next stream (the staged stream-settings modal starts from these).
     // The presets are Text, Quality and Gaming (I2); a stored "balanced" or "low_latency" (and anything unknown) is Quality, like the
     // native settings file (`rooms::StartStreamDefaults`).
@@ -194,7 +197,7 @@ export function invalidate() {
   setTimeout(run, 100);
 }
 
-/** One line of the connection log (Settings > Connection): `kind` is "lost" | "back" | "stream" | "recover". The user has no console on a phone, so every
+/** One line of the connection log (Settings > Connection): `kind` is "lost" | "back" | "stream" | "recover" | "sound" (a notification sound and why it played). The user has no console on a phone, so every
  *  drop of a watch writes its reason here. Kept in memory for the page's life, newest last, at most 80 lines. */
 export function dropLog(kind, text) {
   const last = S.dropLog[S.dropLog.length - 1];

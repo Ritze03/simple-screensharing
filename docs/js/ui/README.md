@@ -13,7 +13,7 @@ all paths relative so GitHub Pages can serve `docs/` under `/simple-screensharin
 | `stage-geom.js` | the pure stage maths, a port of native `stage/geom.rs` (grid, bars, `dragBar`, floating windows, `cardKeeps`, and since I10 the webcam-in-picture maths `layoutPip`, `pipAt`, `snapPip`, `movePip`, `resizePip`) with the same tests |
 | `pip.js` | one webcam in picture (task I10): the element (persistent canvas / preview re-adopted), `placePip`, its pointer drag (move, resize, snap on release), the PIP inside a stream's fullscreen stage |
 | `chrome.js` | the pure fullscreen auto-hide rule, a port of native `stage/chrome.rs` |
-| `bar.js` | the control bar: split buttons (Share screen, Share audio, Webcam, Layout, Room settings), Level loudness (`#btn-level`), people, Leave, pop out, fullscreen |
+| `bar.js` | the control bar (the Webcam button is enabled by `capabilities().canShareStream`, no `MediaStreamTrackProcessor` needed, see `superdoc/features/website/phone.md`): split buttons (Share screen, Share audio, Webcam, Layout, Room settings), Level loudness (`#btn-level`), people, Leave, pop out, fullscreen |
 | `menus.js` | every dropdown and context menu in one style: the bar's menus, the stream menu, the avatar picker, dropdown fields (`selectField`), "Also send to / Move to" |
 | `actions.js` | the hooks `app.js` hands the stage modules (`A.render`, `A.openStreamModal`, ...): they cannot import it |
 | `dom.js` | `h()` plus the layout primitives (`V`/`H`/`SL`/`FILL` = vbox/hbox/slot/fill) and the row patterns shared with the egui port (`ctrlRow`, `roomRow`, `sharerRow`, `destRow`, `btnRow`, `modalShell`), the avatar builder (`avatarEl`, `avatarBg`, `emojiInfo`, `pickEmoji`) |
@@ -23,7 +23,7 @@ all paths relative so GitHub Pages can serve `docs/` under `/simple-screensharin
 | `origin.js` | which window (main or the stage pop-out) a modal or toast opens in: the one the user last pressed in (row 184) |
 | `popout.js` | pop-outs: a stream in Document Picture-in-Picture (fallback Fullscreen; the fullscreen stage is also the tile double-click; it survives a reconnect, `rebind`), and the whole stage in a PiP window (`popStage`) |
 | `wakelock.js` | Screen Wake Lock while watching/sharing (or joined, on a phone): `syncWakeLock()` from `render()`, re-acquired on visible and on tap |
-| `sounds.js` | notification sounds (task I9): the four generated sounds (WebAudio, the replica's definitions), the pure edge detector `RoomSounds` (a port of native `sounds::RoomSounds`: viewer-set compare, stream-key diff, quiet after a resume), the `Gate`, `SoundOut.play` (the one exit; replaced by the harness) |
+| `sounds.js` | notification sounds (task I9): the four generated sounds (WebAudio, the replica's definitions), the pure edge detector `RoomSounds` (a port of native `sounds::RoomSounds`: viewer-set compare, stable-key stream diff, a 5 s grace for leave / stop, quiet after a resume), `flushSounds` (plays, logs each sound's cause to the Connection log), the `Gate`, `SoundOut.play` (the one exit; replaced by the harness) |
 | `i18n.js` | en/de dictionary, `t(key, vars)` with the native `%{var}` placeholders. German is the informal "du" form with the native terms (identical strings where key and English text match `client/locales/de.yml`) |
 
 ## Design notes (the why)

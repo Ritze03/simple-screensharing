@@ -987,6 +987,17 @@ pub struct RoomSession {
     /// same way as `rewatch`, but kept apart because the deadlines differ
     /// per entry and the two have different causes.
     pub resume_after_stop: Vec<(WantedStream, Instant)>,
+
+    /// Whether this client is "in the call" in this room. A purely local state: the wire and the relay
+    /// have no call concept (connected = in the roster; watching = a private per-stream Subscribe).
+    /// `false` for every freshly connected room (auto-connect and manual connect alike): the user sees
+    /// the people and who is sharing, but nothing is watched until [`AppState::pick_up`]. Set by
+    /// `pick_up`, cleared by [`AppState::hang_up`], carried over a reconnect in
+    /// [`ReconnectState::in_call`].
+    ///
+    /// `Why` a client-only flag: "the running relay stays untouched"; a call on the wire would need a
+    /// relay change for what is only a choice of this client to start watching.
+    pub in_call: bool,
 }
 
 impl RoomSession {
@@ -1045,7 +1056,8 @@ impl RoomSession {
     /// both are empty (the normal case), so `drain_events` calls it for every
     /// room every pass.
     pub fn apply_rewatch(&mut self, now: Instant) {
-        if self.rewatch.is_empty() && self.resume_after_stop.is_empty() {
+        // Not in the call: nothing starts watching by itself (hang-up clears both lists anyway).
+        if !self.in_call || (self.rewatch.is_empty() && self.resume_after_stop.is_empty()) {
             return;
         }
         if self.rewatch_deadline.is_some_and(|deadline| now >= deadline) {
@@ -1231,6 +1243,13 @@ impl RoomSession {
         self.streams.iter().filter(|s| s.owner != me).map(|s| s.owner).collect::<std::collections::HashSet<_>>().len()
     }
 
+    /// A stream's identity for the notification sounds across a restart: owner's display name + kind + label
+    /// (`sounds::stream_key`). An owner no longer in the roster falls back to the connection id.
+    fn sound_key(&self, owner: ConnId, kind: StreamKind, label: &str) -> String {
+        let name = self.members.iter().find(|m| m.conn_id == owner).map_or_else(|| format!("{owner:016x}"), |m| m.display_name.clone());
+        crate::sounds::stream_key(&name, kind, label)
+    }
+
     /// Record that `info.owner` has started a stream: bump their member
     /// row's `stream_count` and drop `info` into `streams`, replacing any
     /// existing entry for the same `(owner, stream_id)` pair rather than
@@ -1370,6 +1389,10 @@ impl RoomSession {
     /// Idempotent and allocation-light; returns immediately in the common
     /// case of nothing being watched at all.
     pub fn sync_audio_watches(&mut self) {
+        // Not in the call: no audio watch may start; hang-up has already torn every one down.
+        if !self.in_call {
+            return;
+        }
         if self.watches.lock().unwrap().is_empty() && self.audio_watches.lock().unwrap().is_empty() {
             return;
         }
@@ -1573,6 +1596,9 @@ pub struct ReconnectState {
     shares: Vec<SuspendedShare>,
     wanted: Vec<WantedStream>,
     was_active_room: bool,
+    /// The room's [`RoomSession::in_call`] when the connection dropped, put back on the new session:
+    /// a reconnect is not a new connect, so it keeps the state the room had.
+    in_call: bool,
     /// Set by the legacy no-key `cancel_connect()`; the entry is dropped at the
     /// next poll unless `start_connect`/`reconnect_now` revives it first. See
     /// `AppState::cancel_connect`.
@@ -1730,7 +1756,9 @@ pub struct AppState {
     pub webcams_requested: bool,
     /// A webcam start that waits for the running or stopping webcam to be gone first (a camera can be opened
     /// once): the room it goes to. Started by [`AppState::poll_capture_states`].
-    webcam_start_after_stop: Option<RoomHandle>,
+    webcam_start_after_stop: Vec<RoomHandle>,
+    /// Rooms to add to the running webcam once its capture is `Active` (it was still `Starting`).
+    webcam_join_when_active: Vec<RoomHandle>,
     /// Rate limiting, hysteresis and last-allocation bookkeeping for
     /// Absolute-Maximum mode. Never persisted: it describes this session's
     /// live encoders.
@@ -1971,7 +1999,8 @@ impl Default for AppState {
             webcams: Vec::new(),
             webcams_rx: None,
             webcams_requested: false,
-            webcam_start_after_stop: None,
+            webcam_start_after_stop: Vec::new(),
+            webcam_join_when_active: Vec::new(),
             bandwidth: BandwidthController::new(),
             pending_destinations: Vec::new(),
             recoveries: IndexMap::new(),
@@ -2483,6 +2512,7 @@ impl AppState {
     fn stage_share_of(&mut self, node: Option<capture::gamescope::Node>) -> CaptureSourceId {
         let capture_id = self.alloc_capture_id();
         let framerate = self.framerate;
+        tracing::info!("screen share starting: capture {capture_id:?}, {framerate} fps, {}", if node.is_some() { "direct node" } else { "portal" });
         let (tx, rx) = oneshot::channel();
         self.captures.insert(
             capture_id,
@@ -2686,6 +2716,15 @@ impl AppState {
         let ShareStatus::Active(ShareHandle::Video(handle)) = &capture.status else {
             unreachable!("just checked the capture is an active video capture");
         };
+        tracing::info!(
+            "room#{}: share destination {destination_id:?} (stream {stream_id}) starting: {:?} {}x{} at {} fps, {} kbps",
+            room_handle.0,
+            params.codec,
+            params.width,
+            params.height,
+            params.framerate,
+            params.bitrate_kbps
+        );
         let rx = handle.spawn_add_destination(&client, stream_id, DestKey(destination_id.0), params);
 
         capture.destinations.insert(
@@ -3285,6 +3324,7 @@ impl AppState {
     ) -> Result<(), String> {
         let capture_id = self.alloc_capture_id();
         let destination_id = self.alloc_destination_id();
+        tracing::info!("audio share starting: capture {capture_id:?}");
 
         let Some(room) = self.rooms.get_mut(&room_handle) else { return Ok(()) };
         let stream_id = room.next_stream_id;
@@ -3476,6 +3516,7 @@ impl AppState {
         let Some(capture) = self.captures.get_mut(&capture_id) else {
             return;
         };
+        tracing::info!("share stop: capture {capture_id:?} ({:?})", capture.kind);
         if matches!(capture.status, ShareStatus::Starting(_)) {
             // Cancel a capture whose start is still in flight (e.g. the OS
             // screen picker is open). Tear-down-on-arrival, not cancel-early:
@@ -4034,19 +4075,43 @@ impl AppState {
         Some(capture::webcam::Spec { device: cam.device.clone(), mode: cam.modes[m].clone() })
     }
 
-    /// Our running webcam (not one that is stopping) and the room it goes to. At most one: a camera can be
-    /// opened once.
-    pub fn webcam_share(&self) -> Option<(CaptureSourceId, RoomHandle)> {
-        self.captures
-            .iter()
-            .filter(|(_, c)| c.is_webcam() && !matches!(c.status, ShareStatus::Stopping(_)))
-            .find_map(|(id, c)| c.destinations.values().next().map(|d| (*id, d.room)))
+    /// Our running webcam capture (not one that is stopping). At most one: a camera can be opened once, and
+    /// it is sent to every room through that one capture, like a screen share's fan-out.
+    pub fn webcam_capture(&self) -> Option<CaptureSourceId> {
+        self.captures.iter().find(|(_, c)| c.is_webcam() && !matches!(c.status, ShareStatus::Stopping(_))).map(|(id, _)| *id)
     }
 
-    /// Start (or move) the webcam share into `room_handle`: its own capture, no screen share needed (the plan's
-    /// "own room"). Moving it from another room stops the running one first, and any start waits until no
-    /// webcam capture is left, because a camera can only be opened once ([`Self::poll_webcam_start`]).
-    /// `Err` is a message for the user: no `v4l2src`, not Linux, no camera.
+    /// Every room our webcam is on in (a destination exists, even if still `Starting`), in the order they were
+    /// added. Empty when the webcam is off. Rooms still queued behind a stopping capture are not listed yet.
+    pub fn webcam_rooms(&self) -> Vec<RoomHandle> {
+        self.webcam_capture().and_then(|id| self.captures.get(&id)).map(|c| c.destinations.values().map(|d| d.room).collect()).unwrap_or_default()
+    }
+
+    /// [`Self::webcam_rooms`] plus the rooms whose start is still queued (behind a stopping capture or a
+    /// starting one). What "the webcam is on" means for the ctl: a start that was just asked for counts.
+    pub fn webcam_rooms_or_pending(&self) -> Vec<RoomHandle> {
+        let mut rooms = self.webcam_rooms();
+        for r in self.webcam_start_after_stop.iter().chain(self.webcam_join_when_active.iter()) {
+            if !rooms.contains(r) {
+                rooms.push(*r);
+            }
+        }
+        rooms
+    }
+
+    /// The webcam's capture and destination in `room`, if it is on there.
+    pub fn webcam_in(&self, room: RoomHandle) -> Option<(CaptureSourceId, DestinationId)> {
+        let id = self.webcam_capture()?;
+        let dest = self.captures.get(&id)?.destinations.iter().find(|(_, d)| d.room == room).map(|(d, _)| *d)?;
+        Some((id, dest))
+    }
+
+    /// Turn the webcam on in `room_handle` (the room's button, later the ctl's `webcam start`). One camera
+    /// capture feeds every room: a running webcam gets one more destination (no-op when it is already there),
+    /// otherwise a capture is started, and no other room is touched. A start waits until no webcam capture is
+    /// left, because the old pipeline still holds the device while it is `Stopping`
+    /// ([`Self::poll_webcam_start`]), and a room added while the capture is still `Starting` joins once it is
+    /// running. The room must be in the call. `Err` is a message for the user: no `v4l2src`, not Linux, no camera.
     pub fn start_webcam(&mut self, room_handle: RoomHandle) -> Result<(), String> {
         match capture::webcam::unavailable() {
             Some(capture::webcam::Unavailable::Platform) => return Err(t!("errors.webcam_platform").to_string()),
@@ -4056,34 +4121,89 @@ impl AppState {
         if self.webcam_spec().is_none() {
             return Err(t!("errors.webcam_none_found").to_string());
         }
-        if !self.rooms.contains_key(&room_handle) {
+        if !self.rooms.get(&room_handle).is_some_and(|r| r.in_call) {
             return Ok(());
         }
-        if let Some((running, _)) = self.webcam_share() {
-            self.stop_share(running);
+        if self.webcam_in(room_handle).is_some() || self.webcam_join_when_active.contains(&room_handle) || self.webcam_start_after_stop.contains(&room_handle) {
+            return Ok(());
         }
-        self.webcam_start_after_stop = Some(room_handle);
+        if self.webcam_capture().is_some() {
+            self.webcam_join_when_active.push(room_handle);
+        } else {
+            self.webcam_start_after_stop.push(room_handle);
+        }
         self.poll_webcam_start();
         Ok(())
     }
 
-    /// Stop the webcam share, and a start that was waiting.
+    /// Turn the webcam off in `room` only. The last room gone stops the capture (the camera is released). Also
+    /// cancels a start of `room` that was still queued.
+    pub fn stop_webcam_in(&mut self, room: RoomHandle) {
+        self.webcam_start_after_stop.retain(|r| *r != room);
+        self.webcam_join_when_active.retain(|r| *r != room);
+        if let Some((capture_id, destination_id)) = self.webcam_in(room) {
+            // The capture goes with its last destination: rooms still waiting to join it start a fresh one.
+            if self.captures.get(&capture_id).is_some_and(|c| c.destinations.len() <= 1) {
+                for r in std::mem::take(&mut self.webcam_join_when_active) {
+                    if !self.webcam_start_after_stop.contains(&r) {
+                        self.webcam_start_after_stop.push(r);
+                    }
+                }
+            }
+            self.stop_destination(destination_id);
+        }
+    }
+
+    /// Stop the webcam in every room, and any start that was waiting.
     pub fn stop_webcam(&mut self) {
-        self.webcam_start_after_stop = None;
-        if let Some((running, _)) = self.webcam_share() {
+        self.webcam_start_after_stop.clear();
+        self.webcam_join_when_active.clear();
+        if let Some(running) = self.webcam_capture() {
             self.stop_share(running);
         }
     }
 
-    /// A webcam start that was waiting for the old webcam capture to finish stopping goes ahead once none is left.
+    /// Drive queued webcam starts. Once no webcam capture is left (the old one finished stopping), the queued
+    /// rooms start one capture, the first room as its destination and the rest joining it; rooms that joined
+    /// while the capture was `Starting` get their destination once it is running. Rooms that left the call
+    /// meanwhile are dropped. Called from `poll_capture_states`.
     fn poll_webcam_start(&mut self) {
-        let Some(room) = self.webcam_start_after_stop else { return };
-        if self.captures.values().any(LocalCapture::is_webcam) {
-            return;
-        }
-        self.webcam_start_after_stop = None;
-        if let Some(spec) = self.webcam_spec() {
-            self.start_webcam_now(room, spec);
+        let in_call: std::collections::HashSet<RoomHandle> = self.rooms.iter().filter(|(_, r)| r.in_call).map(|(h, _)| *h).collect();
+        self.poll_webcam_queue(&in_call);
+    }
+
+    /// [`Self::poll_webcam_start`] with the set of in-call rooms given (so the queue logic is testable without rooms).
+    fn poll_webcam_queue(&mut self, in_call: &std::collections::HashSet<RoomHandle>) {
+        self.webcam_start_after_stop.retain(|r| in_call.contains(r));
+        self.webcam_join_when_active.retain(|r| in_call.contains(r));
+        match self.webcam_capture() {
+            Some(id) => {
+                let active = self.captures.get(&id).is_some_and(|c| matches!(c.status, ShareStatus::Active(ShareHandle::Video(_))));
+                let mut queued = std::mem::take(&mut self.webcam_start_after_stop);
+                if !active {
+                    self.webcam_join_when_active.append(&mut queued);
+                    return;
+                }
+                queued.append(&mut self.webcam_join_when_active);
+                for room in queued {
+                    if self.webcam_in(room).is_none() {
+                        self.add_destination(id, room, PendingRole::FanOut);
+                    }
+                }
+            }
+            None => {
+                // Rooms that waited for a capture that then failed to start are dropped.
+                self.webcam_join_when_active.clear();
+                if self.captures.values().any(LocalCapture::is_webcam) || self.webcam_start_after_stop.is_empty() {
+                    return;
+                }
+                let first = self.webcam_start_after_stop.remove(0);
+                self.webcam_join_when_active = std::mem::take(&mut self.webcam_start_after_stop);
+                match self.webcam_spec() {
+                    Some(spec) => self.start_webcam_now(first, spec),
+                    None => self.webcam_join_when_active.clear(),
+                }
+            }
         }
     }
 
@@ -4093,6 +4213,12 @@ impl AppState {
     fn start_webcam_now(&mut self, room_handle: RoomHandle, spec: capture::webcam::Spec) {
         let capture_id = self.alloc_capture_id();
         let destination_id = self.alloc_destination_id();
+        tracing::info!(
+            "webcam share starting: capture {capture_id:?}, {}x{} at {} fps",
+            spec.mode.width,
+            spec.mode.height,
+            spec.mode.framerate()
+        );
         let Some(room) = self.rooms.get_mut(&room_handle) else { return };
         let stream_id = room.next_stream_id;
         room.next_stream_id = room.next_stream_id.wrapping_add(1);
@@ -4147,10 +4273,22 @@ impl AppState {
     pub fn set_webcam_settings(&mut self, new: WebcamSettings) {
         let old = std::mem::replace(&mut self.webcam, new.clone());
         save_webcam_settings(&new);
-        let Some((capture_id, room)) = self.webcam_share() else { return };
+        let Some(capture_id) = self.webcam_capture() else { return };
         if old.camera != new.camera || old.mode != new.mode {
-            if let Err(e) = self.start_webcam(room) {
-                note_share_error(&mut self.share_error, e);
+            // A different capture: restart it in every room it was on in.
+            // Rooms still waiting to join or to start restart too, in order, without duplicates.
+            let mut rooms = self.webcam_rooms();
+            for r in self.webcam_join_when_active.iter().chain(&self.webcam_start_after_stop) {
+                if !rooms.contains(r) {
+                    rooms.push(*r);
+                }
+            }
+            self.stop_webcam();
+            for room in rooms {
+                if let Err(e) = self.start_webcam(room) {
+                    note_share_error(&mut self.share_error, e);
+                    break;
+                }
             }
             return;
         }
@@ -4422,6 +4560,7 @@ impl AppState {
         event_rx: mpsc::UnboundedReceiver<ClientEvent>,
         join_string: String,
     ) {
+        tracing::info!("room#{}: connected", handle.0);
         client.set_avatar(&self.emoji);
         let watches: Arc<Mutex<HashMap<(ConnId, StreamId), WatchEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let audio_watches: Arc<Mutex<HashMap<(ConnId, StreamId), AudioWatch>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -4469,6 +4608,7 @@ impl AppState {
                 rewatch: Vec::new(),
                 rewatch_deadline: None,
                 resume_after_stop: Vec::new(),
+                in_call: false,
             },
         );
     }
@@ -4499,6 +4639,7 @@ impl AppState {
             return;
         }
         let Some(room) = self.rooms.shift_remove(&handle) else { return };
+        tracing::info!("room#{}: leaving", handle.0);
         spawn_leave(room.client.clone());
         for destination_id in room.destinations {
             let Some((capture_id, capture, _)) = find_destination(&self.captures, destination_id) else {
@@ -4561,6 +4702,64 @@ impl AppState {
         }
     }
 
+    /// Whether this client is in the call in `handle`'s room ([`RoomSession::in_call`]). For a room
+    /// that is suspended (waiting to reconnect) it is the value the room had when the connection
+    /// dropped ([`ReconnectState::in_call`]), so the UI keeps showing the right state through an
+    /// outage; `false` for an unknown handle.
+    pub fn in_call(&self, handle: RoomHandle) -> bool {
+        match self.rooms.get(&handle) {
+            Some(room) => room.in_call,
+            None => self.reconnects.get(&handle).is_some_and(|r| r.in_call),
+        }
+    }
+
+    /// "Pick up": enter the call in a connected room. Only sets the flag; starting to watch what is
+    /// running is the UI's job. Anything the sound detector collected while out of the call is
+    /// discarded, so the pick-up itself is silent. No-op for an unknown or suspended room.
+    pub fn pick_up(&mut self, handle: RoomHandle) {
+        let Some(room) = self.rooms.get_mut(&handle) else { return };
+        if room.in_call {
+            return;
+        }
+        let _ = room.sounds.drain_for(Instant::now(), false);
+        room.in_call = true;
+    }
+
+    /// "Hang up": leave the call but stay connected. Stops every watch in the room (video and audio,
+    /// each with its unsubscribe, the same as the user stopping it), forgets pending re-watches, and
+    /// stops our own destinations into this room exactly as [`Self::disconnect_room`] does (a capture
+    /// is dropped only when this was its last destination). The `RoomSession` stays in `rooms`:
+    /// no `Leave` is sent, `active_room` is untouched, we stay in the roster.
+    ///
+    /// `Why` destination-scoped and session-keeping: user, "Dont disconnect the room, only switch to
+    /// 'not in call'"; one capture may feed other rooms that are still in their call.
+    pub fn hang_up(&mut self, handle: RoomHandle) {
+        let Some(room) = self.rooms.get_mut(&handle) else { return };
+        room.rewatch.clear();
+        room.rewatch_deadline = None;
+        room.resume_after_stop.clear();
+        // While `in_call` is still true, so `toggle_watch`'s audio sync tears the auto audio down.
+        let video: Vec<(ConnId, StreamId)> = room.watches.lock().unwrap().keys().copied().collect();
+        for (owner, stream_id) in video {
+            room.toggle_watch(owner, stream_id);
+        }
+        let audio: Vec<(ConnId, StreamId)> = room.audio_watches.lock().unwrap().keys().copied().collect();
+        for (owner, stream_id) in audio {
+            room.teardown_audio_watch(owner, stream_id);
+        }
+        room.in_call = false;
+        for destination_id in room.destinations.clone() {
+            let Some((capture_id, capture, _)) = find_destination(&self.captures, destination_id) else {
+                continue;
+            };
+            if capture.destinations.len() <= 1 {
+                self.drop_capture_fire_and_forget(capture_id);
+            } else {
+                self.stop_destination(destination_id);
+            }
+        }
+    }
+
     /// Poll the in-flight connect attempt, if any. Call once per frame.
     ///
     /// Returns what (if anything) just resolved, so a caller with UI-only
@@ -4607,6 +4806,7 @@ impl AppState {
                 ConnectOutcome::Joined(handle)
             }
             Err(e) => {
+                tracing::warn!("connecting to a room failed ({:?})", e.cause);
                 self.status = Status::Error(e.message.clone());
                 self.refresh_status();
                 ConnectOutcome::Failed { error: e.message, from_add_card: pending.from_add_card }
@@ -4657,12 +4857,19 @@ impl AppState {
                     ClientEvent::PresenceDelta(PresenceEvent::StreamStarted(info)) => {
                         // A stream the roster already has is announced again (a label change): not news.
                         let known = room.streams.iter().any(|s| s.owner == info.owner && s.stream_id == info.stream_id);
-                        room.sounds.stream_started(info.owner == room.client.conn_id(), known);
+                        let key = room.sound_key(info.owner, info.kind, &info.label);
+                        room.sounds.stream_started(info.owner == room.client.conn_id(), known, &key);
                         room.note_stream_started(info);
                     }
                     ClientEvent::PresenceDelta(PresenceEvent::StreamStopped { conn_id, stream_id }) => {
                         let known = room.streams.iter().any(|s| s.owner == conn_id && s.stream_id == stream_id);
-                        room.sounds.stream_stopped(conn_id == room.client.conn_id(), known);
+                        let key = room
+                            .streams
+                            .iter()
+                            .find(|s| s.owner == conn_id && s.stream_id == stream_id)
+                            .map(|s| room.sound_key(conn_id, s.kind, &s.label))
+                            .unwrap_or_default();
+                        room.sounds.stream_stopped(conn_id == room.client.conn_id(), known, &key, Instant::now());
                         // Before the roster forgets the stream: ends a watch
                         // of it (no frozen tile) and queues its resume.
                         room.end_watch_of_stopped(conn_id, stream_id, Instant::now());
@@ -4760,8 +4967,16 @@ impl AppState {
             // this pass's events add up to. See `sounds::RoomSounds`.
             let me = room.client.conn_id();
             let mine = room.streams.iter().filter(|s| s.owner == me).map(|s| s.stream_id).collect();
-            room.sounds.viewers(mine, room.viewers.iter().map(|(id, (v, _))| (*id, v.as_slice())));
-            sounds.extend(room.sounds.drain(now));
+            let members = &room.members;
+            let name_of = |c: ConnId| members.iter().find(|m| m.conn_id == c).map(|m| m.display_name.clone());
+            room.sounds.viewers(now, mine, room.viewers.iter().map(|(id, (v, _))| (*id, v.as_slice())), name_of);
+            // A leave or a stop waiting out its grace needs a pass after it, even in an idle window.
+            if room.sounds.grace_pending() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            // Not in the call: the detector keeps running (so its baseline is "what is there now" at
+            // pick-up, no burst) but nothing sounds.
+            tracing::info_span!("room", ?handle).in_scope(|| sounds.extend(room.sounds.drain_for(now, room.in_call)));
 
             // Right after this room's `StreamStarted`/`StreamStopped` events
             // have been applied to `room.streams` — the only inputs that can
@@ -4854,6 +5069,7 @@ impl AppState {
     fn suspend_room(&mut self, handle: RoomHandle, reason: String, cause: CloseCause) {
         let Some(join_string) = self.rooms.get(&handle).map(|r| r.join_string.clone()) else { return };
         let reconnect = !self.shutting_down && retry_delay(cause, 0).is_some() && self.room_store.name_for(&join_string).is_some();
+        tracing::warn!("room#{}: connection lost ({cause:?}); {}", handle.0, if reconnect { "will reconnect" } else { "closing the room" });
         if !reconnect {
             self.status = Status::Error(t!("errors.disconnected", reason = reason).to_string());
             self.disconnect_room(handle);
@@ -4866,6 +5082,7 @@ impl AppState {
         spawn_leave(room.client.clone());
 
         let me = room.client.conn_id();
+        let in_call = room.in_call;
         let wanted = room.wanted_streams();
         // Last-known roster for the People panel, without ourselves and our
         // own streams: those belong to the dead connection's `ConnId`.
@@ -4903,6 +5120,7 @@ impl AppState {
                 shares,
                 wanted,
                 was_active_room,
+                in_call,
                 cancelled: false,
             },
         );
@@ -5076,6 +5294,7 @@ impl AppState {
         match result {
             Ok((client, snapshot, event_rx)) => {
                 let Some(entry) = self.reconnects.shift_remove(&handle) else { return ConnectOutcome::None };
+                tracing::info!("room#{}: reconnected", handle.0);
                 self.insert_room_at(handle, client, snapshot, event_rx, entry.join_string.clone());
                 self.restore_after_reconnect(handle, entry);
                 self.status = Status::Idle;
@@ -5114,6 +5333,8 @@ impl AppState {
             self.active_room = Some(handle);
         }
         if let Some(room) = self.rooms.get_mut(&handle) {
+            // Before `apply_rewatch`, which only runs for a room in the call.
+            room.in_call = entry.in_call;
             room.rewatch = entry.wanted;
             room.rewatch_deadline = Some(now + REWATCH_GRACE);
             // The room replays everything it had (a restarted relay: everyone re-announces and re-watches).
@@ -6659,6 +6880,40 @@ mod ui_ops_tests {
         }
     }
 
+    /// Row 215: a size change of a direct gamescope source is answered by a capture restart (the lost-source path with
+    /// the resize reason), not by the in-place branch swap; any other source still swaps (its new size becomes the
+    /// capture's source size). The test source stands in for both, the seam says which one it pretends to be.
+    #[tokio::test]
+    async fn a_resized_gamescope_source_is_restarted_not_swapped() {
+        let fragment = "videotestsrc is-live=true pattern=ball ! capsfilter name=sourcesize caps=video/x-raw,width=320,height=240,framerate=30/1";
+        for gamescope in [true, false] {
+            let handle = capture::start_capture_from_test_source(30, fragment).await.expect("a test-source capture");
+            if gamescope {
+                handle.test_restart_on_resize();
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(handle.source_caps().width, 320);
+            handle.test_resize_source(400, 300);
+            let mut lost = None;
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(handle.poll_resize(Instant::now()).is_empty(), "no destination here, so no swap request either way");
+                lost = lost.or(handle.source_lost());
+                if lost.is_some() || handle.source_caps().width == 400 {
+                    break;
+                }
+            }
+            if gamescope {
+                assert_eq!(lost.as_deref(), Some(capture::SOURCE_RESIZED_TEXT), "restart, with the resize reason");
+                assert_eq!(handle.source_caps().width, 320, "no swap: the capture keeps the size it was built for");
+            } else {
+                assert!(lost.is_none(), "a normal source is not lost by a size change: {lost:?}");
+                assert_eq!(handle.source_caps().width, 400, "swapped: the new size is the capture's source size");
+            }
+            let _ = handle.stop().await;
+        }
+    }
+
     /// A webcam capture is its own share: the screen-only views of the session ignore it, and it has its wire label.
     #[tokio::test]
     async fn a_webcam_capture_is_labelled_and_is_not_a_screen() {
@@ -6671,11 +6926,11 @@ mod ui_ops_tests {
         c.label = capture::webcam::LABEL.to_string();
         assert!(c.is_webcam());
         assert_eq!(c.wire_label(), "Webcam");
-        assert_eq!(state.webcam_share(), Some((capture_id, RoomHandle(0))));
+        assert_eq!(state.webcam_rooms(), vec![RoomHandle(0)]);
         // A stopping one is gone for the UI.
         let (_tx, rx) = oneshot::channel();
         state.captures.get_mut(&capture_id).unwrap().status = ShareStatus::Stopping(rx);
-        assert_eq!(state.webcam_share(), None);
+        assert!(state.webcam_rooms().is_empty());
     }
 
     /// A webcam brings no audio along: watching only the camera must not subscribe to the sender's audio, and the
@@ -7049,12 +7304,29 @@ mod reconnect_tests {
             shares: Vec::new(),
             wanted: Vec::new(),
             was_active_room: false,
+            in_call: false,
             cancelled: false,
         }
     }
 
     fn connect_err(cause: CloseCause) -> ConnectResult {
         Err(ConnectError { message: format!("{cause:?}"), cause })
+    }
+
+    #[tokio::test]
+    async fn a_waiting_room_reports_the_call_state_it_had() {
+        let (_home, mut state, js) = saved_state("callstate");
+        assert!(!state.in_call(RoomHandle(7)), "unknown handle");
+        state.pick_up(RoomHandle(7)); // no-op for a room without a session
+        let mut entry = fake_entry(RoomHandle(7), &js);
+        entry.in_call = true;
+        state.reconnects.insert(RoomHandle(7), entry);
+        assert!(state.in_call(RoomHandle(7)));
+        state.reconnects.get_mut(&RoomHandle(7)).unwrap().in_call = false;
+        assert!(!state.in_call(RoomHandle(7)));
+        // A hang-up on a room without a session touches nothing.
+        state.hang_up(RoomHandle(7));
+        assert!(state.reconnects.contains_key(&RoomHandle(7)));
     }
 
     #[tokio::test]
@@ -7409,6 +7681,9 @@ mod reconnect_e2e {
         .await;
         let wh = *watcher.rooms.keys().next().unwrap();
         let sh = *sharer.rooms.keys().next().unwrap();
+        // Every connect starts out of the call (`RoomSession::in_call`).
+        watcher.pick_up(wh);
+        sharer.pick_up(sh);
 
         let capture_id = share_test_source(&mut sharer, sh).await;
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "watcher sees the stream", |s| {
@@ -7474,6 +7749,92 @@ mod reconnect_e2e {
         drop(relay);
     }
 
+    /// "In the call" through a real relay: a connect starts out of the call; `pick_up` and `hang_up` flip it; a
+    /// hang-up stops the watch and our own share into that room and keeps the room connected; the flag survives
+    /// a relay restart in both states (and the not-in-the-call room does not start watching by itself).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "spawns a real relay server child process (and a real GStreamer capture)"]
+    async fn call_state_survives_a_reconnect_and_hang_up_keeps_the_room() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        gstreamer::init().expect("gstreamer init");
+        let _home = isolated_config_home();
+        let port = pick_free_udp_port().expect("free port");
+        let relay = spawn_relay_server(port).expect("relay");
+
+        let mut watcher = AppState::default();
+        let mut sharer = AppState::default();
+        let join_string = watcher.create_room(&format!("127.0.0.1:{port}"), "call").expect("create_room").join_string;
+        await_relay(&join_string).await;
+        watcher.join_room(join_string.clone(), "watcher".into(), String::new()).expect("join");
+        sharer.join_room(join_string.clone(), "sharer".into(), "call".into()).expect("join");
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "both joined", |s| !s[0].rooms.is_empty() && !s[1].rooms.is_empty()).await;
+        let wh = *watcher.rooms.keys().next().unwrap();
+        let sh = *sharer.rooms.keys().next().unwrap();
+
+        // A fresh connect is not in the call; an unknown handle never is.
+        assert!(!watcher.in_call(wh) && !sharer.in_call(sh));
+        assert!(!watcher.in_call(RoomHandle(999)));
+        // Hanging up a room that is not in the call is a no-op.
+        watcher.hang_up(wh);
+        assert!(watcher.rooms.contains_key(&wh));
+
+        sharer.pick_up(sh);
+        let capture_id = share_test_source(&mut sharer, sh).await;
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "watcher sees the stream", |s| stream_of(s[0], wh, "sharer").is_some()).await;
+
+        // --- a restart while out of the call: back out of the call, nothing watched ---
+        let relay = restart_relay(relay, port).await;
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(5), "watcher notices the drop", |s| !s[0].rooms.contains_key(&wh)).await;
+        assert!(!watcher.in_call(wh), "a suspended room reports the state it had");
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(15), "both rooms back", |s| s[0].rooms.contains_key(&wh) && s[1].rooms.contains_key(&sh)).await;
+        run_for(&mut [&mut watcher, &mut sharer], Duration::from_secs(1)).await;
+        assert!(!watcher.in_call(wh), "a reconnect is not a pick-up");
+        assert!(watcher.rooms[&wh].watches.lock().unwrap().is_empty() && watcher.rooms[&wh].rewatch.is_empty());
+        assert!(sharer.in_call(sh), "an in-the-call room stays in the call across a reconnect");
+
+        // --- pick up, watch, restart: still in the call and the watch is back ---
+        watcher.pick_up(wh);
+        assert!(watcher.in_call(wh));
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(15), "own destination live", |s| {
+            s[1].captures[&capture_id].destinations.values().all(|d| d.state() == capture::destination::DestinationState::Live)
+                && stream_of(s[0], wh, "sharer").is_some()
+        })
+        .await;
+        let (owner, stream) = stream_of(&watcher, wh, "sharer").unwrap();
+        watcher.rooms.get_mut(&wh).unwrap().toggle_watch(owner, stream);
+        let relay = restart_relay(relay, port).await;
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(5), "watcher notices the second drop", |s| !s[0].rooms.contains_key(&wh)).await;
+        assert!(watcher.in_call(wh));
+        drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(15), "watch resumed", |s| {
+            s[0].in_call(wh) && stream_of(s[0], wh, "sharer").is_some_and(|key| frames_decoded(s[0], wh, key) > 5)
+        })
+        .await;
+
+        // --- hang up: the watcher stops watching, the room stays; the sharer's share into the room stops ---
+        assert!(watcher.in_call(wh));
+        watcher.hang_up(wh);
+        assert!(!watcher.in_call(wh));
+        {
+            let room = &watcher.rooms[&wh];
+            assert!(room.watches.lock().unwrap().is_empty() && room.audio_watches.lock().unwrap().is_empty());
+            assert!(room.rewatch.is_empty() && room.resume_after_stop.is_empty());
+        }
+        assert!(watcher.rooms.contains_key(&wh) && watcher.active_room.is_some());
+
+        assert!(sharer.leave_needs_confirm(sh));
+        sharer.hang_up(sh);
+        assert!(!sharer.in_call(sh) && sharer.rooms.contains_key(&sh));
+        assert!(sharer.rooms[&sh].destinations.is_empty() && sharer.captures.is_empty(), "the capture had one destination: it is dropped");
+        // Still in the roster: the other side keeps seeing us.
+        run_for(&mut [&mut watcher, &mut sharer], Duration::from_secs(1)).await;
+        assert!(watcher.rooms[&wh].members.iter().any(|m| m.display_name == "sharer"));
+        assert!(stream_of(&watcher, wh, "sharer").is_none(), "our share into the room ended");
+
+        watcher.shutdown(Duration::from_secs(2)).await;
+        sharer.shutdown(Duration::from_secs(3)).await;
+        drop(relay);
+    }
+
     /// Notification sounds (task I9) through a real relay and two real `AppState`s: the watcher hears the sharer's
     /// stream start and stop, the sharer hears the watcher join and leave its stream, and nobody hears their own
     /// share start or stop. Counts [`crate::sounds::requested`]: nothing plays (the output is never enabled in tests).
@@ -7497,6 +7858,9 @@ mod reconnect_e2e {
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "both joined", |s| !s[0].rooms.is_empty() && !s[1].rooms.is_empty()).await;
         let wh = *watcher.rooms.keys().next().unwrap();
         let sh = *sharer.rooms.keys().next().unwrap();
+        // Every connect starts out of the call (`RoomSession::in_call`).
+        watcher.pick_up(wh);
+        sharer.pick_up(sh);
         let sharer_conn = sharer.rooms[&sh].client.conn_id();
         // Joining a room, and a member joining it, is not a sound.
         run_for(&mut [&mut watcher, &mut sharer], Duration::from_millis(500)).await;
@@ -7523,7 +7887,17 @@ mod reconnect_e2e {
         run_for(&mut [&mut watcher, &mut sharer], Duration::from_millis(4500)).await;
         assert_eq!(counts(), [1, 0, 1, 0], "one join, however often the relay repeats the list");
 
-        // The watcher stops watching and watches again: a leave, then a join.
+        // A keyframe request is Unsubscribe + Subscribe: the relay shows the sharer a list without the watcher and
+        // right after one with them (row 217). Nobody left, so nothing sounds, not even after the grace.
+        {
+            let client = watcher.rooms[&wh].client.clone();
+            client.unsubscribe(owner, stream).await.expect("unsubscribe");
+            client.subscribe(owner, stream).await.expect("subscribe");
+        }
+        run_for(&mut [&mut watcher, &mut sharer], crate::sounds::GRACE + Duration::from_secs(2)).await;
+        assert_eq!(counts(), [1, 0, 1, 0], "a keyframe request is no leave and no join");
+
+        // The watcher stops watching and watches again: a leave (after the grace), then a join.
         watcher.rooms.get_mut(&wh).unwrap().toggle_watch(owner, stream);
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "sharer hears the leave", |_| requested(Sound::Leave) == 1).await;
         // `Leave` -> `Join` is a pause of at least the gate's second; the counters count requests, not plays.
@@ -7531,8 +7905,8 @@ mod reconnect_e2e {
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "sharer hears the second join", |_| requested(Sound::Join) == 2).await;
         assert_eq!(counts(), [2, 1, 1, 0]);
 
-        // The sharer stops: the watcher hears a stop; the sharer does not hear its viewer "leave" (not even when the
-        // relay's stale-list window of 7 s passes).
+        // The sharer stops: the watcher hears a stop (after the grace); the sharer does not hear its viewer "leave"
+        // (not even when the relay's stale-list window of 7 s passes).
         sharer.stop_share(capture_id);
         sharer.rooms.get_mut(&sh).unwrap().note_stream_stopped(sharer_conn, 0);
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "watcher hears the stop", |_| requested(Sound::Stop) == 1).await;
@@ -7570,6 +7944,9 @@ mod reconnect_e2e {
         .await;
         let wh = *watcher.rooms.keys().next().unwrap();
         let sh = *sharer.rooms.keys().next().unwrap();
+        // Every connect starts out of the call (`RoomSession::in_call`).
+        watcher.pick_up(wh);
+        sharer.pick_up(sh);
 
         let capture_id = share_test_source(&mut sharer, sh).await;
         drive(&mut [&mut watcher, &mut sharer], Duration::from_secs(10), "watcher sees the stream", |s| stream_of(s[0], wh, "sharer").is_some())
@@ -7782,5 +8159,201 @@ mod reconnect_e2e {
             client.leave_and_close().await;
         }
         drop(relay);
+    }
+}
+
+/// Row 205: the webcam is one camera capture sent to several rooms, like a screen share's fan-out. Real relay and
+/// a real `videotestsrc` capture labelled `Webcam` (as `start_webcam_now` builds one, minus the camera device).
+#[cfg(test)]
+mod webcam_fan_out_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::end_to_end_test::{connect_with_retry, pick_free_udp_port, spawn_relay_server};
+
+    #[tokio::test]
+    #[ignore = "spawns a real relay server child process and a real GStreamer capture pipeline; \
+                run with `cargo test -p simple-screensharing-client --lib -- --ignored webcam_fan_out_tests`"]
+    async fn a_webcam_is_one_capture_with_a_destination_per_room() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        gstreamer::init().expect("gstreamer init");
+        let _home = isolated_config_home();
+        if capture::webcam::unavailable().is_some() {
+            eprintln!("skipped: no v4l2src here (start_webcam refuses before it queues anything)");
+            return;
+        }
+        let port = pick_free_udp_port().expect("a free UDP port");
+        let _server = spawn_relay_server(port).expect("the relay");
+        let server_addr = format!("127.0.0.1:{port}");
+
+        let mut state = AppState::default();
+        let mode = capture::webcam::Mode { format: "MJPG".into(), width: 320, height: 240, fps_num: 30, fps_den: 1 };
+        state.webcams = vec![capture::webcam::Camera { name: "Test camera".into(), device: "fake:ball".into(), modes: vec![mode] }];
+        let mut rooms = Vec::new();
+        let mut clients = Vec::new();
+        for name in ["cam-a", "cam-b"] {
+            let join = state.create_room(&server_addr, name).expect("create_room").join_string;
+            let (client, snapshot, events) = connect_with_retry(&join, name).await.expect("connect");
+            clients.push(client.clone());
+            let handle = state.insert_room(client, snapshot, events, join);
+            state.rooms.get_mut(&handle).unwrap().in_call = true;
+            rooms.push(handle);
+        }
+        let (room_a, room_b) = (rooms[0], rooms[1]);
+
+        // The webcam running in room A: what `start_webcam_now` + `poll_capture_states` leave behind.
+        let capture_id = state.alloc_capture_id();
+        let destination_a = state.alloc_destination_id();
+        assert_eq!(destination_a, DestinationId(0), "the test source's DestKey(0) is the first destination");
+        let stream_id = {
+            let room = state.rooms.get_mut(&room_a).unwrap();
+            let id = room.next_stream_id;
+            room.next_stream_id += 1;
+            room.destinations.push(destination_a);
+            id
+        };
+        let fragment = "videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=240,framerate=30/1";
+        let handle = capture::start_sharing_from_test_source(&clients[0], stream_id, 1_000, 30, fragment).await.expect("test capture");
+        let runtime = handle.destination_runtime(DestKey(destination_a.0));
+        let params = runtime.as_ref().unwrap().lock().unwrap().params();
+        state.captures.insert(
+            capture_id,
+            LocalCapture {
+                kind: StreamKind::Video,
+                label: capture::webcam::LABEL.to_string(),
+                status: ShareStatus::Active(ShareHandle::Video(handle)),
+                audio_for_capture: None,
+                destinations: IndexMap::from([(
+                    destination_a,
+                    Destination { room: room_a, stream_id, params, runtime, pending: None, edit: Destination::edit_from(params), apply_rx: None },
+                )]),
+            },
+        );
+        assert_eq!(state.webcam_rooms(), vec![room_a]);
+
+        // Room B: one more destination of the SAME capture (the camera is opened once), room A untouched.
+        state.start_webcam(room_b).expect("start in B");
+        state.start_webcam(room_b).expect("a second start in B is a no-op");
+        wait_until(&mut state, |s| s.pending_destinations.is_empty() && s.captures.values().filter(|c| c.is_webcam()).all(|c| c.destinations.len() == 2)).await;
+        assert!(state.share_error.is_none(), "{:?}", state.share_error);
+        assert_eq!(state.captures.values().filter(|c| c.is_webcam()).count(), 1, "one capture");
+        assert_eq!(state.webcam_rooms(), vec![room_a, room_b]);
+        assert_eq!(state.webcam_in(room_b).map(|(c, _)| c), Some(capture_id));
+        assert_eq!(state.captures[&capture_id].destinations.len(), 2, "no duplicate for the repeated start");
+
+        // Stopping in A leaves B on air.
+        state.stop_webcam_in(room_a);
+        assert_eq!(state.webcam_rooms(), vec![room_b]);
+        assert!(state.webcam_in(room_a).is_none() && state.webcam_in(room_b).is_some());
+        assert!(matches!(state.captures[&capture_id].status, ShareStatus::Active(_)), "the camera is still running");
+
+        // Back into A, then hanging up A takes only A away.
+        state.start_webcam(room_a).expect("start in A again");
+        wait_until(&mut state, |s| s.pending_destinations.is_empty() && s.webcam_rooms().len() == 2).await;
+        state.hang_up(room_a);
+        assert_eq!(state.webcam_rooms(), vec![room_b], "hang-up removes only that room's destination");
+
+        // The last room gone stops the capture.
+        state.stop_webcam_in(room_b);
+        assert!(state.webcam_capture().is_none(), "no running webcam is left");
+        assert!(state.webcam_rooms().is_empty());
+
+        // `stop_webcam` ends it everywhere.
+        let (capture2, dest2) = {
+            let id = state.alloc_capture_id();
+            let d = state.alloc_destination_id();
+            (id, d)
+        };
+        let params2 = state.captures[&capture_id].destinations.values().next().map(|d| d.params).unwrap_or(params);
+        let (_tx, rx) = oneshot::channel();
+        state.captures.insert(
+            capture2,
+            LocalCapture {
+                kind: StreamKind::Video,
+                label: capture::webcam::LABEL.to_string(),
+                status: ShareStatus::Starting(rx),
+                audio_for_capture: None,
+                destinations: IndexMap::from([
+                    (dest2, Destination { room: room_a, stream_id: 7, params: params2, runtime: None, pending: None, edit: Destination::edit_from(params2), apply_rx: None }),
+                    (DestinationId(dest2.0 + 1), Destination { room: room_b, stream_id: 8, params: params2, runtime: None, pending: None, edit: Destination::edit_from(params2), apply_rx: None }),
+                ]),
+            },
+        );
+        assert_eq!(state.webcam_rooms(), vec![room_a, room_b]);
+        state.stop_webcam();
+        assert!(state.webcam_rooms().is_empty());
+        state.stop_all_captures_fire_and_forget();
+    }
+
+    /// The queue logic needs no rooms: `poll_webcam_queue` takes the in-call set.
+    #[tokio::test]
+    async fn webcam_queues_wait_prune_cancel_and_survive_a_per_room_stop() {
+        use std::collections::HashSet;
+        let _home = isolated_config_home();
+        let mut state = AppState::default();
+        let (a, b, c) = (RoomHandle(0), RoomHandle(1), RoomHandle(2));
+        let all: HashSet<RoomHandle> = [a, b, c].into();
+        let webcam = |state: &mut AppState, status, rooms: &[RoomHandle]| {
+            let id = state.alloc_capture_id();
+            let params = video_params();
+            let destinations = rooms
+                .iter()
+                .map(|r| {
+                    let d = state.alloc_destination_id();
+                    (d, Destination { room: *r, stream_id: 0, params, runtime: None, pending: None, edit: Destination::edit_from(params), apply_rx: None })
+                })
+                .collect();
+            state.captures.insert(id, LocalCapture { kind: StreamKind::Video, label: capture::webcam::LABEL.to_string(), status, audio_for_capture: None, destinations });
+            id
+        };
+
+        // Queued rooms wait while the old capture is Stopping; a room that left the call is pruned.
+        let (_tx, rx) = oneshot::channel();
+        let old = webcam(&mut state, ShareStatus::Stopping(rx), &[]);
+        state.webcam_start_after_stop = vec![a, b, c];
+        state.poll_webcam_queue(&all);
+        assert_eq!(state.webcam_start_after_stop, vec![a, b, c], "still queued while Stopping");
+        state.poll_webcam_queue(&[a, c].into());
+        assert_eq!(state.webcam_start_after_stop, vec![a, c], "a room that left the call is pruned");
+
+        // A per-room stop cancels one queued room; stop_webcam clears everything.
+        state.stop_webcam_in(a);
+        assert_eq!(state.webcam_start_after_stop, vec![c]);
+        state.webcam_join_when_active = vec![b];
+        state.stop_webcam();
+        assert!(state.webcam_start_after_stop.is_empty() && state.webcam_join_when_active.is_empty());
+        state.captures.shift_remove(&old);
+
+        // 1b: the only destination stopped while B and C wait to join: they start a fresh capture afterwards.
+        let (_tx, rx) = oneshot::channel();
+        webcam(&mut state, ShareStatus::Starting(rx), &[a]);
+        state.webcam_join_when_active = vec![b, c];
+        state.stop_webcam_in(a);
+        assert!(state.webcam_join_when_active.is_empty());
+        assert_eq!(state.webcam_start_after_stop, vec![b, c], "joiners wait for a fresh start");
+
+        // A capture that is not the last destination's keeps its joiners.
+        state.webcam_start_after_stop.clear();
+        state.captures.clear();
+        let (_tx, rx) = oneshot::channel();
+        webcam(&mut state, ShareStatus::Starting(rx), &[a, b]);
+        state.webcam_join_when_active = vec![c];
+        state.stop_webcam_in(a);
+        assert_eq!(state.webcam_join_when_active, vec![c]);
+        assert!(state.webcam_start_after_stop.is_empty());
+    }
+
+    async fn wait_until(state: &mut AppState, done: impl Fn(&AppState) -> bool) {
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            state.drain_events(&ctx);
+            state.poll_capture_states();
+            state.poll_pending_destinations();
+            if done(state) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met within 20 s");
     }
 }

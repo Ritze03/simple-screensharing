@@ -24,6 +24,8 @@ mute switch(es), the meter, "Stop sharing audio" and a note that the source is t
 green; the Outgoing popover lists it, `ui.sidebar.outgoing.audio_sub`), like native. *Why a click on a screen that came with no audio starts an audio-only share too:* the mute switch would
 have nothing to mute, and the old dead button said "share again and tick the browser's option". *Not done:* a viewer list for audio-only shares (the relay's lists are per video stream).
 
+**Webcam on a phone without `MediaStreamTrackProcessor` (iPhone, row 218):** the Webcam button needs only WebCodecs encoding and a frame source (`capabilities().canShareStream`); frames then come from a hidden `<video>`. `features/website/phone.md` "Webcam from an iPhone".
+
 **The webcam** (D7: *"A webcam is an ordinary `StreamKind::Video` stream whose label starts with `Webcam`"*, D10: *"the browser uses `getUserMedia`"*). `capture.js` has a third capture kind
 `webcam`: the label is exactly `Webcam` (`WEBCAM_LABEL`), `getUserMedia({ video, audio: false })` (a sender with a webcam and audio shares that audio as an audio-only share), encoder fixed
 to Performance with a keyframe every 2000 ms (`startShare({ gopMs: 2000, latencyMode: "realtime" })`, D8), one at a time like native (a click while it runs in another room **moves** it). The

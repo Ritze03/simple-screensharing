@@ -24,7 +24,7 @@ const section = (s) => console.log(`\n== ${s}`);
 
 const site = await L.serveSite(0);
 const A = await L.openApp(site.url, { name: "Alice" });
-const PH = await L.openApp(site.url, { name: "Pia", flags: ["--use-fake-device-for-media-stream"], viewport: [390, 844] });
+const PH = await L.openApp(site.url, { name: "Pia", settings: { autoWatch: false }, flags: ["--use-fake-device-for-media-stream"], viewport: [390, 844] });
 const P = PH.page;
 let sizeName = "";
 const shot = (n) => P.screenshot(`${OUT}${PFX}${n}_${sizeName}.png`);
@@ -313,14 +313,83 @@ try {
     await sleep(300);
   }
 
-  /* ============================== wake lock ends with the room ============================== */
-  section("wake lock: leaving releases it");
-  await P.eval("__sss.S.modal = { kind: 'leave', room: __sss.S.rooms[0].id }; __sss.render()");
-  await tap(".modal .btn-danger-solid");
-  await P.waitFor("__wl.live === 0", { what: "wake lock released after leaving the room" });
-  check(await P.eval("__sss.S.rooms[0].state === 'disconnected' && __wl.live === 0"), "leaving the room releases the wake lock (watching ended with it)");
+  /* ============================== leaving, stopping a watch, by real touch ============================== */
+  // Row 221 ("leaving a room on a phone does not work, stop watching does not work"). Every step below is a finger (CDP touch events at on-screen
+  // coordinates); state is only READ, except to switch auto-watch on and to reset the overlays between steps.
+  await phoneSize(390, 844);
+  sizeName = "390x844";
+  await reset();
+  // Records, per tap, whether the pressed element is still in the document at pointerup and at click (a re-render between them loses the click).
+  await P.eval(`(() => { window.__race = []; let down = null;
+    document.addEventListener("pointerdown", (e) => { down = e.target; }, true);
+    document.addEventListener("pointerup", (e) => window.__race.push({ type: "up", same: e.target === down, connected: !!down && down.isConnected }), true);
+    document.addEventListener("click", (e) => window.__race.push({ type: "click", same: e.target === down, connected: !!down && down.isConnected }), true); })()`);
+  await P.eval("__sss.S.settings.autoWatch = true");
+  const R = "__sss.S.rooms[0]";
+  const watching = () => P.waitFor(`${R}.watches.size === 1 && [...${R}.watches.values()][0].firstFrame`, { timeout: 40000, what: "watching with a picture" });
+  const menuItemTap = async (re) => {
+    const c = await centre({ js: `[...document.querySelectorAll('.menu .mi')].find((e) => ${re}.test(e.innerText))` });
+    if (!c) throw new Error("no menu item " + re);
+    await tapAt(c.x, c.y);
+  };
+  const backInCall = async () => { await tap("#btn-pickup"); await P.waitFor(`${R}.inCall`, { what: "in the call" }); await watching(); await reset(); };
+  const toasts = () => P.eval("[...document.querySelectorAll('.toast')].map((e) => e.innerText.replace(/\\s+/g, ' ').trim())");
+
+  section("touch: tile menu > Stop watching (auto-watch on)");
+  check(await P.eval(`${R}.inCall && ${R}.watches.size === 1`), "the phone is in the call and watching");
+  await tap('.st-tile [data-mk^="tile:"]');
+  await P.waitFor("document.querySelector('.menu#menu')", { what: "tile menu" });
+  await menuItemTap(/Stop watching/);
+  await P.waitFor(`${R}.watches.size === 0`, { what: "watch stopped" });
+  await sleep(3000);
+  check(await P.eval(`${R}.watches.size === 0 && ${R}.inCall && ${R}.state === 'joined'`), "Stop watching: no watch, and it stays stopped 3 s later (auto-watch on); still in the call");
+  await shot("17_stopped_watching");
+  await tap("[data-watch]");
+  await watching();
+
+  section("touch: a person's card is open, the first tap on the red button hangs up");
+  await tap(".strip .pv");
+  await P.waitFor("document.querySelector('.utip')", { what: "people card" });
+  await P.eval("window.__race.length = 0");
+  await tap("#btn-leave");
+  const race = await P.eval("window.__race");
+  check(race.length === 2 && race.every((e) => e.same && e.connected), "the pressed red button was NOT replaced between pointerdown and click (the finger's click reaches it)", JSON.stringify(race));
+  check(await P.eval(`${R}.inCall === false && ${R}.state === 'joined'`), "the first tap hangs up (card was open): out of the call, room still joined");
+  check(await P.eval("!document.querySelector('.utip')"), "the card closed on that tap");
+  await backInCall();
+
+  section("touch: room menu from the drawer, long press, Leave call");
+  await openDrawer();
+  const rowC2 = await centre({ js: "document.querySelector('.p-side .p-row[title]:not(:first-child)') || document.querySelectorAll('.p-side .p-row')[1]" });
+  await pressAt(rowC2.x, rowC2.y, 800);
+  await P.waitFor("document.querySelector('.menu#menu')", { what: "room menu after a long press" });
+  const t0 = Date.now();
+  await menuItemTap(/Leave call/); // inside the 1.5 s window in which the lifting finger's click is swallowed
+  check(Date.now() - t0 < 1500, "tapped inside the 1.5 s window after the long press", `${Date.now() - t0} ms`);
+  check(await P.eval(`${R}.inCall === false && ${R}.state === 'joined' && !document.querySelector('.menu#menu')`), "Leave call from the long-press menu: out of the call, menu closed");
+  check(await P.eval("!document.querySelector('.drawer-open')"), "...and the drawer closed, so the bar and the notice are in view");
+  check((await toasts()).some((x) => /Left the call\. Still connected to phone room/.test(x)), "...with a notice that the call ended", JSON.stringify(await toasts()));
+  await shot("18_left_call_from_drawer");
+  await backInCall();
+
+  section("touch: the red button, twice (leave the call, then disconnect)");
+  await sleep(2800); // the earlier toasts are gone
+  check(await WL("w.live === 1"), "in the call on a phone: one wake lock is held");
+  await tap("#btn-leave");
+  const afterOne = await P.eval(`({ inCall: ${R}.inCall, state: ${R}.state, watches: ${R}.watches.size, pickup: !!document.querySelector('#btn-pickup'), modal: !!__sss.S.modal, title: document.querySelector('#btn-leave').title })`);
+  check(afterOne.inCall === false && afterOne.state === "joined" && afterOne.watches === 0 && afterOne.pickup && !afterOne.modal, "tap 1 on the red button: out of the call, still joined, watches ended, the green Pick up button is there", JSON.stringify(afterOne));
+  const tt = await toasts();
+  check(tt.length === 1 && /Left the call\. Still connected to phone room\.$/.test(tt[0]), "tap 1 shows the notice 'Left the call. Still connected to <room>.' and no older toast", JSON.stringify(tt));
+  await shot("19_left_call");
+  await sleep(500);
+  check(await WL("w.live === 1"), "still joined on a phone: the wake lock stays held after leaving the call", JSON.stringify(await WL("({ calls: w.calls, live: w.live })")));
+  check(afterOne.title === "Disconnect from phone room", "the red button now reads 'Disconnect from <room>' (title / aria-label)", afterOne.title);
+  await tap("#btn-leave");
+  await P.waitFor(`${R}.state === 'disconnected'`, { what: "disconnected by the second tap" });
+  check(await P.eval("!__sss.S.modal"), "tap 2: the room is disconnected, no dialog");
+  await P.waitFor("__wl.live === 0", { what: "wake lock released after disconnecting" });
   await sleep(300);
-  check(await WL("w.live === 0"), "...and it stays released");
+  check(await WL("w.live === 0"), "disconnecting releases the wake lock, and it stays released");
 
   section("wake lock: no navigator.wakeLock");
   const NW = await L.openApp(site.url, { name: "NoWL" });

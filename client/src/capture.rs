@@ -994,6 +994,17 @@ enum CaptureSource {
 }
 
 impl CaptureSource {
+    /// A size change of this source is answered by a capture restart, never an in-place branch swap: a direct
+    /// gamescope node (not the OBS camera) stalls upstream shortly after it renegotiates, hidden by the keepalive
+    /// resend (see [`CaptureHandle::poll_resize`]).
+    fn restarts_on_resize(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let CaptureSource::Gamescope(n) = self {
+            return n.kind == gamescope::Kind::Gamescope;
+        }
+        false
+    }
+
     /// The `gst-launch`-syntax fragment for this platform's capture source
     /// element (see this module's doc comment) — the only piece of
     /// [`build_pipeline`]'s description that differs by platform.
@@ -1736,6 +1747,12 @@ struct CapturePipeline {
 /// How long the source's frame size must stay put before [`CaptureHandle::poll_resize`] acts on it, so
 /// dragging a window edge (many sizes per second) causes one rebuild after it settles.
 const RESIZE_SETTLE: Duration = Duration::from_millis(600);
+/// The same, for a source that is restarted rather than swapped ([`CaptureSource::restarts_on_resize`]). Why longer (row 215):
+/// gamescope renegotiates a stream it just connected badly: a size change landing within about half a second of a new
+/// consumer's connection hands that consumer a buffer smaller than its caps and the conversion reads past the end of the
+/// shared memory (SIGBUS in `queue:src`, measured: about 1 in 70 restarts when sizes changed 0.2-1.5 s apart). Waiting
+/// until the size has been quiet for this long keeps our reconnect out of a burst of changes.
+const GAMESCOPE_RESIZE_SETTLE_MS: u64 = 1500;
 /// No buffer at the `tee` for this long, on a source that resends its last frame while idle (`keepalive-time`),
 /// is a dead source. Faster than the pumps' watchdog (3 s + 2 s) because a portal that stops delivering after a
 /// size change gives no caps event we could notice instead (measured, #141: both variants occur).
@@ -1746,7 +1763,8 @@ pub const SOURCE_RESIZED_TEXT: &str = "the capture source stopped after it chang
 const RESIZE_ALIVE_FRAMES: u64 = 3;
 /// A capture that replaced a lost one ([`CaptureHandle::expect_frames`]) and has still produced no frame after this
 /// long is lost again, so the restart schedule runs on to either a picture or a visible failure (row 148). A first
-/// capture is exempt: an idle monitor legitimately delivers its first frame only when something repaints.
+/// capture is exempt: an idle monitor legitimately delivers its first frame only when something repaints. So is a
+/// direct gamescope source, always (row 215, [`CaptureHandle::expect_frames`]).
 const FIRST_FRAME_LOST: Duration = Duration::from_secs(20);
 /// After a size change a destination whose shape (aspect) is still not the source's is swapped again, at most this
 /// often and this many times per size (a swap can fail, or land inside another swap).
@@ -1765,8 +1783,9 @@ struct Reshape {
 ///
 /// Why: stock xdpw stops delivering after an output mode change (measured 2026-11-05, #141: 1 of 240 fps
 /// then nothing, `ext: frame capture failed: buffer constraint mismatch`, `out of buffers`) although
-/// `pipewiresrc` renegotiates and pushes the new caps. A source that survives (gamescope, window capture)
-/// keeps delivering. Telling the two apart needs "caps changed at T" and "frames since T".
+/// `pipewiresrc` renegotiates and pushes the new caps. A source that survives in place (a window capture)
+/// keeps delivering; a direct gamescope source stalls shortly after renegotiating and is restarted on a size change
+/// instead (row 215, [`CaptureSource::restarts_on_resize`]). Telling the two apart needs "caps changed at T" and "frames since T".
 #[derive(Default)]
 struct SizeWatch {
     changed: Mutex<Option<(u32, u32, Instant)>>,
@@ -1777,6 +1796,8 @@ struct SizeWatch {
     last_buffer: std::sync::atomic::AtomicUsize,
     /// Milliseconds (+1) since [`watch_base`] of the newest buffer; 0 = none yet.
     last_ms: std::sync::atomic::AtomicU64,
+    /// [`GAMESCOPE_RESIZE_SETTLE_MS`] for a source that is restarted on a size change; 0 = [`RESIZE_SETTLE`].
+    settle_ms: std::sync::atomic::AtomicU64,
 }
 
 fn watch_base() -> Instant {
@@ -1789,9 +1810,17 @@ impl SizeWatch {
         self.frames.load(Ordering::Relaxed)
     }
 
-    /// `true` while the size is still changing (inside [`RESIZE_SETTLE`] of the last change).
+    /// How long the size must stay put before it counts as settled.
+    fn settle(&self) -> Duration {
+        match self.settle_ms.load(Ordering::Relaxed) {
+            0 => RESIZE_SETTLE,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// `true` while the size is still changing (inside [`Self::settle`] of the last change).
     fn resizing(&self, now: Instant) -> bool {
-        self.changed.lock().unwrap().is_some_and(|(_, _, at)| now.saturating_duration_since(at) < RESIZE_SETTLE)
+        self.changed.lock().unwrap().is_some_and(|(_, _, at)| now.saturating_duration_since(at) < self.settle())
     }
 
     fn install(self: &Arc<Self>, tee: &gst::Element) {
@@ -2686,6 +2715,8 @@ pub struct CaptureHandle {
     expect_frames: std::sync::atomic::AtomicBool,
     /// See [`Reshape`].
     reshape: Mutex<Reshape>,
+    /// [`CaptureSource::restarts_on_resize`], read by [`CaptureHandle::poll_resize`]; atomic only for the test seam.
+    restart_on_resize: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for CaptureHandle {
@@ -2871,7 +2902,7 @@ pub async fn start_gamescope_capture(framerate: u32, kind: gamescope::Kind, name
         Some(n) => anyhow!("the {what} capture \"{n}\" is gone"),
         None => anyhow!("no {what} capture found"),
     })?;
-    tracing::info!("capturing {what} node {:?} (object.serial {:?})", node.name, node.serial);
+    tracing::info!("capturing {what} node (object.serial {:?})", node.serial);
     start_capture_with_source(framerate, CaptureSource::Gamescope(node)).await
 }
 
@@ -3009,6 +3040,7 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
     // `launch_fragment` does its own clamp for `keepalive-time`.
     let framerate = framerate.clamp(MIN_FRAMERATE, MAX_FRAMERATE);
 
+    tracing::info!("capture starting at {framerate} fps (portal flow or source setup begins)");
     let source_fragment = capture_source.launch_fragment(framerate);
     let restore_token = capture_source.restore_token();
     // `Why spawn_blocking (inside `start_pipeline_bounded`):` the start synchronously blocks on
@@ -3066,6 +3098,10 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
         None => return Err(abandon_capture(pipeline, capture_source, anyhow!("pipeline has no bus")).await),
     };
     let capture_errors = CaptureErrors { silence_is_loss: capture_source.silence_means_lost(), size: size_watch, ..Default::default() };
+    let restart_on_resize = std::sync::atomic::AtomicBool::new(capture_source.restarts_on_resize());
+    if capture_source.restarts_on_resize() {
+        capture_errors.size.settle_ms.store(GAMESCOPE_RESIZE_SETTLE_MS, Ordering::Relaxed);
+    }
     let capture_task = tokio::spawn(capture_loop(bus.stream(), capture_errors.clone()));
 
     Ok(CaptureHandle {
@@ -3086,6 +3122,7 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
         started: Instant::now(),
         expect_frames: std::sync::atomic::AtomicBool::new(false),
         reshape: Mutex::new(Reshape::default()),
+        restart_on_resize,
     })
 }
 
@@ -3375,6 +3412,7 @@ impl LivePreview {
                     .field("width", size.0 as i32)
                     .field("height", size.1 as i32)
                     .build();
+                tracing::info!("live preview branch: rewriting its caps to {}x{} (source {w}x{h})", size.0, size.1);
                 self.caps.set_property("caps", &caps);
                 st.1 = size;
             }
@@ -3385,7 +3423,11 @@ impl LivePreview {
             self.valve.set_property("drop", true);
         }
         st.0 = on;
-        tracing::debug!(on, frames = self.frames.load(Ordering::Relaxed), "live preview branch");
+        tracing::info!(
+            "live preview branch {} ({} frames so far)",
+            if on { "opened" } else { "closed" },
+            self.frames.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -3844,6 +3886,13 @@ impl CaptureHandle {
         filter.set_property("caps", &caps);
     }
 
+    /// TEST-ONLY: make this capture answer a size change like a direct gamescope source ([`CaptureSource::restarts_on_resize`]).
+    #[cfg(any(test, feature = "test-source"))]
+    pub fn test_restart_on_resize(&self) {
+        self.restart_on_resize.store(true, Ordering::Relaxed);
+        self.capture_errors.size.settle_ms.store(GAMESCOPE_RESIZE_SETTLE_MS, Ordering::Relaxed);
+    }
+
     /// TEST-ONLY: pretend the source died, as a bus error would.
     #[cfg(any(test, feature = "test-source"))]
     pub fn inject_source_lost(&self, reason: &str) {
@@ -3887,8 +3936,14 @@ impl CaptureHandle {
 
     /// Marks this capture as the replacement of a lost one: if it never produces a frame it is lost again
     /// ([`FIRST_FRAME_LOST`]).
+    ///
+    /// Not for a direct gamescope source (row 215): it restarts after every size change, and a gamescope picture that
+    /// is not changing legitimately delivers nothing to a fresh connection until something repaints (the same idle
+    /// state as a monitor). Treating that as lost made the restarts climb the backoff schedule to a give-up.
     pub fn expect_frames(&self) {
-        self.expect_frames.store(true, Ordering::Relaxed);
+        if !self.restart_on_resize.load(Ordering::Relaxed) {
+            self.expect_frames.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Per-frame check for a source that changed size (a window resized, a monitor mode change, a game
@@ -3925,16 +3980,21 @@ impl CaptureHandle {
             self.capture_errors.mark_lost("the capture source stopped delivering frames".to_string());
         }
         let Some((w, h, at)) = *self.capture_errors.size.changed.lock().unwrap() else { return Vec::new() };
-        if basis.width == 0 || now.saturating_duration_since(at) < RESIZE_SETTLE {
+        if basis.width == 0 || now.saturating_duration_since(at) < self.capture_errors.size.settle() {
             return Vec::new();
         }
         let (frames, fresh) = (self.capture_errors.size.frames(), self.capture_errors.size.fresh.load(Ordering::Relaxed));
         if (w, h) != (basis.width, basis.height) {
             tracing::debug!("source resized to {w}x{h}: {frames} frames, {fresh} fresh since");
         }
-        if fresh < RESIZE_ALIVE_FRAMES {
-            if (w, h) != (basis.width, basis.height) && self.capture_errors.silence_is_loss && self.capture_errors.lost().is_none() {
-                tracing::warn!("the capture source delivers nothing since it changed size to {w}x{h}; restarting the capture");
+        // Why a direct gamescope source never swaps (row 215): after it renegotiates to the new size it gives about 1 s of
+        // buffers and then stalls upstream of us (`out of buffers`, node still running) in a good share of resizes; the
+        // keepalive resend keeps buffers flowing, so "alive" here is not trustworthy and the swap then fails with "no
+        // IDR within 5 s". A fresh `pipewiresrc` connection negotiated the new size every time (14 of 14).
+        let restart = self.restart_on_resize.load(Ordering::Relaxed);
+        if fresh < RESIZE_ALIVE_FRAMES || restart {
+            if (w, h) != (basis.width, basis.height) && (restart || self.capture_errors.silence_is_loss) && self.capture_errors.lost().is_none() {
+                tracing::warn!("the capture source {} since it changed size to {w}x{h}; restarting the capture", if restart { "cannot be trusted to deliver" } else { "delivers nothing" });
                 self.capture_errors.mark_lost(SOURCE_RESIZED_TEXT.to_string());
             }
             return Vec::new();
@@ -5260,7 +5320,8 @@ fn handle_bus_message(msg: &gst::Message, errors: &CaptureErrors) {
         gst::MessageView::Error(err) => {
             let path = msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into());
             let detail = err.debug().map(|d| d.to_string()).unwrap_or_default();
-            tracing::error!("capture pipeline error from {path}: {} ({detail})", err.error());
+            // `detail` (the debug string) can carry device names and paths: used below, never logged.
+            tracing::error!("capture pipeline error from {path}: {}", err.error());
             let text = format!(
                 "{}: {}",
                 msg.src().map(|s| s.name().to_string()).unwrap_or_else(|| "unknown".into()),
@@ -5282,6 +5343,10 @@ fn handle_bus_message(msg: &gst::Message, errors: &CaptureErrors) {
                 // silent, which the silence watchdog diagnoses.
                 tracing::warn!("capture pipeline reached EOS without being asked to");
             }
+        }
+        gst::MessageView::Warning(w) => {
+            let path = msg.src().map(|s| s.path_string().to_string()).unwrap_or_else(|| "unknown".into());
+            tracing::warn!("capture pipeline warning from {path}: {}", w.error());
         }
         _ => {}
     }
@@ -5548,7 +5613,9 @@ impl PreparedMedia {
     async fn send(self, framerate: u32, bitrate_kbps: u32, factor: f64) -> Result<()> {
         let plan = pace_plan(self.datagrams.len(), self.bytes(), self.keyframe, framerate, bitrate_kbps, factor);
         if self.keyframe && self.datagrams.len() >= PACE_MIN_DATAGRAMS {
-            tracing::info!(
+            // debug, not info: with a struggling viewer this is ~10 lines a second and would roll the log file over
+            // within minutes (superdoc/features/log-file.md).
+            tracing::debug!(
                 "sending a keyframe of {} datagrams (~{} kB), {}",
                 self.datagrams.len(),
                 self.bytes() / 1000,
@@ -7847,6 +7914,15 @@ pub mod branch {
             settings.quality_level,
             settings.codec,
         );
+        tracing::info!(
+            "encode branch {id:?} (bin {index}) building: {:?} via the {:?} encoder, {}x{} at {framerate} fps, {} kbps, quality {:?}",
+            settings.codec,
+            settings.backend,
+            settings.width,
+            settings.height,
+            settings.bitrate_kbps,
+            settings.quality_level
+        );
         let raw_format = settings.backend.raw_format();
         // What the encoder element selected above will *actually* emit —
         // not `settings.codec` itself, since [`EncoderBackend::Software`]
@@ -8053,7 +8129,15 @@ pub mod branch {
         id: BranchId,
         settings: EncodeSettings,
     ) -> Result<EncodeBranch> {
-        match add_branch(pipeline, tee, id, settings) {
+        let began = Instant::now();
+        let first = add_branch(pipeline, tee, id, settings);
+        tracing::info!(
+            "encode branch {id:?} ({:?} encoder) build {} in {} ms",
+            settings.backend,
+            if first.is_ok() { "finished" } else { "failed" },
+            began.elapsed().as_millis()
+        );
+        match first {
             Ok(branch) => Ok(branch),
             Err(e) if settings.backend == EncoderBackend::Vaapi => {
                 tracing::warn!(
@@ -8144,7 +8228,8 @@ pub mod branch {
     ) -> Result<EncodeBranch> {
         let pipeline = pipeline.clone();
         let tee = tee.clone();
-        match tokio::time::timeout(
+        let began = Instant::now();
+        let result = match tokio::time::timeout(
             BRANCH_CONSTRUCTION_TIMEOUT,
             tokio::task::spawn_blocking(move || add_branch_with_fallback(&pipeline, &tee, id, settings)),
         )
@@ -8159,7 +8244,25 @@ pub mod branch {
                  to finish on its own (best-effort); it will not touch a valid tee pad the caller can see \
                  again since this branch was never returned to it"
             )),
-        }
+        };
+        tracing::info!(
+            "encode branch {id:?} construction {} after {} ms",
+            if result.is_ok() { "returned" } else { "failed or timed out" },
+            began.elapsed().as_millis()
+        );
+        result
+    }
+
+    /// [`EncodeBranch::wait_for_first_idr`] with its outcome and wait written to the log.
+    async fn first_idr_logged(branch: &mut EncodeBranch, id: BranchId, backend: EncoderBackend) -> Result<gst::Sample> {
+        let began = Instant::now();
+        let result = branch.wait_for_first_idr(FIRST_IDR_TIMEOUT).await;
+        tracing::info!(
+            "encode branch {id:?} ({backend:?} encoder): {} after {} ms",
+            if result.is_ok() { "first keyframe arrived" } else { "no first keyframe" },
+            began.elapsed().as_millis()
+        );
+        result
     }
 
     /// [`add_branch_with_fallback`], then actually wait for the branch to
@@ -8310,7 +8413,7 @@ pub mod branch {
     ) -> Result<(EncodeBranch, gst::Sample)> {
         wait_for_source_frame(pipeline, tee, source_wait).await?;
         let mut branch = construct_branch_bounded(pipeline, tee, id, settings).await?;
-        match branch.wait_for_first_idr(FIRST_IDR_TIMEOUT).await {
+        match first_idr_logged(&mut branch, id, settings.backend).await {
             Ok(sample) => Ok((branch, sample)),
             Err(e) if settings.backend == EncoderBackend::Vaapi => {
                 tracing::warn!("VAAPI encode branch {id:?} produced no IDR ({e:#}); retrying on software");
@@ -8344,7 +8447,7 @@ pub mod branch {
                 // parallel encoders on one capture. Mirrors the `let _ =
                 // remove_branch(...)` in the VAAPI-dud arm above and the
                 // generic `Err(e)` arm below.
-                match fallback.wait_for_first_idr(FIRST_IDR_TIMEOUT).await {
+                match first_idr_logged(&mut fallback, id, EncoderBackend::Software).await {
                     Ok(sample) => Ok((fallback, sample)),
                     Err(e) => {
                         let _ = remove_branch(pipeline, tee, fallback).await;

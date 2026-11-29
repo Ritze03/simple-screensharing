@@ -48,8 +48,22 @@ export async function createRoom(page, { name, server, hash }) {
   return link;
 }
 
-export async function waitJoined(page, i = 0, timeout = 20000) {
+/** Wait until room `i` is connected, then (unless `pickUp: false`) press the green Pick up button: every connect starts out of the call, and nearly every script
+ *  wants the call (watch, share). `pickup.mjs` passes `pickUp: false` and drives the button itself. */
+export async function waitJoined(page, i = 0, timeout = 20000, { pickUp = true } = {}) {
   await page.waitFor(`${roomState(i)} === "joined"`, { timeout, what: `room ${i} joined` });
+  if (pickUp) await pickUpRoom(page, i);
+}
+
+/** Pick up room `i`: the real button when the room's stage is showing, else the module call. Resolves once the room is in the call. */
+export async function pickUpRoom(page, i = 0) {
+  if (await page.eval(`__sss.S.rooms[${i}].inCall`)) return;
+  const clicked = await page.eval(`!!document.querySelector("#btn-pickup") && __sss.S.selected === __sss.S.rooms[${i}].id`);
+  if (clicked) await page.click("#btn-pickup");
+  else await page.eval(`import("${BASE}js/ui/rooms.js").then((m) => m.pickUp(__sss.S.rooms[${i}]))`);
+  await page.waitFor(`__sss.S.rooms[${i}].inCall === true`, { what: `room ${i} picked up` });
+  // The bar is redrawn a moment later: wait for it, or a click on the (still disabled) Share button right after would miss.
+  if (clicked) await page.waitFor(`!document.querySelector("#btn-pickup")`, { what: "bar redrawn after pick-up" });
 }
 
 /** The invite link the UI would copy (the stored link with the cert hash, plus the room name as 5th field when it has one). */
@@ -93,8 +107,12 @@ export async function goLiveAuto(page) {
 
 /** Click through the real share flow of the Share menu: its arrow -> "Share your screen" -> stream settings (codec, fps) -> Go live. */
 export async function goLive(page, { codec = "h264", fps = 60, kbps = null } = {}) {
-  await page.click("#btn-share ~ .caret");
-  await page.waitFor("document.querySelector('.menu.m-share')", { what: "share menu" });
+  // The bar is rebuilt wholesale on every roster / streams event: one landing between the press and the release of a click (seen with a second sharer
+  // joining a room, a few ms apart) removes the pressed node, so the browser fires no click at all and the menu never opens. Press again until it does.
+  for (let t = 0; t < 4 && !(await page.eval("!!document.querySelector('.menu.m-share')")); t++) {
+    await page.click("#btn-share ~ .caret");
+    await page.waitFor("document.querySelector('.menu.m-share')", { timeout: t < 3 ? 1500 : 15000, what: "share menu" }).catch((e) => { if (t === 3) throw e; });
+  }
   await page.click({ js: "[...document.querySelectorAll('.menu.m-share .mi')].find((e) => /^screen_share/.test(e.innerText.trim()))" });
   await page.waitFor("document.querySelector('#st-fps')", { what: "stream modal" });
   await pickFps(page, fps);
@@ -109,8 +127,10 @@ export async function goLive(page, { codec = "h264", fps = 60, kbps = null } = {
   await page.waitFor("__sss.S.captures.some((c) => c.state === 'live' && [...c.dests.values()].some((d) => d.state === 'live'))", { timeout: 20000, what: "live" });
 }
 
-/** Click Watch (the play_arrow icon button, any language) on the first idle stream tile of the selected room's stage. */
+/** Click Watch (the play_arrow icon button, any language) on the first idle stream tile of the selected room's stage (a no-op when a watch already runs). */
 export async function watchFirst(page) {
+  // Pick-up with "Automatically watch new streams" on (the default) may have started the watch already: then there is no Watch button to click.
+  if (await page.eval("__sss.S.rooms.some((r) => r.watches.size)")) return;
   await page.waitFor("[...document.querySelectorAll('button')].some((b) => /^play_arrow/.test(b.innerText.trim()))", { timeout: 30000, what: "a Watch button" });
   await page.click({ js: "[...document.querySelectorAll('button')].find((b) => /^play_arrow/.test(b.innerText.trim()))" });
   await page.waitFor("__sss.S.rooms.some((r) => r.watches.size)", { what: "watch started" });

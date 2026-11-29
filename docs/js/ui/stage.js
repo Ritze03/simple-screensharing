@@ -58,7 +58,9 @@ export function renderStage(view, host, { fullscreen = false } = {}) {
     arenas.add(arena);
   }
   const people = peopleOf(view, items);
-  const strip = S.stage.stripHidden || !people.length ? null : stripEl(view, items, people, host);
+  // Not in the call the people strip is always shown, even if hidden by the user (the setting is kept): it is the one thing the room offers then.
+  const idleRoom = view.kind === "room" && !view.r.inCall;
+  const strip = (S.stage.stripHidden && !idleRoom) || !people.length ? null : stripEl(view, items, people, host);
   const sec = h("section", { class: "vb g0 eq stg minh0", "data-view": key }, arena, strip, renderBar(view, host.id, { fullscreen }));
   if (!fullscreen) return sec;
   const wrap = h("div", { class: "stagefs" + (chromeShown ? "" : " chrome-off") }, sec);
@@ -108,7 +110,7 @@ function tileEl(it, view, key, arena) {
       h("span", { text: t("ui.room.audio_only") }),
       h("div", { class: "hb g2" }, w
         ? h("button", { type: "button", class: "btn btn-secondary", "data-listen": it.s.key, onclick: () => unwatchStream(r, it.s.key) }, ic("volume_off"), t("ui.room.stop_listening"))
-        : h("button", { type: "button", class: "btn btn-primary", "data-listen": it.s.key, disabled: !caps.canWatch || r.state !== "joined" || null, onclick: () => watchStream(r, it.s.key) }, ic("volume_up"), t("ui.room.listen")))));
+        : !r.inCall ? null : h("button", { type: "button", class: "btn btn-primary", "data-listen": it.s.key, disabled: !caps.canWatch || r.state !== "joined" || null, onclick: () => watchStream(r, it.s.key) }, ic("volume_up"), t("ui.room.listen")))));
   } else {
     const prev = r.previews.get(it.s.key);
     if (prev) vid.appendChild(h("img", { src: prev, alt: "" }));
@@ -116,7 +118,7 @@ function tileEl(it, view, key, arena) {
       avatarEl(it.owner, r.emojiOf(it.conn)),
       h("b", { text: t("ui.stage.sharing", { name: it.owner, label: it.label }) }),
       it.s.width ? h("span", { text: `${it.s.width}×${it.s.height}` }) : null,
-      h("div", { class: "hb g2" },
+      !r.inCall ? null : h("div", { class: "hb g2" },
         h("button", { type: "button", class: "btn btn-primary", "data-watch": it.s.key, disabled: !caps.canWatch || r.state !== "joined" || null, onclick: () => watchStream(r, it.s.key) }, ic("play_arrow"), t("ui.stage.watch_stream")),
         popOutBtn() ? h("button", { type: "button", class: "btn btn-secondary", title: t("ui.room.pop_out_card_tip"), disabled: !caps.canWatch || r.state !== "joined" || null, onclick: () => A.watchAndPop(r, it.s.key) }, ic("open_in_new"), t("ui.room.pop_out")) : null)));
   }
@@ -169,6 +171,7 @@ function tileEl(it, view, key, arena) {
   if (kind === "video") tile.addEventListener("dblclick", (e) => { if (!e.target.closest("button, input")) A.doFullscreen(r, w); });
   tile.addEventListener("contextmenu", (e) => {
     e.preventDefault();
+    if (!r.inCall) return; // not in the call: a tile has no menu (nothing to watch, pop out or change)
     openTileMenu(key, it.id, tile, { x: e.clientX, y: e.clientY });
   });
   return tile;
@@ -305,6 +308,28 @@ function positionCard(win) {
   tip.style.top = Math.max(8, r.top - tip.offsetHeight - 12) + "px";
 }
 
+/** Render now, or (for a finger's pointerdown, `deferRender`) once the tap is over. Why: a render replaces every element, and a pressed element that is replaced
+ *  between pointerdown and pointerup loses its click (a mouse click is lost for sure; WebKit touch is not proven to deliver it). The state (`S.card`, `vpop`) is
+ *  already changed, so only the DOM catches up late: on the tap's click (after its handler ran), on pointercancel, or after 600 ms for a press that makes no click. */
+let deferRender = null; // the window of the finger's pointerdown being handled, else null
+let tapRenderArmed = false;
+function rerender() {
+  if (!deferRender) return A.render();
+  if (tapRenderArmed) return;
+  tapRenderArmed = true;
+  const win = deferRender;
+  const go = () => {
+    if (!tapRenderArmed) return;
+    tapRenderArmed = false;
+    clearTimeout(timer);
+    for (const ev of ["click", "pointercancel"]) win.removeEventListener(ev, onEnd, true);
+    A.render();
+  };
+  const onEnd = () => setTimeout(go, 0); // after the click's own handlers, which render on their own
+  const timer = setTimeout(go, 600);
+  for (const ev of ["click", "pointercancel"]) win.addEventListener(ev, onEnd, true);
+}
+
 /** Pointer geometry for the hover card (native `card_keeps`): opens on a person's cell; stays while the pointer is on the card, the avatar or the gap straight above it. */
 function cardPointer(e, host) {
   if (drag) return;
@@ -318,13 +343,13 @@ function cardPointer(e, host) {
     if (keeps && !(over && over.dataset.person !== S.card.person)) return;
     if (!over || over.dataset.person !== S.card.person) {
       S.card = null;
-      if (!over) return A.render();
+      if (!over) return rerender();
     }
   }
   if (over && !S.card && !(chromeOn && !chromeShown)) {
     const stg = over.closest(".stg");
     S.card = { person: over.dataset.person, view: stg ? stg.dataset.view : null, hostId: host.id };
-    A.render();
+    rerender();
   }
 }
 
@@ -645,6 +670,9 @@ function onFullscreenChange() {
 /* ============================== window listeners ============================== */
 
 const bound = new WeakSet();
+/** Whether the last pointer event was a finger. Why: a touch-opened card has no hover to lose, but the browser's compat mouse events (a mouse position left outside the
+ *  viewport after a resize or rotation) can fire a `mouseleave` on the root right after the tap, which closed the card at once on a landscape phone. */
+let lastTouch = false;
 /** Attach the stage's document-level listeners to a window (the main one at boot, the pop-out window when it opens). */
 export function bindWindow(win, hostId) {
   if (bound.has(win)) return;
@@ -655,6 +683,7 @@ export function bindWindow(win, hostId) {
   win.addEventListener("keydown", note, true);
   const mv = (e) => {
     pointerInside = true;
+    lastTouch = e.pointerType === "touch";
     if (!pipPointerMove(e)) dragMove(e);
     cardPointer(e, host);
     vpopPointer(e, host);
@@ -667,16 +696,22 @@ export function bindWindow(win, hostId) {
   win.addEventListener("pointerup", up);
   // Touch has no hover: a tap on a person opens their card (and a tap elsewhere closes it), a tap on the viewers chip opens its list.
   win.addEventListener("pointerdown", (e) => {
+    lastTouch = e.pointerType !== "mouse";
     if (e.pointerType === "mouse") return;
-    cardPointer(e, host);
-    vpopPointer(e, host);
+    deferRender = win;
+    try {
+      cardPointer(e, host);
+      vpopPointer(e, host);
+    } finally {
+      deferRender = null;
+    }
   }, true);
   win.addEventListener("pointercancel", up);
   win.addEventListener("pointerdown", () => S.stage.fullscreen && hostId === "main" && chromeSync(true), true);
   win.addEventListener("wheel", () => S.stage.fullscreen && hostId === "main" && chromeSync(true), { passive: true, capture: true });
   win.document.documentElement.addEventListener("mouseleave", () => {
     pointerInside = false;
-    if (S.card) {
+    if (S.card && !lastTouch) {
       S.card = null;
       A.render();
     }
@@ -740,6 +775,6 @@ export function overlays(hostId) {
 function vpopPointer(e) {
   if (vpop && !(e.target.closest && e.target.closest(".vpop, .viewers"))) {
     vpop = null;
-    A.render();
+    rerender();
   }
 }

@@ -45,13 +45,16 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [The stage](features/website/stage.md): tiles, control bar, layouts, chrome, tile fullscreen, stage tests.
   - [Website on a phone](features/website/phone.md): dropouts, decoder failures, supported phones, wake lock.
   - [Webcam, audio-only and picture-in-picture](features/website/webcam-and-audio.md): the browser's webcam and audio-only shares.
-  - [Automatically watch new streams](features/website/auto-watch.md): the Playback option (on by default), the rule, why the join snapshot stays unwatched.
+  - [Pick up](features/website/pick-up.md): "in the call" vs not (every connect starts out of it), the green Pick up, red Leave call / Disconnect, what is gated, tests.
+  - [Automatically watch new streams](features/website/auto-watch.md): the Playback option (on by default), the rule, what pick-up watches, why only new streams are watched afterwards.
   - [Viewer features](features/website/viewer-features.md): sounds, emoji avatars, fullscreen, own-tile preview, who watches, above 60 fps.
   - [Join links](features/website/join-links.md): display name and room name in join links.
   - [Browser direct link](features/website/direct-link.md): `site#join=<link>` opens and saves a room; the Copy invite link context menu.
   - [NACK and big keyframes](features/website/nack-and-big-keyframes.md): selective retransmission and large keyframes in the browser.
   - [Harness and measurements](features/website/harness-and-measurements.md): measured numbers, running the harness.
 - [Viewer window](features/viewer-window.md): watches and pop-out windows.
+- [Log file](features/log-file.md): the native client's rotating, crash-proof log file; location, content and the never-log-secrets/personal-data rule.
+- [Hotkeys (`ctl`)](features/ctl.md): the `--ctl` CLI that controls every running native instance for desktop key bindings.
 - [Own-tile live preview](features/self-preview.md): the sharer sees their own share, native and browser.
 - [Relay transport](features/relay-transport.md): QUIC congestion control, datagram eviction, idle timeout.
 - [Presentation modes](features/presentation-modes.md): the render vsync mode setting.
