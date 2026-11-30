@@ -37,7 +37,7 @@ const openMenu = async () => {
 };
 const closeMenu = async () => { await pa.eval("__sss.S.menu = null; __sss.render()"); await L.sleep(100); };
 const pickTier = async (text) => {
-  await pa.click({ js: `[...[...document.querySelectorAll('.menu.m-share .ml')].find((e) => /^(Resolution|Auflösung)$/i.test(e.innerText.trim())).nextElementSibling.querySelectorAll('.seg button')].find((b) => b.innerText.trim() === ${JSON.stringify(text)})` });
+  await pa.click({ js: `[...[...document.querySelectorAll('.menu.m-share .ml')].find((e) => /^(Resolution|Auflösung)$/i.test(e.innerText.trim())).nextElementSibling.querySelectorAll('.seg button')].find((b) => b.innerText.trim() === ${JSON.stringify(text)} || (${JSON.stringify(text)} === 'Native' && /^Native/.test(b.innerText.trim())))` });
   await L.sleep(150);
 };
 const stored = () => pa.eval(`(() => { try { return JSON.parse(localStorage.getItem("sss.settings.v1")).stream.resHeight; } catch { return "none"; } })()`);
@@ -71,16 +71,17 @@ try {
   await L.addRoomByLink(pb, link, "res");
   await L.waitJoined(pb);
 
-  console.log("\n== popover OFF: the row, directly under FPS, four choices, nothing disabled");
+  console.log("\n== popover OFF: the row first (under the header), four choices, plain Native");
   check((await stored()) === "none" || (await stored()) === 0 || (await stored()) === undefined, "nothing stored yet / default Native", String(await stored()));
   await openMenu();
   let r = await menuRes();
   check(!!r, "the Resolution row exists");
   check(r && r.opts.map((o) => o.text).join("|") === "Native|1440p|1080p|720p", "options Native / 1440p / 1080p / 720p", r && r.opts.map((o) => o.text).join("|"));
-  check(r && r.opts.every((o) => !o.disabled), "before sharing all four are offered");
+  check(r && r.opts.every((o) => !o.disabled) && r.opts[0].text === "Native", "before sharing all four are offered, Native without a height");
   check(r && r.opts[0].on, "default is Native");
   const labels = r ? r.labels.map((x) => x.toLowerCase()) : []; // innerText is upper-cased by the menu's CSS
-  check(labels.indexOf("resolution") >= 0 && labels.indexOf("resolution") === labels.indexOf("fps") + 1, "the section follows FPS directly", labels.join(" > "));
+  check(labels.indexOf("resolution") === 0 && labels.indexOf("preset") === 1 && labels.indexOf("fps") === 2, "RESOLUTION is the first section, before PRESET and FPS", labels.join(" > "));
+  check(await pa.eval(`(() => { const m = document.querySelector('.menu.m-share'); const k = [...m.children]; const i = k.findIndex((e) => e.classList.contains('ml')); return i === 1 && k[0].classList.contains('mh'); })()`), "the label sits directly under the header line");
   await pa.screenshot(OUT + "res_popover_off.png");
 
   console.log("\n== pick 720p, start through the popover (\"Share your screen\")");
@@ -92,7 +93,8 @@ try {
   await pa.waitFor("document.querySelector('#st-fps')", { what: "stream modal (staged)" });
   const modalRes = () => pa.eval(`(() => { const row = [...document.querySelectorAll('.crow')].find((e) => /^(Resolution|Auflösung)/.test(e.innerText.trim())); const seg = row && row.querySelector('.seg'); return seg ? [...seg.querySelectorAll('button')].map((b) => b.innerText.trim() + (b.classList.contains('on') ? '*' : '') + (b.disabled ? '!' : '')).join(' ') : null; })()`);
   let mr = await modalRes();
-  check(mr === "Native 1440p! 1080p! 720p*", "All stream settings (staged, source known) shows the choice, tiers not below the source disabled", String(mr));
+  check(mr === "Native · 1080p 720p*", "All stream settings (staged, source known): tiers not below the source are left out, Native names the source height", String(mr));
+  check(await pa.eval(`(() => { const row = [...document.querySelectorAll('.crow')].find((e) => /^(Resolution|Auflösung)/.test(e.innerText.trim())); const card = row && row.closest('.gcard'); if (!card) return false; const rows = [...card.querySelectorAll('.crow')].map((e) => e.innerText.trim().split(/\\s+/)[0]); const h = (card.querySelector('h4') || {}).innerText || ''; return /^(Source|Quelle)$/i.test(h.trim()) && /^(Resolution|Auflösung)/.test(rows[1]); })()`), "the row sits in the Source card, directly under the screen row");
   await pa.screenshot(OUT + "res_modal_staged.png");
   await pa.waitFor("!document.querySelector('#btn-modal-go-live').disabled", { what: "go-live enabled" });
   await pa.click("#btn-modal-go-live");
@@ -103,13 +105,14 @@ try {
   let s = await sent();
   check(s && s.w === 1280 && s.h === 720, "the sender's encoder runs at 1280x720", JSON.stringify(s));
 
-  console.log("\n== popover LIVE: header shows the sent size, tiers not below the source are disabled");
+  console.log("\n== popover LIVE: header shows the sent size, tiers not below the source are left out");
   await openMenu();
   const head = await menuHead();
   check(/1280×720/.test(head), "header shows the actually sent size", head);
   r = await menuRes();
-  check(r && r.opts[0].disabled === false && r.opts[1].disabled && r.opts[2].disabled && !r.opts[3].disabled, "1440p and 1080p disabled (source is 1080), Native and 720p enabled", JSON.stringify(r && r.opts.map((o) => o.text + (o.disabled ? "!" : ""))));
-  check(r && r.opts[1].title === "The source isn't larger" && r.opts[2].title === "The source isn't larger", "disabled tiers carry the tooltip", r && r.opts[1].title);
+  check(r && r.opts.map((o) => o.text).join("|") === "Native · 1080p|720p", "1080 source: [Native · 1080p] [720p], 1440p and 1080p not shown", JSON.stringify(r && r.opts.map((o) => o.text)));
+  check(r && r.opts[1].on && !r.opts[0].on, "720p lit");
+  check(r && r.labels[0].toLowerCase() === "resolution", "RESOLUTION at the top while live", r && r.labels.join(" > "));
   await pa.screenshot(OUT + "res_popover_live.png");
 
   console.log("\n== live switch to Native, then back to 720p");
@@ -132,7 +135,7 @@ try {
   await pa.click({ js: "[...document.querySelectorAll('.menu.m-share .mi')].find((e) => /^tune/.test(e.innerText.trim()))" });
   await pa.waitFor("document.querySelector('#st-fps')", { what: "stream modal (live)" });
   mr = await modalRes();
-  check(mr === "Native 1440p! 1080p! 720p*", "live: 720p lit, 1440p and 1080p disabled", String(mr));
+  check(mr === "Native · 1080p 720p*", "live: 720p lit, larger tiers left out", String(mr));
   await pa.screenshot(OUT + "res_modal_live.png");
   await pa.eval("__sss.S.modal = null; __sss.render()");
 
@@ -160,7 +163,8 @@ try {
   await L.sleep(500);
   await openMenu();
   r = await menuRes();
-  check(r && r.opts[0].on && !r.opts[1].on && r.opts[1].disabled, "LIVE: stored 1440p is not effective, so Native is lit and 1440p disabled", JSON.stringify(r && r.opts.map((o) => o.text + (o.on ? "*" : "") + (o.disabled ? "!" : ""))));
+  check(r && r.opts.map((o) => o.text + (o.on ? "*" : "")).join("|") === "Native · 1080p*|720p", "LIVE: stored 1440p is not effective and not shown, Native lit", JSON.stringify(r && r.opts.map((o) => o.text + (o.on ? "*" : ""))));
+  check((await stored()) === 1440, "the stored 1440p is untouched", String(await stored()));
   check(/1920×1080/.test(await menuHead()), "header shows the sent 1920×1080", await menuHead());
   await closeMenu();
 
@@ -177,7 +181,7 @@ try {
   await waitViewerSize(1920, 1080, "1080p of a 2560x1440 source");
   await openMenu();
   r = await menuRes();
-  check(r && r.opts[1].disabled && !r.opts[2].disabled && !r.opts[3].disabled, "LIVE on a 1440 source: only 1440p disabled, 1080p and 720p enabled", JSON.stringify(r && r.opts.map((o) => o.text + (o.disabled ? "!" : ""))));
+  check(r && r.opts.map((o) => o.text + (o.on ? "*" : "")).join("|") === "Native · 1440p|1080p*|720p", "LIVE on a 1440 source: [Native · 1440p] [1080p] [720p], 1440p not shown as a tier", JSON.stringify(r && r.opts.map((o) => o.text + (o.on ? "*" : ""))));
   check(/1920×1080/.test(await menuHead()), "header shows 1920×1080", await menuHead());
   await closeMenu();
 } catch (e) {
