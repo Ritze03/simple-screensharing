@@ -1859,6 +1859,16 @@ pub struct AppState {
 pub const CAPTURE_RESTART_DELAYS: [Duration; 5] =
     [Duration::ZERO, Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30)];
 
+/// The least wait before restarting a capture lost for `reason`, whatever the schedule says (row 224). A direct gamescope
+/// source that dies on an error (a size change it renegotiated, "wrong format") is mid-way through a burst of size
+/// changes (a fullscreen toggle makes several); a consumer connecting inside the burst gets a buffer smaller than its
+/// caps, and the copy into the VA surface reads past the end of the shared memory: SIGBUS, no GStreamer error.
+/// The resize path ([`capture::SOURCE_RESIZED_TEXT`]) has already waited for a quiet size, so it is exempt.
+pub fn restart_floor(restore_token: Option<&str>, reason: &str) -> Duration {
+    let gamescope = restore_token.is_some_and(|t| t.starts_with(capture::gamescope::TOKEN_PREFIX));
+    if gamescope && reason != capture::SOURCE_RESIZED_TEXT { capture::GAMESCOPE_ERROR_RESTART_MIN } else { Duration::ZERO }
+}
+
 /// See [`CAPTURE_RESTART_DELAYS`]; `None` once the schedule is used up.
 pub fn capture_restart_delay(attempt: u32) -> Option<Duration> {
     CAPTURE_RESTART_DELAYS.get(attempt as usize).copied()
@@ -3862,7 +3872,7 @@ impl AppState {
             _ => 0,
         };
         tracing::warn!("capture {capture_id:?}: source lost ({reason}); restarting the capture (schedule position {attempt})");
-        let Some(delay) = capture_restart_delay(attempt) else {
+        let Some(delay) = capture_restart_delay(attempt).map(|d| d.max(restart_floor(restore_token.as_deref(), &reason))) else {
             self.recoveries.insert(
                 capture_id,
                 CaptureRecovery {
@@ -6739,6 +6749,18 @@ mod ui_ops_tests {
     }
 
     // ---- capture recovery (#99) ----
+
+    /// Row 224: a gamescope capture lost on an error waits for the size burst to pass; the resize path, the portal and
+    /// the OBS camera do not.
+    #[test]
+    fn a_gamescope_capture_lost_on_an_error_waits_before_restarting() {
+        let node = Some("node:gamescope");
+        assert_eq!(restart_floor(node, "pipewiresrc1: Internal data stream error."), capture::GAMESCOPE_ERROR_RESTART_MIN);
+        assert_eq!(restart_floor(node, capture::SOURCE_RESIZED_TEXT), Duration::ZERO);
+        assert_eq!(restart_floor(Some("obs:OBS Virtual Camera"), "x"), Duration::ZERO);
+        assert_eq!(restart_floor(Some("portal-token"), "x"), Duration::ZERO);
+        assert_eq!(restart_floor(None, "x"), Duration::ZERO);
+    }
 
     #[test]
     fn restart_schedule_is_now_then_2_5_10_30_seconds_then_exhausted() {
