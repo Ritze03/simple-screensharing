@@ -1,8 +1,8 @@
 # Resolution of a share (Native, 1440p, 1080p, 720p)
 
 The sharer picks the size the picture is sent at: **Native** (the source's own size) or a **tier**, a target
-height of 1440, 1080 or 720 pixels. Native client, 2026-11-30. The browser client is given the identical rule,
-so a share reads the same on both.
+height of 1440, 1080 or 720 pixels. Native client, 2026-11-30. The browser client has the identical rule
+([`../website/stream-resolution.md`](../website/stream-resolution.md)), so a share reads the same on both.
 
 Part of the Stream Control reference, hub: `superdoc/features/stream-control.md`. UI: `ui/SHARE-FLOW.md`
 "Resolution row", `ui/STAGE.md` "Share menu".

@@ -1,7 +1,7 @@
 # Website: the sharer's resolution choice (2026-11-30)
 
 The browser sharer picks the resolution that is encoded and sent: **Native / 1440p / 1080p / 720p**, in the Share menu's popover and in "All stream settings". Part of the
-browser client, see `superdoc/features/website.md`. The native client has the same choice (same rules, built in parallel). User request (German): *"Beim Screenshare einstellen
+browser client, see `superdoc/features/website.md`. The native client has the same choice, same rules ([`../stream/resolution.md`](../stream/resolution.md)). User request (German): *"Beim Screenshare einstellen
 koennen, in welcher Qualitaet und Aufloesung man streamt. Es soll nicht penetrant sein."*
 
 ## What the user sees
