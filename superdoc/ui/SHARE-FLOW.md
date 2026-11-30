@@ -36,9 +36,16 @@ shown), never gets it. *Why:* it used to fire inside `UiAction::GoLive`, so a sh
 start showed "Live in Test" above the "Share error" toast (a run on a machine with a missing
 GStreamer element). Test: `live_in_toast_fires_once_per_on_air_spell`.
 
+**Resolution row (2026-11-30).** `share::resolution_control`, one segmented control (`Native | 1440p | 1080p | 720p`, `seg_gated`) used by the share
+menu (a **Resolution** section under FPS) and by the modal's Video card (row `Resolution`, after FPS). A tier not smaller than the source is disabled with the
+tooltip `ui.stream.res_not_larger` and the stored choice of one shows Native lit; before the source is known all four are on. Picking goes through
+`target.action(NextStream { resolution_height, .. })`, like the FPS: live = `EditDestination` (a branch swap, the pill shows Applying), staged =
+`SetNextStream`. Dump rects `res.0..3` (share menu and modal) and the value `resolution`. The bar's main Share button is untouched (no question), the
+menu entry "Share your screen..." starts with the saved choice. Behaviour, math, persistence and the *why*: `features/stream/resolution.md`.
+
 **Note (2026-11-04, plan D8; rewritten 2026-11-07):** the presets are **Text / Quality / Gaming** (they set the FPS once, the encoder mode and the keyframe interval); the Advanced tuning rows (Tune, Quality level, the Advanced disclosure) and the Balanced / Low-Latency presets are gone, and the modal's right-hand cards are Compression and Video (`features/stream/encoder-tuning.md` "Presets", `REPLICA.md` "Stream settings and webcam"). The 2026-11-01 reasoning about what to hide is under History at the end of this page; the rule it came from is "Hide anything that does nothing" in "Behavioural rules that carried over" (`APP-SHELL.md`).
 
-**Video card: Encoding and Keyframe (2026-11-04).** The card's order is Preset, FPS, Encoding, Keyframe, caption (FPS moved under Preset 2026-11-05). Encoding and Keyframe are the two values a preset sets besides the FPS:
+**Video card: Encoding and Keyframe (2026-11-04).** The card's order is Preset, FPS, Resolution, Encoding, Keyframe, caption (FPS moved under Preset 2026-11-05; Resolution added after FPS 2026-11-30). Encoding and Keyframe are the two values a preset sets besides the FPS:
 **Encoding** (`widgets::segmented`, Performance | Quality, `ui.stream.ql_*`; dump rects `quality.0` / `quality.1`, value `quality`) and
 **Keyframe** (`menu::select`, 250 / 500 / 1000 / 2000 ms, `GOP_OPTIONS`; a stored interval outside the list is listed as it is; dump rect `gop`,
 values `gop`, `gop_options`). Both edit `NextStream.quality_level` / `gop_millis` through the same `target.action` as the FPS (staged:

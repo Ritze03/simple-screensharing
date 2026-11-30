@@ -366,8 +366,13 @@ impl App {
                 self.state.quality_level = n.quality_level;
                 self.state.gop_millis = n.gop_millis;
                 self.state.codec = n.codec;
+                self.state.resolution_height = n.resolution_height;
+                self.save_next_stream_unless_staged();
             }
-            UiAction::ApplyPresetToNextStream(p) => self.state.apply_preset_to_start_stream(p),
+            UiAction::ApplyPresetToNextStream(p) => {
+                self.state.apply_preset_to_start_stream(p);
+                self.save_next_stream_unless_staged();
+            }
             UiAction::SetBandwidthMode(m) => self.state.set_bandwidth_mode(m),
             UiAction::SetBandwidthTotal(v) => self.state.set_bandwidth_total(v),
             UiAction::SetBandwidthFloor(v) => self.state.set_bandwidth_floor(v),
@@ -525,6 +530,16 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
                 }
             }
+        }
+    }
+
+    /// A change of the next stream's settings made while no share is staged (the share menu of an idle room)
+    /// is saved at once: the next share, from the bar's button or the menu's entry, starts with the saved
+    /// settings (`AppState::apply_start_stream_defaults`), so an unsaved choice would be lost at the click.
+    /// While a share is staged the settings modal is the editor and "Go live" saves (user request, 2026-11).
+    fn save_next_stream_unless_staged(&mut self) {
+        if self.shell.staged.is_empty() {
+            self.state.save_current_start_stream_defaults();
         }
     }
 

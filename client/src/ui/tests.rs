@@ -84,7 +84,7 @@ mod session_model {
             runtime: None,
             pending: None,
             edit: DestEdit {
-                scale_percent: 100,
+                resolution_height: 0,
                 framerate: DEFAULT_FRAMERATE,
                 bitrate_kbps: DEFAULT_BITRATE_KBPS,
                 tune: capture::TuneMode::default(),
@@ -467,6 +467,28 @@ async fn opening_a_modal_closes_the_popover_and_escape_like_close_actions_apply(
     assert!(app.nav.modal.is_none());
     app.apply(&ctx, UiAction::ShowWatching);
     assert_eq!(app.nav.view, View::Watching);
+}
+
+/// The share menu's Resolution pick of an idle room is saved at once (the next share, from the bar's button or the
+/// menu's entry, starts with the saved settings), while a staged share is edited in the modal and saved at Go live.
+#[tokio::test]
+async fn the_resolution_pick_of_the_idle_share_menu_is_saved_but_a_staged_one_waits_for_go_live() {
+    use simple_screensharing_client::presets::EncoderPreset;
+    let _home = isolated_home();
+    let mut app = app_with_rooms(&[]);
+    let ctx = ctx();
+    assert_eq!(NextStream::of(&app.state).resolution_height, 0, "Native by default");
+
+    app.apply(&ctx, UiAction::SetNextStream(NextStream { resolution_height: 720, ..NextStream::of(&app.state) }));
+    assert_eq!(AppState::start_stream_defaults().resolution_height, 720, "saved at the click");
+    app.apply(&ctx, UiAction::ApplyPresetToNextStream(EncoderPreset::Gaming));
+    assert_eq!(app.state.resolution_height, 720, "a preset does not touch the resolution");
+    assert_eq!(AppState::start_stream_defaults().framerate, EncoderPreset::Gaming.framerate(), "the preset is saved too");
+
+    app.shell.staged.insert(RoomHandle(0), StagedShare { capture: CaptureSourceId(0), modal_opened: false, auto: false });
+    app.apply(&ctx, UiAction::SetNextStream(NextStream { resolution_height: 1080, ..NextStream::of(&app.state) }));
+    assert_eq!(app.state.resolution_height, 1080);
+    assert_eq!(AppState::start_stream_defaults().resolution_height, 720, "a staged card saves at Go live only");
 }
 
 #[tokio::test]

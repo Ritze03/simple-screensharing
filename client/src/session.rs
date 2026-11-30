@@ -444,12 +444,13 @@ pub enum PendingRole {
 }
 
 /// The editable half of a destination row: the user's in-progress choices,
-/// kept as UI-friendly values (a downscale percentage rather than a pixel
+/// kept as UI-friendly values (a resolution tier rather than a pixel
 /// size) and resolved against the live source caps at apply time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DestEdit {
-    /// One of `ui.rs`'s `RESOLUTION_SCALES` percentages.
-    pub scale_percent: u32,
+    /// The resolution tier as a target height (one of `capture::destination::RESOLUTION_TIERS`, 0 = Native).
+    /// Resolved against the source by `capture::destination::size_for_tier` (`Self::edited_params`).
+    pub resolution_height: u32,
     pub framerate: u32,
     /// The Per-Stream-Maximum manual rate for this destination.
     ///
@@ -559,7 +560,7 @@ impl Destination {
     /// state a row shows before the user changes anything.
     pub fn edit_from(params: capture::destination::VideoParams) -> DestEdit {
         DestEdit {
-            scale_percent: 100,
+            resolution_height: 0,
             framerate: params.framerate,
             bitrate_kbps: params.bitrate_kbps,
             tune: params.tune,
@@ -570,18 +571,12 @@ impl Destination {
     }
 
     /// Resolve this row's edit buffer into concrete `VideoParams` against what
-    /// the capture source is producing. Never upscales — the scale is applied
-    /// to the source size, and `capture::destination::clamp_to_source` is the
-    /// backstop for anything that still overshoots.
+    /// the capture source is producing. Never upscales — a tier that is not
+    /// smaller than the source is Native (`capture::destination::size_for_tier`),
+    /// and `capture::destination::clamp_to_source` is the backstop for anything
+    /// that still overshoots.
     pub fn edited_params(&self, source: capture::destination::SourceCaps) -> capture::destination::VideoParams {
-        let (width, height) = if source.width == 0 || source.height == 0 {
-            (0, 0)
-        } else {
-            (
-                (source.width * self.edit.scale_percent / 100).max(2) & !1,
-                (source.height * self.edit.scale_percent / 100).max(2) & !1,
-            )
-        };
+        let (width, height) = capture::destination::size_for_tier(source, self.edit.resolution_height);
         capture::destination::VideoParams {
             width,
             height,
@@ -1710,6 +1705,11 @@ pub struct AppState {
     /// Encoder codec (H.264/H.265/AV1) to use for the *next* video capture
     /// started. See `tune`'s `Why:` note and `capture::VideoCodec`.
     pub codec: capture::VideoCodec,
+    /// Resolution tier to use for the *next* video capture started: a target height (one of
+    /// `capture::destination::RESOLUTION_TIERS`) or 0 = Native. Saved with the other stream settings
+    /// (`StartStreamDefaults::resolution_height`); resolved against the source at go-live
+    /// (`capture::destination::size_for_tier`).
+    pub resolution_height: u32,
     /// Which room the "Start a stream" card will start the next capture in.
     /// `None` until a room is joined; re-pointed by the picker.
     pub new_stream_room: Option<RoomHandle>,
@@ -1984,6 +1984,7 @@ impl Default for AppState {
             quality_level: crate::presets::EncoderPreset::Quality.tuning().quality_level,
             gop_millis: crate::presets::EncoderPreset::Quality.tuning().gop_millis,
             codec: capture::VideoCodec::default(),
+            resolution_height: 0,
             new_stream_room: None,
             bandwidth_mode: settings.bandwidth_mode,
             absolute_total_kbps: settings.absolute_total_kbps,
@@ -2583,9 +2584,11 @@ impl AppState {
         } else {
             capture::destination::SourceCaps { width: 0, height: 0, framerate: self.framerate }
         };
+        // The saved resolution tier (Native, or a target height below the source's: `size_for_tier`).
+        let (width, height) = capture::destination::size_for_tier(source, self.resolution_height);
         let params = capture::destination::VideoParams {
-            width: source.width,
-            height: source.height,
+            width,
+            height,
             framerate: self.framerate,
             bitrate_kbps: self.bitrate_kbps,
             backend: capture::detect_encoder_backend(),
@@ -2632,9 +2635,10 @@ impl AppState {
                 ShareStatus::Active(ShareHandle::Video(handle)) => handle.source_caps(),
                 _ => capture::destination::SourceCaps { width: 0, height: 0, framerate: self.framerate },
             };
+            let (width, height) = capture::destination::size_for_tier(source, self.resolution_height);
             capture::destination::VideoParams {
-                width: source.width,
-                height: source.height,
+                width,
+                height,
                 framerate: self.framerate,
                 bitrate_kbps: self.bitrate_kbps,
                 backend: capture::detect_encoder_backend(),
@@ -2709,6 +2713,7 @@ impl AppState {
             return;
         }
 
+        let resolution_height = self.resolution_height;
         let Some(capture) = self.captures.get_mut(&capture_id) else {
             abandon(self, Some(t!("stream_control.capture_not_running").to_string()));
             return;
@@ -2726,6 +2731,10 @@ impl AppState {
             params.bitrate_kbps
         );
         let rx = handle.spawn_add_destination(&client, stream_id, DestKey(destination_id.0), params);
+        // The edit buffer starts at the tier this destination really runs at (a fan-out copies a sibling's
+        // size, a go-live resolves the saved tier), so an FPS edit later does not silently change the size.
+        let mut edit = Destination::edit_from(params);
+        edit.resolution_height = capture::destination::tier_of(params, handle.source_caps(), resolution_height);
 
         capture.destinations.insert(
             destination_id,
@@ -2735,7 +2744,7 @@ impl AppState {
                 params,
                 runtime: None,
                 pending: Some(role),
-                edit: Destination::edit_from(params),
+                edit,
                 apply_rx: None,
             },
         );
@@ -3086,6 +3095,7 @@ impl AppState {
             quality_level: e.quality_level,
             gop_millis: e.gop_millis,
             codec: e.codec,
+            resolution_height: e.resolution_height,
         });
         let Some(capture) = self.captures.get_mut(&capture_id) else { return };
         let ShareStatus::Active(ShareHandle::Video(handle)) = &capture.status else { return };
@@ -5926,6 +5936,7 @@ impl AppState {
             quality_level: self.quality_level,
             gop_millis: self.gop_millis,
             codec: self.codec,
+            resolution_height: self.resolution_height,
         }
     }
 
@@ -5958,6 +5969,7 @@ impl AppState {
         self.quality_level = d.quality_level;
         self.gop_millis = d.gop_millis;
         self.codec = d.codec;
+        self.resolution_height = d.resolution_height;
     }
 
     /// "Share Screen" clicked: [`Self::apply_start_stream_defaults`], then
@@ -6545,6 +6557,7 @@ mod ui_ops_tests {
             quality_level: capture::QualityLevel::Quality,
             gop_millis: 250,
             codec: capture::VideoCodec::Av1,
+            resolution_height: 1080,
         }
     }
 
@@ -6604,13 +6617,15 @@ mod ui_ops_tests {
         edit.gop_millis = 500;
         edit.bitrate_kbps = 9_000;
         edit.codec = capture::VideoCodec::Av1;
+        edit.resolution_height = 720;
         state.edit_destination(destination_id, edit);
 
         let saved = AppState::start_stream_defaults();
         assert_eq!((saved.framerate, saved.gop_millis, saved.bitrate_kbps, saved.codec), (144, 500, 9_000, capture::VideoCodec::Av1));
+        assert_eq!(saved.resolution_height, 720, "the resolution tier is remembered like the rest");
         let mut next = AppState::default();
         next.apply_start_stream_defaults();
-        assert_eq!((next.framerate, next.gop_millis), (144, 500), "the next share starts with them");
+        assert_eq!((next.framerate, next.gop_millis, next.resolution_height), (144, 500, 720), "the next share starts with them");
     }
 
     #[tokio::test]
@@ -7076,7 +7091,7 @@ mod ui_ops_tests {
         let mut state = AppState::default();
         let (capture_id, destination_id) = insert_destination(&mut state);
         let edit = DestEdit {
-            scale_percent: 50,
+            resolution_height: 720,
             framerate: 144,
             bitrate_kbps: 12_000,
             tune: capture::TuneMode::LowLatency,
@@ -7092,6 +7107,29 @@ mod ui_ops_tests {
         // Not active yet, so nothing was applied to an encoder or reported.
         assert!(state.share_error.is_none());
         assert_eq!(dest.params, video_params(), "live params only change when the capture applies the edit");
+    }
+
+    /// The resolution tier of an edit buffer becomes a concrete size against the source (never an upscale).
+    #[tokio::test]
+    async fn an_edit_resolves_its_resolution_tier_against_the_source() {
+        use capture::destination::SourceCaps;
+        let _home = isolated_config_home();
+        let mut state = AppState::default();
+        let (capture_id, destination_id) = insert_destination(&mut state);
+        let dest = state.captures.get_mut(&capture_id).unwrap().destinations.get_mut(&destination_id).unwrap();
+        let size = |dest: &Destination, w, h| {
+            let p = dest.edited_params(SourceCaps { width: w, height: h, framerate: 60 });
+            (p.width, p.height)
+        };
+        dest.edit.resolution_height = 720;
+        assert_eq!(size(dest, 2560, 1440), (1280, 720));
+        assert_eq!(size(dest, 1920, 1080), (1280, 720));
+        assert_eq!(size(dest, 1280, 720), (1280, 720), "a source that is not larger goes out native");
+        dest.edit.resolution_height = 1080;
+        assert_eq!(size(dest, 3440, 1440), (2580, 1080));
+        assert_eq!(size(dest, 1920, 1080), (1920, 1080));
+        dest.edit.resolution_height = 0;
+        assert_eq!(size(dest, 2560, 1440), (2560, 1440), "Native is the source's size");
     }
 
     #[tokio::test]
