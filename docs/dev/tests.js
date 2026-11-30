@@ -14,6 +14,7 @@ import { buildDirectLink, parseDirectHash } from "../js/ui/direct-link.js";
 import { mediaLogLine } from "../js/ui/media-event.js";
 import { DECODE_QUEUE_CATCHUP_THRESHOLD, JitterBuffer, MAX_DECODE_QUEUE, clampCatchUpSpeedPercent, clampMaxJitterBufferMs } from "../js/core/jitter.js";
 import { CanvasRenderer, VideoReceiver } from "../js/core/video-rx.js";
+import { resCur, resOptions } from "../js/ui/menus.js";
 import { ENCODER_PRESETS, fitSize, frameSource } from "../js/core/video-tx.js";
 import { avatarBg, avatarColors, avatarHue, balancePoint, pickEmoji, sliderCtl, snapVolumePct, wheelStepVolumePct, volumeWheel, VOLUME_MAX_PCT } from "../js/ui/dom.js";
 import * as G from "../js/ui/stage-geom.js";
@@ -2450,6 +2451,15 @@ test("resolution: fitSize caps the height, keeps the aspect, stays even and neve
   eq(fitSize(1920, 1080, 1080), { width: 1920, height: 1080 }, "a cap equal to the source is native");
   eq(fitSize(1280, 720, 1440), { width: 1280, height: 720 }, "never upscales");
   eq(fitSize(1921, 1081, 0), { width: 1921, height: 1081 }, "native is left exactly as it is");
+});
+
+test("resolution: a stored tier that is not below the source lights Native; before a source it stays lit", () => {
+  eq(resCur(1440, 1080), 0, "1440p on a 1080p source -> Native");
+  eq(resCur(1080, 1080), 0, "equal -> Native");
+  eq(resCur(720, 1080), 720, "effective tier stays");
+  eq(resCur(1440, 0), 1440, "no source known: as stored");
+  eq(resCur(0, 1080), 0, "Native");
+  eq(resOptions(1080).map((o) => !!o[2]).join(), "false,true,true,false", "disabled as soon as the source is known");
 });
 
 test("settings: the resolution choice defaults to Native, loads from an old file and drops garbage; it is no part of a preset", () => {

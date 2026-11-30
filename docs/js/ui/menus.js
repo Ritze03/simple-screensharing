@@ -20,12 +20,14 @@ import { viewOf, viewKey, itemById, layoutOf, setLayout, resetView, pipOn, share
 import { popoutMode } from "./popout.js";
 
 export const FPS_LIST = [15, 30, 60, 90, 120, 144, 165, 240];
-/** The resolution choices as seg options `[value, label, disabled?, title?]`: Native, then the p-tiers. While live (`srcHeight` known) a tier that is not below
+/** The resolution choices as seg options `[value, label, disabled?, title?]`: Native, then the p-tiers. As soon as the source is known (`srcHeight`, staged or live) a tier that is not below
  *  the source is disabled with a tooltip, since the stream never upscales (it would go out at the native size); before sharing all four are offered. */
 export const resOptions = (srcHeight = 0) => RES_TIERS.map((v) => {
   const off = v > 0 && srcHeight > 0 && v >= srcHeight;
   return [v, v === 0 ? t("ui.stream.res_native") : `${v}p`, off, off ? t("ui.stream.res_not_larger") : null];
 });
+/** The lit tier: a stored tier that is not effective on this source (not below it) lights Native, what is really sent. The stored value stays (applies on a larger source). */
+export const resCur = (stored, srcHeight = 0) => (stored > 0 && srcHeight > 0 && stored >= srcHeight ? 0 : stored || 0);
 export const PRESET_ORDER = ["text", "quality", "gaming"];
 export const presetLabel = (p) => t("ui.preset." + p);
 /** "60 FPS · Quality encoding · Keyframe 1000 ms": what a preset sets (native `preset_caption`); never "(custom)". */
@@ -131,8 +133,9 @@ function shareMenu(view) {
   out.push(h("div", { class: "mrow" }, h("span", { class: "cap", text: presetCaption(d) })));
   out.push(label(t("ui.stream.fps_label")));
   out.push(h("div", { class: "mrow" }, denseSeg(FPS_LIST.map((f) => [f, String(f)]), d.fps, (v) => stay(() => edit({ fps: v }))())));
+  const srcH = cap ? (sourceSize(cap) || {}).height || 0 : 0;
   out.push(label(t("ui.stream.res_label")));
-  out.push(h("div", { class: "mrow" }, denseSeg(resOptions(live ? (sourceSize(live) || {}).height : 0), d.resHeight || 0, (v) => stay(() => edit({ resHeight: v }))())));
+  out.push(h("div", { class: "mrow" }, denseSeg(resOptions(srcH), resCur(d.resHeight, srcH), (v) => stay(() => edit({ resHeight: v }))())));
   out.push(sep());
   if (!cap) {
     // Not sharing here: an existing share can be added or moved here, a new one starts the picker.
