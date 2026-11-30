@@ -187,6 +187,8 @@ const share = await client.startShare({
   audio: false,                 // also capture + share audio (only if the browser offers it for the chosen source)
   codec: "auto",                // "h264" | "h265" | "av1"; auto = h264
   fps: 60, bitrateKbps: 8000,
+  maxHeight: 0,                 // encode at most this many lines (0 = the source's own size): 1440 / 1080 / 720 are the UI's tiers. The width follows the source aspect
+                                // (even numbers), never upscaled; the encoder is configured at that size and scales every captured frame itself (`fitSize`)
   preset: "quality",            // text | quality | gaming (balanced and low_latency are aliases of quality; see below)
   label: "Screen", previews: true,
   stream,                       // a MediaStream to share instead of calling getDisplayMedia (tests, custom pickers, a getUserMedia camera)
@@ -233,6 +235,7 @@ Behaviour that matches the native sender:
 | rate control (not a setting since #88; was Static/Dynamic) | always `bitrateMode: "variable"` (native: always VA `vbr`). CQP needs per-frame quantizers and Chromium 153 reports `bitrateMode: "quantizer"` unsupported for H.264 |
 | GOP / keyframe interval (Text 250 ms, Quality 1000 ms, Gaming 250 ms; `DEFAULT_GOP_MS` 1000) | forced keyframes every `gopMs` (WebCodecs has no GOP knob) |
 | quality level (x264 speed-preset, VA target-usage) | **native-only**: no WebCodecs equivalent |
+| resolution (Native / 1440p / 1080p / 720p; not part of a preset) | `startShare({ maxHeight })`: target height, width from the source aspect, never upscaled |
 | H.264 profile/level | chosen from size and fps (High, falling back to Main, then Baseline), `probeEncoders()` shows what works |
 
 `probeEncoders({ width, height, fps, bitrateKbps })` resolves `[{ codec, string }]` of the codecs this browser can encode, for a codec dropdown.
@@ -253,7 +256,7 @@ Behaviour that matches the native sender:
 | `jitter.js` | adaptive jitter buffer (RFC 3550 EWMA, growth cap, `catchUpSpeedPercent` shrink cap, decode-queue backstop) ported from the desktop client's former WebCodecs `tile-video.js` (replaced by the native decoder), one timer drains all due chunks |
 | `video-rx.js` | per-stream receive pipeline (`VideoReceiver`: loss gate -> jitter buffer -> `VideoDecoder`, reconfigures on codec change, recovers from decoder errors, Gecko decoder-latency fallback); re-exports `CanvasRenderer` |
 | `renderer.js` | `CanvasRenderer`: newest frame per `requestAnimationFrame`, WebGL2 or 2D backend picked by a first-frame timing, draw spacing |
-| `video-tx.js` | `VideoSender` (track -> `VideoEncoder`, frames from `MediaStreamTrackProcessor` or, without it, a hidden `<video>` (`frameSource()`), keyframe policy, static-source keepalive, AV1 shaping), `probeEncoders`, `ENCODER_PRESETS`, `MediaClock` |
+| `video-tx.js` | `VideoSender` (track -> `VideoEncoder`, optional `maxHeight` downscale via `fitSize`, frames from `MediaStreamTrackProcessor` or, without it, a hidden `<video>` (`frameSource()`), keyframe policy, static-source keepalive, AV1 shaping), `probeEncoders`, `ENCODER_PRESETS`, `MediaClock` |
 | `audio.js` | `AudioReceiver` (Opus `AudioDecoder` -> loudness leveller -> WebAudio, PTS-placed playback, gain 0..5) and `AudioSender` (`AudioEncoder`) |
 | `leveller.js` | viewer-side loudness levelling (#119): slow AGC to -18 dBFS RMS + zero-attack -1 dBFS peak limiter on each decoded frame, a port of the native `client/src/leveller.rs`; `RoomClient.setLevelLoudness(on)` / option `levelLoudness` (default on) |
 | `preview.js` | preview sampler (downscale + JPEG) and cadence constants |

@@ -119,6 +119,7 @@ The long sections moved to `superdoc/features/website/` on 2026-11-07 (row 164);
 - [`pick-up.md`](website/pick-up.md): "In the call" vs not (every connect starts out of it), the green Pick up, red Leave call / Disconnect, what is gated, tests.
 - `superdoc/features/website/auto-watch.md`: Settings > Playback "Automatically watch new streams" (default on) and its rule.
 - `superdoc/features/website/viewer-features.md`: Sounds, emoji avatars, decode-error clearing, double-click fullscreen, own-tile preview, who watches a share, rendering above 60 fps.
+- `superdoc/features/website/stream-resolution.md`: The sharer's resolution choice (Native / 1440p / 1080p / 720p) in the Share menu and the stream settings, and how the encoder downscales.
 - `superdoc/features/website/join-links.md`: Display name and room name in join links.
 - `superdoc/features/website/direct-link.md`: Browser direct link (`site#join=<link>`): copy menu, visiting a link opens and saves the room.
 - `superdoc/features/website/nack-and-big-keyframes.md`: Selective retransmission and big keyframes in the browser sharer.

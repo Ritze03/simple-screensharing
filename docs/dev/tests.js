@@ -14,7 +14,8 @@ import { buildDirectLink, parseDirectHash } from "../js/ui/direct-link.js";
 import { mediaLogLine } from "../js/ui/media-event.js";
 import { DECODE_QUEUE_CATCHUP_THRESHOLD, JitterBuffer, MAX_DECODE_QUEUE, clampCatchUpSpeedPercent, clampMaxJitterBufferMs } from "../js/core/jitter.js";
 import { CanvasRenderer, VideoReceiver } from "../js/core/video-rx.js";
-import { ENCODER_PRESETS, frameSource } from "../js/core/video-tx.js";
+import { resCur, resOptions } from "../js/ui/menus.js";
+import { ENCODER_PRESETS, fitSize, frameSource } from "../js/core/video-tx.js";
 import { avatarBg, avatarColors, avatarHue, balancePoint, pickEmoji, sliderCtl, snapVolumePct, wheelStepVolumePct, volumeWheel, VOLUME_MAX_PCT } from "../js/ui/dom.js";
 import * as G from "../js/ui/stage-geom.js";
 import { panPos, previewAllowed, autoWatchKeys, pickUpWatchKeys, shareTargets, inCallAfterConnect, pipPairs, shareLabel, peopleOf, numberIdentical } from "../js/ui/stage-state.js";
@@ -2435,6 +2436,52 @@ test("settings: the encoding mode and keyframe interval are stored next to the p
     eq([loadSettings().stream.latencyMode, loadSettings().stream.gopMs, loadSettings().stream.preset], ["realtime", 2000, ""], "a hand-made pair loads as it is, no preset");
     localStorage.setItem(key, JSON.stringify({ stream: { preset: "text", fps: 15, latencyMode: "bogus", gopMs: -5 } }));
     eq([loadSettings().stream.latencyMode, loadSettings().stream.gopMs, loadSettings().stream.preset], ["quality", 250, "text"], "garbage falls back to the preset's values");
+  } finally {
+    if (before == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, before);
+  }
+});
+
+test("resolution: fitSize caps the height, keeps the aspect, stays even and never upscales", () => {
+  eq(fitSize(2560, 1440, 720), { width: 1280, height: 720 }, "16:9 down to 720p");
+  eq(fitSize(3440, 1440, 1080), { width: 2580, height: 1080 }, "ultrawide keeps its aspect");
+  eq(fitSize(1366, 768, 720), { width: 1280, height: 720 }, "an odd ratio gives an even width");
+  eq(fitSize(1001, 1001, 720), { width: 720, height: 720 }, "square");
+  eq(fitSize(1920, 1080, 0), { width: 1920, height: 1080 }, "0 = native");
+  eq(fitSize(1920, 1080, 1080), { width: 1920, height: 1080 }, "a cap equal to the source is native");
+  eq(fitSize(1280, 720, 1440), { width: 1280, height: 720 }, "never upscales");
+  eq(fitSize(1921, 1081, 0), { width: 1921, height: 1081 }, "native is left exactly as it is");
+});
+
+test("resolution: a stored tier that is not below the source lights Native; before a source it stays lit", () => {
+  eq(resCur(1440, 1080), 0, "1440p on a 1080p source -> Native");
+  eq(resCur(1080, 1080), 0, "equal -> Native");
+  eq(resCur(720, 1080), 720, "effective tier stays");
+  eq(resCur(1440, 0), 1440, "no source known: as stored");
+  eq(resCur(0, 1080), 0, "Native");
+  eq(resOptions(0).map((o) => o[0]).join(), "0,1440,1080,720", "no source yet: all four");
+  eq(resOptions(0)[0][1], "Native", "no source yet: plain Native");
+  eq(resOptions(1080).map((o) => o[0]).join(), "0,720", "tiers not below the source are left out");
+  eq(resOptions(1080)[0][1], "Native · 1080p", "Native names the source height");
+  eq(resOptions(1440).map((o) => o[0]).join(), "0,1080,720", "1440p source: 1440p left out");
+  eq(resOptions(1600).map((o) => o[0]).join(), "0,1440,1080,720", "a non-standard source keeps every smaller tier");
+  eq(resOptions(1600)[0][1], "Native · 1600p", "the real height, not a tier name");
+  eq(resOptions(720).map((o) => o[0]).join(), "0", "<= 720p: only Native");
+  eq(resOptions(480).map((o) => o[0]).join(), "0", "a small source: only Native");
+});
+
+test("settings: the resolution choice defaults to Native, loads from an old file and drops garbage; it is no part of a preset", () => {
+  const key = "sss.settings.v1";
+  const before = localStorage.getItem(key);
+  try {
+    localStorage.removeItem(key);
+    eq(loadSettings().stream.resHeight, 0, "the default is Native");
+    localStorage.setItem(key, JSON.stringify({ stream: { preset: "gaming", fps: 120 } }));
+    eq([loadSettings().stream.resHeight, loadSettings().stream.preset], [0, "gaming"], "an old file without the key: Native, preset untouched");
+    for (const [stored, want] of [[720, 720], [1080, 1080], [1440, 1440], [0, 0], [900, 0], ["720", 0], [-1, 0], [null, 0]]) {
+      localStorage.setItem(key, JSON.stringify({ stream: { fps: 60, resHeight: stored } }));
+      eq([loadSettings().stream.resHeight, loadSettings().stream.preset], [want, "quality"], `stored ${JSON.stringify(stored)}`);
+    }
   } finally {
     if (before == null) localStorage.removeItem(key);
     else localStorage.setItem(key, before);

@@ -19,6 +19,8 @@
 //!   fields again the same day. *Why:* the user: "The settings for the keyframe and the Performance/Quality
 //!   setting should still be shown (right now only accessible through the presets Text/Quality/Gaming itself)."
 //!   A preset sets both; editing one by hand (or the FPS) leaves no preset lit (the preset is derived from FPS + the pair).
+//!   The Source card's Resolution row (Native / 1440p / 1080p / 720p, under Screen; `share::resolution_control`) is
+//!   not part of a preset, so it is not in the Video card (`features/stream/resolution.md`).
 //!   The Source card's Change button is there staged and live.
 //!
 //! Every control row is `[120 label][fill control][72 value]` (the widgets
@@ -119,6 +121,7 @@ impl Target {
                 quality_level: e.quality_level,
                 gop_millis: e.gop_millis,
                 codec: e.codec,
+                resolution_height: e.resolution_height,
             },
             Target::Staged => NextStream::of(state),
         }
@@ -126,10 +129,10 @@ impl Target {
 
     pub(super) fn action(&self, n: NextStream) -> UiAction {
         match self {
-            Target::Live(d, e) => UiAction::EditDestination {
+            Target::Live(d, _) => UiAction::EditDestination {
                 destination: *d,
                 edit: DestEdit {
-                    scale_percent: e.scale_percent,
+                    resolution_height: n.resolution_height,
                     framerate: n.framerate,
                     bitrate_kbps: n.bitrate_kbps,
                     tune: n.tune,
@@ -295,7 +298,7 @@ fn body(
             let (l, r) = (&mut l[0], &mut r[0]);
             l.spacing_mut().item_spacing.y = theme::S3;
             r.spacing_mut().item_spacing.y = theme::S3;
-            source_card(l, cx, c, capture, room, out);
+            source_card(l, cx, c, capture, room, target, out);
             destinations_card(l, cx, c, capture, room, out, anchors);
             bandwidth_card(l, cx, st, c, target, out);
             compression_card(r, cx, st, c, target, out);
@@ -305,7 +308,7 @@ fn body(
         // Narrow window: one column in reading order (the body scrolls).
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = theme::S3;
-            source_card(ui, cx, c, capture, room, out);
+            source_card(ui, cx, c, capture, room, target, out);
             destinations_card(ui, cx, c, capture, room, out, anchors);
             bandwidth_card(ui, cx, st, c, target, out);
             compression_card(ui, cx, st, c, target, out);
@@ -374,8 +377,9 @@ fn screen_readout(c: &LocalCapture) -> String {
 // Where it goes
 // ---------------------------------------------------------------------------
 
-fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId, room: RoomHandle, out: &mut Vec<UiAction>) {
+fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId, room: RoomHandle, target: Target, out: &mut Vec<UiAction>) {
     let state = cx.state;
+    let v = target.values(state);
     let screen = screen_readout(c);
     // Audio is a share of its own (task I7): this row starts, switches and stops the room's audio at once,
     // staged screen or live.
@@ -410,6 +414,16 @@ fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId,
             // under a running encoder yet.
             out.push(UiAction::Discard(capture));
             out.push(UiAction::StageShare(room));
+        }
+        // Resolution: Native or a target height; part of the source, not of a preset (`EncoderPreset::detect` ignores it).
+        let tip = tr("ui.stream.resolution_tip", "Native sends the screen's own size. 1440p, 1080p and 720p shrink the picture to that height; the width follows the screen. A stream is never enlarged.");
+        let source_height = source_size(c).map_or(0, |(_, h)| h);
+        let picked = widgets::ctrl_row(ui, &tr("ui.stream.resolution", "Resolution"), Some(&tip), |ui| {
+            super::share::resolution_control(ui, "res", v.resolution_height, source_height)
+        });
+        drive_dump::line(|| format!("resolution {}", v.resolution_height));
+        if let Some(tier) = picked {
+            out.push(target.action(NextStream { resolution_height: tier, ..v }));
         }
         let opts = options.opts();
         widgets::ctrl_row_value(
@@ -968,6 +982,7 @@ mod tests {
             quality_level: QualityLevel::Performance,
             gop_millis: 250,
             codec: VideoCodec::H264,
+            resolution_height: 0,
         };
         assert_eq!(preset_caption(&v), "120 FPS · Performance encoding · Keyframe 250 ms");
         assert_eq!(preset_caption(&NextStream { framerate: 30, ..v }), "30 FPS · Performance encoding · Keyframe 250 ms");

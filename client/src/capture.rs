@@ -6267,6 +6267,60 @@ pub mod destination {
         out
     }
 
+    /// The resolution tiers the sharer can pick, as target heights (0 = Native: the source's own size).
+    pub const RESOLUTION_TIERS: [u32; 3] = [1440, 1080, 720];
+
+    /// Whether `tier` (a target height, 0 = Native) changes anything on a source `source_height` px tall: a tier
+    /// that is not smaller than the source would upscale or do nothing, so it is not effective (never upscale).
+    /// An unknown source (0) counts every tier as effective: before a share starts all of them are on offer.
+    pub fn tier_is_effective(tier: u32, source_height: u32) -> bool {
+        tier > 0 && (source_height == 0 || tier < source_height)
+    }
+
+    /// The size a destination sends for the resolution tier `tier` (a target height, 0 = Native) off `source`:
+    /// the tier's height, the width following the source's aspect ratio, both rounded to even numbers (the
+    /// encoders and scalers want that). Native, an ineffective tier ([`tier_is_effective`]) and an unknown source
+    /// give the source's own size (0x0 while unknown: "whatever the source is").
+    ///
+    /// `Why a target height and not a percentage of the source:` "720p" means the same picture quality on a
+    /// 1080p and a 1440p screen, and the user picks by those names; the old `DestEdit::scale_percent` shared
+    /// the source's size instead and nothing in the UI ever set it.
+    pub fn size_for_tier(source: SourceCaps, tier: u32) -> (u32, u32) {
+        if source.width == 0 || source.height == 0 {
+            return (0, 0);
+        }
+        if !tier_is_effective(tier, source.height) {
+            return (source.width, source.height);
+        }
+        // round(sw * tier / sh / 2) * 2, in integers.
+        let (sw, sh, t) = (u64::from(source.width), u64::from(source.height), u64::from(tier));
+        let width = ((2 * sw * t + 2 * sh) / (4 * sh)) * 2;
+        (width.max(2) as u32, tier)
+    }
+
+    /// The tier a destination running `params` on `source` is at: its height when that is smaller than the source,
+    /// else `stored` (the saved choice) when that is not effective on this source (the stream is native only
+    /// because the choice could not apply, so it must survive the next edit), else Native. Unknown sizes keep `stored`.
+    pub fn tier_of(params: VideoParams, source: SourceCaps, stored: u32) -> u32 {
+        if params.height == 0 || source.height == 0 {
+            stored
+        } else if params.height < source.height {
+            // A height that is no tier (a proportional `rescale_for_new_source` after the source changed size:
+            // 720p on 1080p, source now 1440p -> 960) is not the user's choice: keep the stored tier, or the row
+            // would light nothing and the next edit would save the stray height.
+            if RESOLUTION_TIERS.contains(&params.height) { params.height } else { stored }
+        } else if stored > 0 && !tier_is_effective(stored, source.height) {
+            stored
+        } else {
+            0
+        }
+    }
+
+    /// `height` when it is Native (0) or one of [`RESOLUTION_TIERS`], else Native: for a value read from a file.
+    pub fn clamp_tier(height: u32) -> u32 {
+        if height == 0 || RESOLUTION_TIERS.contains(&height) { height } else { 0 }
+    }
+
     /// `params` (a destination's settings on the old source) carried over to a
     /// replacement source of a different size, keeping the destination's scale
     /// (its size as a share of the source) rather than its pixel size.
@@ -7449,6 +7503,82 @@ pub mod destination {
             let source = SourceCaps { width: 0, height: 0, framerate: 30 };
             let out = clamp_to_source(VideoParams { width: 3840, height: 2160, ..params(30) }, source);
             assert_eq!((out.width, out.height), (3840, 2160));
+        }
+
+        // -------------------------------------------------------------
+        // Resolution tiers (target heights, width follows the source's aspect)
+        // -------------------------------------------------------------
+
+        fn src(width: u32, height: u32) -> SourceCaps {
+            SourceCaps { width, height, framerate: 60 }
+        }
+
+        #[test]
+        fn a_tier_is_a_target_height_with_the_width_following_the_source_aspect() {
+            assert_eq!(size_for_tier(src(2560, 1440), 720), (1280, 720));
+            assert_eq!(size_for_tier(src(1920, 1080), 720), (1280, 720));
+            assert_eq!(size_for_tier(src(2560, 1440), 1080), (1920, 1080));
+            assert_eq!(size_for_tier(src(3440, 1440), 1080), (2580, 1080), "ultrawide keeps 21:9");
+            assert_eq!(size_for_tier(src(3840, 2160), 1440), (2560, 1440));
+        }
+
+        #[test]
+        fn the_width_is_rounded_to_an_even_number() {
+            // 1366x768 @720: 1280.9 -> 1280 (nearest even), never odd.
+            let (w, h) = size_for_tier(src(1366, 768), 720);
+            assert_eq!((w % 2, h), (0, 720));
+            // 1000x1000 @720 is square.
+            assert_eq!(size_for_tier(src(1000, 1000), 720), (720, 720));
+            // 1001x700 @ 350: 500.5 -> an even neighbour.
+            let (w, _) = size_for_tier(src(1001, 700), 350);
+            assert_eq!(w % 2, 0);
+        }
+
+        #[test]
+        fn native_and_a_tier_that_is_not_smaller_than_the_source_send_the_source_size() {
+            assert_eq!(size_for_tier(src(1920, 1080), 0), (1920, 1080));
+            assert_eq!(size_for_tier(src(1920, 1080), 1440), (1920, 1080), "never upscale");
+            assert_eq!(size_for_tier(src(1920, 1080), 1080), (1920, 1080), "same height: nothing to do");
+            assert_eq!(size_for_tier(src(0, 0), 720), (0, 0), "unknown source: whatever it is");
+        }
+
+        #[test]
+        fn a_tier_is_effective_only_below_the_source_height_and_always_before_the_source_is_known() {
+            assert!(tier_is_effective(720, 1080) && tier_is_effective(1080, 1440));
+            assert!(!tier_is_effective(1080, 1080) && !tier_is_effective(1440, 1080));
+            assert!(!tier_is_effective(0, 1080), "Native changes nothing");
+            assert!(RESOLUTION_TIERS.iter().all(|t| tier_is_effective(*t, 0)), "unknown source: all offered");
+        }
+
+        #[test]
+        fn a_tier_switch_is_a_branch_swap() {
+            let source = SourceCaps { width: 1920, height: 1080, framerate: 60 };
+            let from = params(30);
+            let (w, h) = size_for_tier(source, 720);
+            assert_eq!(classify_change(source, from, VideoParams { width: w, height: h, ..from }), ChangeTier::BranchSwap);
+        }
+
+        #[test]
+        fn the_tier_of_a_destination_is_read_back_from_its_size_and_the_saved_choice() {
+            let source = src(1920, 1080);
+            let p = |w, h| VideoParams { width: w, height: h, ..params(30) };
+            assert_eq!(tier_of(p(1280, 720), source, 0), 720);
+            assert_eq!(tier_of(p(1920, 1080), source, 0), 0, "native stays native");
+            // Native only because the saved 1440p could not apply: the choice is kept.
+            assert_eq!(tier_of(p(1920, 1080), source, 1440), 1440);
+            // Native while a tier that could apply is saved: the stream wins.
+            assert_eq!(tier_of(p(1920, 1080), source, 720), 0);
+            assert_eq!(tier_of(p(0, 0), source, 720), 720, "size unknown: the saved choice");
+            // A proportional rescale after the source grew (720p of 1080p -> 960 of 1440): no tier, keep the stored one.
+            let grown = SourceCaps { width: 2560, height: 1440, ..source };
+            assert_eq!(tier_of(p(1706, 960), grown, 720), 720, "a stray height is not a tier");
+            assert_eq!(tier_of(p(1706, 960), grown, 0), 0);
+            assert_eq!(tier_of(p(1280, 720), grown, 1080), 720, "a real tier height still wins");
+        }
+
+        #[test]
+        fn a_value_from_a_file_that_is_no_tier_clamps_to_native() {
+            assert_eq!([0, 720, 900, 1080, 1440, 2160].map(clamp_tier), [0, 720, 0, 1080, 1440, 0]);
         }
 
         #[test]

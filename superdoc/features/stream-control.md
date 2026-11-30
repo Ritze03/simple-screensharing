@@ -18,6 +18,7 @@
 - [`stream/capture-restart.md`](stream/capture-restart.md): stop is instant, a lost capture source is restarted, sender keyframe redundancy, big-keyframe pacing.
 - [`stream/capture-pipeline.md`](stream/capture-pipeline.md): the shape of a capture (one pipeline, N destinations), the own-tile live preview, 120-240 fps performance.
 - [`stream/go-live-and-destinations.md`](stream/go-live-and-destinations.md): staging, "Go live", fan-out, transfer, the three edit tiers, resuming, retrying, test coverage.
+- [`stream/resolution.md`](stream/resolution.md): the sharer's Resolution choice (Native, 1440p, 1080p, 720p): target heights, never upscale, how it reaches the encoder, where it is saved.
 - [`stream/encoder-tuning.md`](stream/encoder-tuning.md): presets (Text, Quality, Gaming), tuning controls and backend mapping, start-stream defaults.
 - [`stream/vaapi-target-usage.md`](stream/vaapi-target-usage.md): `target-usage` on Mesa AMD and elsewhere, how it reaches the hardware, the encoder-limit hint.
 - [`stream/video-codecs.md`](stream/video-codecs.md): H.264 / H.265 / AV1: `VideoCodec`, the #95 availability probe, output caps, codec strings.

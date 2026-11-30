@@ -24,6 +24,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [The capture pipeline](features/stream/capture-pipeline.md): one pipeline for N destinations, own-tile preview branch, 120-240 fps performance.
   - [Go live and destinations](features/stream/go-live-and-destinations.md): staging, fan-out, transfer, the three edit tiers, resume, retry.
   - [Encoder tuning](features/stream/encoder-tuning.md): presets, tuning controls, backend mapping, start-stream defaults.
+  - [Resolution](features/stream/resolution.md): the sharer's Native / 1440p / 1080p / 720p choice, never upscale, how it reaches the encoder, where it is saved.
   - [Encoder failures and freezes](features/stream/encoder-failures.md): live settings changes, coded-buffer and AV1 branch deaths, freeze root causes.
   - [Rate control](features/stream/rate-control.md): history of the modes, why encoding is always Dynamic.
   - [VA-API target-usage](features/stream/vaapi-target-usage.md): the bitfield on Mesa AMD and how it reaches the hardware.
@@ -48,6 +49,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [Pick up](features/website/pick-up.md): "in the call" vs not (every connect starts out of it), the green Pick up, red Leave call / Disconnect, what is gated, tests.
   - [Automatically watch new streams](features/website/auto-watch.md): the Playback option (on by default), the rule, what pick-up watches, why only new streams are watched afterwards.
   - [Viewer features](features/website/viewer-features.md): sounds, emoji avatars, fullscreen, own-tile preview, who watches, above 60 fps.
+  - [Stream resolution](features/website/stream-resolution.md): the browser sharer's Native / 1440p / 1080p / 720p choice, how the encoder downscales, where it is saved.
   - [Join links](features/website/join-links.md): display name and room name in join links.
   - [Browser direct link](features/website/direct-link.md): `site#join=<link>` opens and saves a room; the Copy invite link context menu.
   - [NACK and big keyframes](features/website/nack-and-big-keyframes.md): selective retransmission and large keyframes in the browser.

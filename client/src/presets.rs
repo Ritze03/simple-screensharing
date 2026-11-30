@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn dest_edit_apply_preset_sets_fps_and_the_tuning_fields_only() {
         let mut edit = Destination::edit_from(video_params());
-        edit.scale_percent = 50;
+        edit.resolution_height = 720;
         edit.bitrate_kbps = 12_345;
         edit.codec = VideoCodec::Av1;
         let untouched = edit;
@@ -425,8 +425,8 @@ mod tests {
             assert_eq!(edit.framerate, preset.framerate());
             assert_eq!(edit.active_preset(), Some(preset));
             assert_eq!(
-                (edit.scale_percent, edit.bitrate_kbps, edit.codec),
-                (untouched.scale_percent, untouched.bitrate_kbps, untouched.codec),
+                (edit.resolution_height, edit.bitrate_kbps, edit.codec),
+                (untouched.resolution_height, untouched.bitrate_kbps, untouched.codec),
                 "{} must not touch non-preset fields",
                 preset.value()
             );

@@ -16,7 +16,7 @@ import {
   RoomEntry, roomById, connectRoom, disconnectRoom, pickUp, hangUp, retryNow, watchStream, allWatches, addRoom, forgetRoom, applyJitterSettings,
 } from "./rooms.js";
 import {
-  capById, capInRoom, capsInRoom, webcamInRoom, webcamCap, liveRoomIds, allDests, allocated, applyBandwidth, captureName, captureRes, stage, discard, goLive,
+  capById, capInRoom, capsInRoom, webcamInRoom, webcamCap, liveRoomIds, allDests, allocated, applyBandwidth, captureName, captureRes, sourceSize, stage, discard, goLive,
   stopDest, editDest, captureLevel, changeSource, setAudioMuted, startAudio, startWebcam, stopWebcam, cameras, camChoice, camModes, camMode, modeKey, camsRequested, camsListing,
   refreshCameras, probeCamera, useCamera, useMode, useCodec, useKbps, WEBCAM_KBPS_MIN, WEBCAM_KBPS_MAX,
 } from "./capture.js";
@@ -28,7 +28,7 @@ import { SOUND_NAMES, SoundOut } from "./sounds.js";
 import { WATCHED, roomView, viewKey, viewOf, vg, watchFps, collect } from "./stage-state.js";
 import { fullscreenPip } from "./pip.js";
 import { renderStage, renderPoppedNote, afterRender, isDragging, bindWindow, overlays, toggleStageFullscreen } from "./stage.js";
-import { opener, openMenu, selectField, FPS_LIST, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
+import { opener, openMenu, selectField, FPS_LIST, resOptions, resCur, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
 
 const caps = capabilities();
 const CODECS = [["h264", "H.264"], ["av1", "AV1"], ["h265", "H.265"]];
@@ -490,9 +490,12 @@ function renderStreamModal(M, close) {
 
   // Source: the Change button is there while setting up and while live (a live change restarts the share on the new source)
   const audioCell = h("span", { class: "val center" }, liveMeter(() => captureLevel(c)));
+  const srcH = (sourceSize(c) || {}).height || 0;
   const source = card(t("ui.stream.source"), null,
     ctrlRow(t("ui.stream.screen"), T(`${captureName(c)}${captureRes(c) ? " · " + captureRes(c) : ""}`, "ro"),
       h("button", { class: "btn btn-secondary wide", type: "button", id: "btn-change-source", onclick: () => changeSource(c) }, t("ui.stream.change"))),
+    // Resolution belongs with the source, directly under the screen row (screen shares only)
+    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(srcH), resCur(d.resHeight, srcH), (v) => edit({ resHeight: v }))) : null,
     ctrlRow(t("ui.stream.audio"), T(c.audio ? t("ui.stream.audio_from_source") : t("ui.stream.audio_none"), "ro"), audioCell, t("ui.stream.audio_tip")),
     ctrlRow(null, cbx(t("ui.stream.mute_audio"), c.audioMuted, () => setAudioMuted(c, !c.audioMuted), { disabled: !c.audio })));
 

@@ -251,7 +251,7 @@ pub struct FullscreenStream {
 
 /// Encoder settings for the *next* capture (what a staged stream goes live
 /// with): `AppState`'s process-wide `framerate`/`bitrate_kbps`/`tune`/
-/// `quality_level`/`gop_millis`/`codec` fields.
+/// `quality_level`/`gop_millis`/`codec`/`resolution_height` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextStream {
     pub framerate: u32,
@@ -260,6 +260,8 @@ pub struct NextStream {
     pub quality_level: simple_screensharing_client::capture::QualityLevel,
     pub gop_millis: u32,
     pub codec: simple_screensharing_client::capture::VideoCodec,
+    /// Resolution tier: a target height or 0 = Native (`capture::destination::RESOLUTION_TIERS`).
+    pub resolution_height: u32,
 }
 
 impl NextStream {
@@ -272,6 +274,7 @@ impl NextStream {
             quality_level: state.quality_level,
             gop_millis: state.gop_millis,
             codec: state.codec,
+            resolution_height: state.resolution_height,
         }
     }
 }

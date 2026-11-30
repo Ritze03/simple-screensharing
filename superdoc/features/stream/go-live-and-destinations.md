@@ -116,7 +116,7 @@ Every user-driven settings edit goes through **one** entry point,
 | Tier | Trigger | What happens | Viewer sees |
 | --- | --- | --- | --- |
 | `Bitrate` | bitrate only | live `bitrate` property write on that branch's encoder | nothing |
-| `BranchSwap` | resolution / fps (≤ source rate) / encoder backend / tune / quality level / `gop_millis` / codec | `branch::swap_to_new_branch`: build the replacement alongside the original, wait for its first IDR, flip, drop the old one. A forced keyframe follows the flip (the readiness IDR was consumed proving the branch). | nothing (row shows "Applying…") |
+| `BranchSwap` | resolution (a Resolution tier switch, `stream/resolution.md`) / fps (≤ source rate) / encoder backend / tune / quality level / `gop_millis` / codec | `branch::swap_to_new_branch`: build the replacement alongside the original, wait for its first IDR, flip, drop the old one. A forced keyframe follows the flip (the readiness IDR was consumed proving the branch). | nothing (row shows "Applying…") |
 | `SourceRestart` | requested fps **above** the rate the capture was started at | `set_source_framerate` records the higher rate, then the destination's own branch is swapped to match | nothing — see below |
 
 `Why the classification is not skippable at the call site:` the tiers differ by orders of

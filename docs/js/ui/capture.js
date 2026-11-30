@@ -8,7 +8,7 @@
 // running WebCodecs share, so the destination is restarted (new share first, then the old one stops): viewers see
 // the stream end and a new one start in its place.
 
-import { WEBCAM_LABEL } from "../core/index.js";
+import { WEBCAM_LABEL, fitSize } from "../core/index.js";
 import { previewAllowed } from "./stage-state.js";
 import { S, invalidate, toast, persistSettings, encoderOf } from "./store.js";
 import { t } from "./i18n.js";
@@ -117,9 +117,22 @@ export function captureName(c) {
 function audioName(track, videoSurface) {
   return videoSurface === "browser" ? t("ui.capture.audio_tab") : t("ui.capture.audio_system");
 }
-export function captureRes(c) {
+/** The source's size as the browser reports it (`{ width, height }`), or null before a picture is known. */
+export function sourceSize(c) {
   const st = c.video && c.video.getSettings ? c.video.getSettings() : {};
-  return st.width && st.height ? `${st.width}×${st.height}` : "";
+  return st.width && st.height ? { width: st.width, height: st.height } : null;
+}
+/** `W×H` of the capture: the source's, or, with a live destination `d`, what that destination actually sends (the encoder's size once it runs,
+ *  else the source scaled to the destination's resolution choice). */
+export function captureRes(c, d) {
+  const src = sourceSize(c);
+  if (!src) return "";
+  let { width, height } = src;
+  if (d && c.kind === "screen") {
+    const enc = d.share && d.share.sender;
+    ({ width, height } = enc && enc.width > 0 && enc.height > 0 ? enc : fitSize(width, height, d.resHeight));
+  }
+  return `${width}×${height}`;
 }
 
 const pickDisplay = (fps) =>
@@ -131,8 +144,9 @@ const pickDisplay = (fps) =>
     selfBrowserSurface: "exclude",
   });
 
-/** The settings one destination is started with (fps, codec, bitrate and the encoder: preset name, mode and keyframe interval, see `encoderOf`). */
-const encCfg = (d) => ({ fps: d.fps, codec: d.codec, preset: d.preset, ...encoderOf(d), kbps: d.kbps });
+/** The settings one destination is started with (fps, codec, bitrate, the encoder: preset name, mode and keyframe interval, see `encoderOf`, and the
+ *  resolution cap `resHeight`: 0 = native, else the target height in lines). */
+const encCfg = (d) => ({ fps: d.fps, codec: d.codec, preset: d.preset, ...encoderOf(d), kbps: d.kbps, resHeight: d.resHeight > 0 ? d.resHeight : 0 });
 
 /**
  * Pick a screen for `room` (must run inside a click handler: getDisplayMedia needs the user gesture).
@@ -269,7 +283,7 @@ async function startDest(c, room, cfg, { state = "starting" } = {}) {
   invalidate();
   const kbps = allocated(d);
   const startOnce = (codec) => room.client.startShare({
-      stream: new MediaStream(clones), audio: !!c.audio, codec, fps: cfg.fps, bitrateKbps: kbps, preset: cfg.preset, latencyMode: cfg.latencyMode, gopMs: cfg.gopMs, label: c.label,
+      stream: new MediaStream(clones), audio: !!c.audio, codec, fps: cfg.fps, bitrateKbps: kbps, maxHeight: c.kind === "screen" ? cfg.resHeight : 0, preset: cfg.preset, latencyMode: cfg.latencyMode, gopMs: cfg.gopMs, label: c.label,
       // a webcam's encoder is fixed (plan D8): Performance, a keyframe every 2000 ms; an audio share has no video encoder at all
       ...(c.kind === "webcam" ? { gopMs: WEBCAM_GOP_MS, latencyMode: "realtime" } : {}),
       ...(audioOnly ? { audioOnly: true } : {}),
@@ -365,7 +379,7 @@ export function stopAll() {
   for (const c of [...S.captures]) endCapture(c);
 }
 
-/** Change fps / codec / preset / encoding mode / keyframe interval of a live destination: restart it with the new settings. */
+/** Change fps / codec / preset / encoding mode / keyframe interval / resolution of a live destination: restart it with the new settings. */
 export async function editDest(c, room, patch) {
   const d = c.dests.get(room.id);
   if (!d) return;

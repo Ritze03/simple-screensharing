@@ -121,6 +121,17 @@ export function frameSource() {
   return null;
 }
 
+/**
+ * The size a frame of `w` x `h` is encoded at when the sharer capped the height at `maxHeight` (0 = native): the cap as the new height, the width following
+ * the source aspect ratio, both even (4:2:0). Never upscales: a source that is not taller than the cap goes out at its own size.
+ * @returns {{width:number,height:number}}
+ */
+export function fitSize(w, h, maxHeight = 0) {
+  if (!(maxHeight > 0) || !(h > maxHeight) || !(w > 0)) return { width: w, height: h };
+  const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+  return { width: even((w * maxHeight) / h), height: even(maxHeight) };
+}
+
 export class VideoSender {
   /**
    * @param {object} o
@@ -128,16 +139,18 @@ export class VideoSender {
    * @param {"h264"|"h265"|"av1"} o.codec
    * @param {number} o.fps  requested frame rate (the encoder is also told; excess captured frames are skipped)
    * @param {number} o.bitrateKbps
+   * @param {number} [o.maxHeight=0]  encode at most this many lines (0 = the source's own size): the encoder is configured at the scaled size and
+   *                                  scales every captured frame itself (see `fitSize`)
    * @param {(u:{ptsUs:number, keyframe:boolean, payload:Uint8Array})=>void} o.onUnit
    * @param {()=>boolean} o.isActive         false = nobody watches: don't encode (previews still sample frames)
    * @param {(frame:VideoFrame)=>void} [o.onCapturedFrame]  called for EVERY captured frame before it is encoded or dropped
    */
   constructor({
-    track, codec, fps, bitrateKbps, onUnit, isActive = () => true, isBackedUp = () => false, onCapturedFrame = null, onError = () => {},
+    track, codec, fps, bitrateKbps, maxHeight = 0, onUnit, isActive = () => true, isBackedUp = () => false, onCapturedFrame = null, onError = () => {},
     clock = new MediaClock(), gopMs = DEFAULT_GOP_MS, latencyMode = "realtime",
     hardwareAcceleration = "no-preference", maxEncodeQueue = 4, now = () => performance.now(),
   }) {
-    Object.assign(this, { track, codec, fps, bitrateKbps, onUnit, isActive, isBackedUp, onCapturedFrame, onError, clock, gopMs, latencyMode, hardwareAcceleration, maxEncodeQueue, now });
+    Object.assign(this, { track, codec, fps, bitrateKbps, maxHeight, onUnit, isActive, isBackedUp, onCapturedFrame, onError, clock, gopMs, latencyMode, hardwareAcceleration, maxEncodeQueue, now });
     this.encoder = null;
     this.reader = null;
     this.stopped = false;
@@ -176,9 +189,8 @@ export class VideoSender {
 
   async start() {
     const s = this.track.getSettings();
-    this.width = s.width || 1920;
-    this.height = s.height || 1080;
-    await this.#configure(this.width, this.height);
+    const { width, height } = fitSize(s.width || 1920, s.height || 1080, this.maxHeight);
+    await this.#configure(width, height);
     if (frameSource() === "processor") {
       const processor = new MediaStreamTrackProcessor({ track: this.track });
       this.reader = processor.readable.getReader();
@@ -412,8 +424,9 @@ export class VideoSender {
       this.stats.skippedRate++;
       return;
     }
-    const w = frame.displayWidth;
-    const h = frame.displayHeight;
+    // The encoder runs at the (possibly capped) target size; a frame of another size is scaled by the encoder, so a source resize that
+    // leaves the target unchanged needs no reconfigure.
+    const { width: w, height: h } = fitSize(frame.displayWidth, frame.displayHeight, this.maxHeight);
     if ((w !== this.width || h !== this.height) && w > 0 && h > 0) {
       this.stats.reconfigures++;
       await this.#configure(w, h);
