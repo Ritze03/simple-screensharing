@@ -19,8 +19,8 @@
 //!   fields again the same day. *Why:* the user: "The settings for the keyframe and the Performance/Quality
 //!   setting should still be shown (right now only accessible through the presets Text/Quality/Gaming itself)."
 //!   A preset sets both; editing one by hand (or the FPS) leaves no preset lit (the preset is derived from FPS + the pair).
-//!   The Video card's Resolution row (Native / 1440p / 1080p / 720p, after FPS; `share::resolution_control`) is not part
-//!   of a preset (`features/stream/resolution.md`).
+//!   The Source card's Resolution row (Native / 1440p / 1080p / 720p, under Screen; `share::resolution_control`) is
+//!   not part of a preset, so it is not in the Video card (`features/stream/resolution.md`).
 //!   The Source card's Change button is there staged and live.
 //!
 //! Every control row is `[120 label][fill control][72 value]` (the widgets
@@ -298,21 +298,21 @@ fn body(
             let (l, r) = (&mut l[0], &mut r[0]);
             l.spacing_mut().item_spacing.y = theme::S3;
             r.spacing_mut().item_spacing.y = theme::S3;
-            source_card(l, cx, c, capture, room, out);
+            source_card(l, cx, c, capture, room, target, out);
             destinations_card(l, cx, c, capture, room, out, anchors);
             bandwidth_card(l, cx, st, c, target, out);
             compression_card(r, cx, st, c, target, out);
-            video_card(r, cx, c, target, out);
+            video_card(r, cx, target, out);
         });
     } else {
         // Narrow window: one column in reading order (the body scrolls).
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = theme::S3;
-            source_card(ui, cx, c, capture, room, out);
+            source_card(ui, cx, c, capture, room, target, out);
             destinations_card(ui, cx, c, capture, room, out, anchors);
             bandwidth_card(ui, cx, st, c, target, out);
             compression_card(ui, cx, st, c, target, out);
-            video_card(ui, cx, c, target, out);
+            video_card(ui, cx, target, out);
         });
     }
 }
@@ -377,8 +377,9 @@ fn screen_readout(c: &LocalCapture) -> String {
 // Where it goes
 // ---------------------------------------------------------------------------
 
-fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId, room: RoomHandle, out: &mut Vec<UiAction>) {
+fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId, room: RoomHandle, target: Target, out: &mut Vec<UiAction>) {
     let state = cx.state;
+    let v = target.values(state);
     let screen = screen_readout(c);
     // Audio is a share of its own (task I7): this row starts, switches and stops the room's audio at once,
     // staged screen or live.
@@ -413,6 +414,16 @@ fn source_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, capture: CaptureSourceId,
             // under a running encoder yet.
             out.push(UiAction::Discard(capture));
             out.push(UiAction::StageShare(room));
+        }
+        // Resolution: Native or a target height; part of the source, not of a preset (`EncoderPreset::detect` ignores it).
+        let tip = tr("ui.stream.resolution_tip", "Native sends the screen's own size. 1440p, 1080p and 720p shrink the picture to that height; the width follows the screen. A stream is never enlarged.");
+        let source_height = source_size(c).map_or(0, |(_, h)| h);
+        let picked = widgets::ctrl_row(ui, &tr("ui.stream.resolution", "Resolution"), Some(&tip), |ui| {
+            super::share::resolution_control(ui, "res", v.resolution_height, source_height)
+        });
+        drive_dump::line(|| format!("resolution {}", v.resolution_height));
+        if let Some(tier) = picked {
+            out.push(target.action(NextStream { resolution_height: tier, ..v }));
         }
         let opts = options.opts();
         widgets::ctrl_row_value(
@@ -676,7 +687,7 @@ fn compression_card(ui: &mut Ui, cx: &Cx, st: &mut StreamSettingsState, c: &Loca
 /// `Why a preset lights only on an exact FPS + encoding + keyframe match, and sits above FPS (user,
 /// 2026-11-05):` "it should only show a preset, if the settings match it perfectly. Also, FPS should be below
 /// the preset line."; the preset sets all three, a hand-changed FPS keeps the other two and unlights it.
-fn video_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, target: Target, out: &mut Vec<UiAction>) {
+fn video_card(ui: &mut Ui, cx: &Cx, target: Target, out: &mut Vec<UiAction>) {
     let v = target.values(cx.state);
     let fps_opts = presets::framerate_options_for(v.framerate);
     let fps_labels: Vec<String> = fps_opts.iter().map(|f| tr_with("ui.stream.fps", "%{fps} fps", &[("fps", &f.to_string())])).collect();
@@ -700,16 +711,6 @@ fn video_card(ui: &mut Ui, cx: &Cx, c: &LocalCapture, target: Target, out: &mut 
         if r.changed() {
             // Only the rate: the encoder mode and the keyframe interval stay.
             out.push(target.action(NextStream { framerate: fps_opts[fps_idx], ..v }));
-        }
-        // Resolution: Native or a target height; not part of a preset (`EncoderPreset::detect` ignores it).
-        let tip = tr("ui.stream.resolution_tip", "Native sends the screen's own size. 1440p, 1080p and 720p shrink the picture to that height; the width follows the screen. A stream is never enlarged.");
-        let source_height = source_size(c).map_or(0, |(_, h)| h);
-        let picked = widgets::ctrl_row(ui, &tr("ui.stream.resolution", "Resolution"), Some(&tip), |ui| {
-            super::share::resolution_control(ui, "res", v.resolution_height, source_height)
-        });
-        drive_dump::line(|| format!("resolution {}", v.resolution_height));
-        if let Some(tier) = picked {
-            out.push(target.action(NextStream { resolution_height: tier, ..v }));
         }
         // The two values a preset sets besides the FPS (and the tune, which has no row): editable, and a hand-made
         // combination that matches no preset simply leaves none lit (`preset` is derived from these and the FPS).

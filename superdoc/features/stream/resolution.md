@@ -14,10 +14,15 @@ Part of the Stream Control reference, hub: `superdoc/features/stream-control.md`
   3440x1440 at 1080p is 2580x1080.
 - **Never upscale.** A tier whose height is not smaller than the source's is *not effective*
   (`capture::destination::tier_is_effective`) and the stream goes out Native. Before a share has a source (the
-  menu of an idle room) every tier is on offer; once the source is known the share menu and the modal show a
-  not-effective tier **disabled** with the tooltip "The source isn't larger", and a stored choice of such a tier
-  shows **Native** lit, because that is what is sent. The stored choice itself is untouched: it applies again to a
-  larger source.
+  menu of an idle room) every tier is on offer and Native reads plain "Native". Once the source is known
+  (`share::resolution_segments`) the not-effective tiers are **not shown at all** and Native reads "Native · 1440p"
+  (the source's own height with a `p`, DE "Nativ · 1440p"; a 1080p source: `[Native · 1080p] [720p]`, a 720p one:
+  `[Native · 720p]`, an odd height such as 1600 is shown as is). A stored choice of a hidden tier shows **Native**
+  lit, because that is what is sent. The stored choice itself is untouched: it applies again to a larger source.
+  *Why (user, 2026-11-30, after trying it on a 1440p screen, where Native was lit and 1440p greyed):* "bei Auflösung
+  ist ausgegraut, was ich jetzt gerade standardmäßig in Benutzung habe, weil ich halt auf 1440p streame. Vielleicht
+  könntest du das irgendwie lösen, dass das markiert ist." A greyed tier that equals what you send read as broken, so
+  the tier is dropped and Native carries the number instead (the former tooltip `ui.stream.res_not_larger` is gone).
 - The LIVE header of the share menu shows the size **actually sent** (`Destination::live_params`), not the
   source's, so a 720p share on a 1080p screen reads `1280x720 · H.264 · ...`.
 - Resolution is **not part of a preset**: Text, Quality and Gaming set FPS, encoding and keyframe interval only,
@@ -74,10 +79,17 @@ the modal is the editor and Go live saves, as before (user, 2026-11-05: "not sav
 
 ## Where it is offered
 
-- **Share menu** (the bar's Share arrow), a section **Resolution** (DE "Auflösung") directly under FPS, same
-  segmented control: `Native | 1440p | 1080p | 720p`. Visible off and live; live it switches the running share
-  through the same action as the FPS row (`EditDestination`).
-- **Stream settings modal**, Video card, after FPS (order: Preset, FPS, Resolution, Encoding, Keyframe, caption).
+- **Share menu** (the bar's Share arrow), a section **Resolution** (DE "Auflösung") at the **top**, directly under the
+  header line and above Preset: `Native | 1440p | 1080p | 720p` (fewer once the source is known, see "The rule").
+  Visible off and live; live it switches the running share through the same action as the FPS row (`EditDestination`).
+- **Stream settings modal**, **Source** card (DE "Quelle"), the row directly under Screen and above Audio. The Video
+  card (Preset, FPS, Encoding, Keyframe, caption) no longer has it.
+- hs-drive dump rects `res.0..` are the segments **as shown**, Native always `res.0`; with a 1080p source `res.1` is
+  720p and there is no `res.2`/`res.3`.
+
+*Why it sits with the source, not the preset (user, 2026-11-30):* "unterhalb von Preset macht es keinen Sinn, weil es
+nicht zum Preset dazugehört … bei Source würde es mehr Sinn machen." Resolution is not part of a preset (above), so
+it goes where the picture's origin is (menu: first section; modal: Source card), not under the preset buttons.
 - The bar's main Share button is unchanged: picker, then live at once with the saved choice, **no extra question**.
 
 *Why this shape (user, 2026-11-30):* "Beim Screenshare einstellen können, in welcher Qualität und Auflösung man
@@ -90,4 +102,5 @@ Tests: `capture::destination::tests` (tier math, never upscale, even widths, `ti
 `...::a_hand_edited_resolution_starts_as_native`,
 `ui::tests::saved_stream_settings_survive_a_restart_and_an_idle_pick_of_another_field`, `session::ui_ops_tests::an_edit_resolves_its_resolution_tier_against_the_source`,
 `rooms::tests::a_file_without_a_resolution_tier_loads_as_native`,
-`ui::tests::the_resolution_pick_of_the_idle_share_menu_is_saved_but_a_staged_one_waits_for_go_live`.
+`ui::tests::the_resolution_pick_of_the_idle_share_menu_is_saved_but_a_staged_one_waits_for_go_live`,
+`ui::share::tests::the_resolution_row_hides_tiers_the_source_does_not_exceed_and_names_the_source_height`.

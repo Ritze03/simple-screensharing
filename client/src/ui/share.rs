@@ -100,6 +100,16 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     paint_text(ui, Rect::from_x_y_ranges(c.x_range(), top..=top + 16.0), &tr("ui.bar.screen_share", "Screen share"), font(Weight::Bold, theme::FS_ROW), theme::TEXT, Align::Min);
     paint_text(ui, Rect::from_x_y_ranges(c.x_range(), top + 16.0..=top + 30.0), &sub, font(Weight::Mono, theme::FS_TINY), theme::TEXT_DIM, Align::Min);
 
+    // Resolution (Native / 1440p / 1080p / 720p) belongs to the source, not to a preset: the first section, under the
+    // header. The live destination's, or the next stream's.
+    pop_heading(ui, &tr("ui.stream.resolution", "Resolution"));
+    let source_height = capture.and_then(source_size).map_or(0, |(_, h)| h);
+    crate::ui::drive_dump::line(|| format!("resolution {}", v.resolution_height));
+    egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
+        if let Some(tier) = resolution_control(ui, "res", v.resolution_height, source_height) {
+            out.push(target.action(super::NextStream { resolution_height: tier, ..v }));
+        }
+    });
     // Preset (lit only on an exact match), its caption, then FPS (the live destination's, or the next stream's defaults).
     pop_heading(ui, &tr("ui.stream.preset", "Preset"));
     let mut preset = EncoderPreset::detect(v.framerate, EncoderTuning { tune: v.tune, quality_level: v.quality_level, gop_millis: v.gop_millis });
@@ -122,15 +132,6 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
         if widgets::segmented(ui, &mut fps, &fps_pairs) {
             out.push(target.action(super::NextStream { framerate: fps, ..v }));
-        }
-    });
-    // Resolution (Native / 1440p / 1080p / 720p), directly under FPS: the live destination's, or the next stream's.
-    pop_heading(ui, &tr("ui.stream.resolution", "Resolution"));
-    let source_height = capture.and_then(source_size).map_or(0, |(_, h)| h);
-    crate::ui::drive_dump::line(|| format!("resolution {}", v.resolution_height));
-    egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
-        if let Some(tier) = resolution_control(ui, "res", v.resolution_height, source_height) {
-            out.push(target.action(super::NextStream { resolution_height: tier, ..v }));
         }
     });
     // What went wrong under a live share: the capture is being restarted.
@@ -195,20 +196,31 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     close
 }
 
+/// The segments of the Resolution row as `(value, label)`: `(0, Native)` first, then every tier. With the source
+/// height known (`source_height > 0`) the tiers that are not smaller than it are left out (nothing would change), and
+/// Native reads "Native · 1440p" with the source's own height; unknown (0): all four, a plain "Native".
+pub(super) fn resolution_segments(source_height: u32) -> Vec<(u32, String)> {
+    use simple_screensharing_client::capture::destination::{RESOLUTION_TIERS, tier_is_effective};
+    let native = if source_height > 0 {
+        tr_with("ui.stream.res_native_h", "Native · %{h}p", &[("h", &source_height.to_string())])
+    } else {
+        tr("ui.stream.res_native", "Native")
+    };
+    std::iter::once((0, native)).chain(RESOLUTION_TIERS.into_iter().filter(|t| tier_is_effective(*t, source_height)).map(|t| (t, format!("{t}p")))).collect()
+}
+
 /// The Resolution row, shared by the share menu and the stream-settings modal: a segmented control
 /// `Native | 1440p | 1080p | 720p` in the FPS row's style. `tier` is the stored choice (a target height, 0 =
-/// Native), `source_height` the source's (0 while unknown: every tier is offered). A tier that is not smaller
-/// than the source is disabled with a tooltip, and the stored choice of such a tier shows Native lit, because
-/// that is what goes out (`capture::destination::size_for_tier`). Returns the tier clicked.
+/// Native), `source_height` the source's (0 while unknown: every tier is offered, see [`resolution_segments`]).
+/// Tiers not smaller than the source are not shown, and the stored choice of such a tier shows Native lit, because
+/// that is what goes out (`capture::destination::size_for_tier`). Dump rects `{dump}.0..` are the segments as shown
+/// (Native first). Returns the tier clicked.
 pub(super) fn resolution_control(ui: &mut Ui, dump: &str, tier: u32, source_height: u32) -> Option<u32> {
-    use simple_screensharing_client::capture::destination::{RESOLUTION_TIERS, tier_is_effective};
-    let tiers: Vec<u32> = std::iter::once(0).chain(RESOLUTION_TIERS).collect();
-    let labels: Vec<String> = tiers.iter().map(|t| if *t == 0 { tr("ui.stream.res_native", "Native") } else { format!("{t}p") }).collect();
-    let tip = tr("ui.stream.res_not_larger", "The source isn't larger");
-    let opts: Vec<(u32, &str, bool, &str)> =
-        tiers.iter().zip(&labels).map(|(t, l)| (*t, l.as_str(), *t == 0 || tier_is_effective(*t, source_height), "")).collect();
+    use simple_screensharing_client::capture::destination::tier_is_effective;
+    let segs = resolution_segments(source_height);
+    let opts: Vec<(u32, &str, bool, &str)> = segs.iter().map(|(t, l)| (*t, l.as_str(), true, "")).collect();
     let mut shown = if tier > 0 && !tier_is_effective(tier, source_height) { 0 } else { tier };
-    super::stream_settings::seg_gated(ui, dump, &mut shown, &opts, &tip).then_some(shown)
+    super::stream_settings::seg_gated(ui, dump, &mut shown, &opts, "").then_some(shown)
 }
 
 /// "Add X here too" / "Move X here" for every capture that is live in other rooms but not in `room`:
@@ -737,6 +749,19 @@ mod tests {
         assert_eq!(level_lit(0.25), 2);
         assert_eq!(level_lit(0.7), 4);
         assert_eq!(level_lit(1.0), 5);
+    }
+
+    #[test]
+    fn the_resolution_row_hides_tiers_the_source_does_not_exceed_and_names_the_source_height() {
+        let segs = |h| resolution_segments(h);
+        let labels = |h| segs(h).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        assert_eq!(segs(0).iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1440, 1080, 720], "no source yet: all four");
+        assert_eq!(labels(0)[0], "Native", "plain Native without a source");
+        assert_eq!(labels(1440), ["Native · 1440p", "1080p", "720p"]);
+        assert_eq!(labels(1080), ["Native · 1080p", "720p"]);
+        assert_eq!(labels(720), ["Native · 720p"]);
+        assert_eq!(labels(600), ["Native · 600p"]);
+        assert_eq!(labels(1600), ["Native · 1600p", "1440p", "1080p", "720p"]);
     }
 
     #[test]
