@@ -7,6 +7,16 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-11-30
+
+### Added
+- **Stream resolution**: you can now pick the resolution of your screen share (Native,
+  1440p, 1080p or 720p) in the share menu, in the app and on the website.
+
+### Fixed
+- **Share menu settings**: the frame rate and preset picked in the share menu before
+  sharing are now remembered.
+
 ## 2026-11-29
 
 ### Added
