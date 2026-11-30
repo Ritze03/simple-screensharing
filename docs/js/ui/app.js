@@ -16,7 +16,7 @@ import {
   RoomEntry, roomById, connectRoom, disconnectRoom, pickUp, hangUp, retryNow, watchStream, allWatches, addRoom, forgetRoom, applyJitterSettings,
 } from "./rooms.js";
 import {
-  capById, capInRoom, capsInRoom, webcamInRoom, webcamCap, liveRoomIds, allDests, allocated, applyBandwidth, captureName, captureRes, stage, discard, goLive,
+  capById, capInRoom, capsInRoom, webcamInRoom, webcamCap, liveRoomIds, allDests, allocated, applyBandwidth, captureName, captureRes, sourceSize, stage, discard, goLive,
   stopDest, editDest, captureLevel, changeSource, setAudioMuted, startAudio, startWebcam, stopWebcam, cameras, camChoice, camModes, camMode, modeKey, camsRequested, camsListing,
   refreshCameras, probeCamera, useCamera, useMode, useCodec, useKbps, WEBCAM_KBPS_MIN, WEBCAM_KBPS_MAX,
 } from "./capture.js";
@@ -28,7 +28,7 @@ import { SOUND_NAMES, SoundOut } from "./sounds.js";
 import { WATCHED, roomView, viewKey, viewOf, vg, watchFps, collect } from "./stage-state.js";
 import { fullscreenPip } from "./pip.js";
 import { renderStage, renderPoppedNote, afterRender, isDragging, bindWindow, overlays, toggleStageFullscreen } from "./stage.js";
-import { opener, openMenu, selectField, FPS_LIST, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
+import { opener, openMenu, selectField, FPS_LIST, resOptions, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
 
 const caps = capabilities();
 const CODECS = [["h264", "H.264"], ["av1", "AV1"], ["h265", "H.265"]];
@@ -549,6 +549,7 @@ function renderStreamModal(M, close) {
   const video = card(t("ui.stream.video"), null,
     ctrlRow(t("ui.stream.preset"), seg(PRESET_ORDER.map((p) => [p, presetLabel(p)]), litPreset(d), (v) => edit(presetPatch(v)))),
     ctrlRow(t("ui.stream.fps_label"), fpsSel, undefined, null, "st-fps"),
+    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(staged ? 0 : (sourceSize(c) || {}).height), d.resHeight || 0, (v) => edit({ resHeight: v }))) : null,
     ctrlRow(t("ui.stream.encoding"), seg([["realtime", t("ui.stream.ql_performance")], ["quality", t("ui.stream.ql_quality")]], enc.latencyMode, (v) => edit(encoderPatch(d, { latencyMode: v }))), undefined, t("ui.stream.encoding_tip")),
     ctrlRow(t("ui.stream.keyframe"), gopSel, undefined, t("ui.stream.keyframe_tip"), "st-gop"),
     H({ g: 2 }, SL(LABEL_W, null), FILL(h("span", { class: "cap", id: "preset-cap", text: presetCaption(d) }))));

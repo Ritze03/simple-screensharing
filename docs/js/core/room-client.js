@@ -14,7 +14,7 @@ import {
 } from "./protocol.js";
 import { ConnectError, JoinRejectedError, RelaySession, classifyClose, supportsWebTransport } from "./session.js";
 import { CanvasRenderer, VideoReceiver } from "./video-rx.js";
-import { ENCODER_PRESETS, MediaClock, VideoSender, probeEncoders, frameSource } from "./video-tx.js";
+import { ENCODER_PRESETS, MediaClock, VideoSender, fitSize, probeEncoders, frameSource } from "./video-tx.js";
 
 const STATS_INTERVAL_MS = 1000;
 const MAX_TX_QUEUE = 8; // frames waiting for encrypt+send per stream before we drop
@@ -1207,6 +1207,7 @@ export class RoomClient extends EventTarget {
    * @param {"auto"|"h264"|"h265"|"av1"} [o.codec="auto"]  "auto" = H.264 (hardware-decodable everywhere)
    * @param {number} [o.fps=60]
    * @param {number} [o.bitrateKbps=8000]
+   * @param {number} [o.maxHeight=0]          encode at most this many lines (0 = native); the width follows the source's aspect, never upscaled (`fitSize`)
    * @param {"text"|"quality"|"gaming"} [o.preset="quality"] ("balanced" and "low_latency" are aliases of quality)
    * @param {string} [o.label="Screen"]               the stream label ("Webcam" makes it a webcam, by the label rule of `isWebcamLabel`)
    * @param {number} [o.gopMs]                        keyframe interval (default: the preset's)
@@ -1251,16 +1252,18 @@ export class RoomClient extends EventTarget {
     const clock = new MediaClock();
     const videoStreamId = audioOnly ? null : this.#allocStreamId();
     const settings = videoTrack ? videoTrack.getSettings() : {};
+    const maxHeight = o.maxHeight > 0 ? Math.round(o.maxHeight) : 0;
+    const sent = fitSize(settings.width || 0, settings.height || 0, maxHeight); // the announced size is what goes out, not the source's
     const share = new ShareHandle(this, {
       stream, ownsStream, videoTrack, audioTrack, codec, fps, bitrateKbps, label: o.label ?? (audioOnly ? "Audio" : "Screen"), audioLabel: audioOnly ? (o.label ?? "Audio") : `${o.label ?? "Screen"} audio`,
-      audioOnly, videoStreamId, audioStreamId: null, width: settings.width || 0, height: settings.height || 0, audioMuted: false, previewEnabled: !audioOnly && o.previews !== false,
+      audioOnly, videoStreamId, audioStreamId: null, width: sent.width, height: sent.height, audioMuted: false, previewEnabled: !audioOnly && o.previews !== false,
       sampler: new PreviewSampler(), previewDue: false, previewTimer: null,
     });
     this.shares.push(share); // reserve the id before allocating the audio one
     if (audioTrack) share.audioStreamId = this.#allocStreamId();
 
     if (!audioOnly) share.sender = new VideoSender({
-      track: videoTrack, codec, fps, bitrateKbps, clock,
+      track: videoTrack, codec, fps, bitrateKbps, maxHeight, clock,
       gopMs: o.gopMs ?? preset.gopMs, latencyMode: o.latencyMode ?? preset.latencyMode,
       hardwareAcceleration: o.hardwareAcceleration ?? this.hardwareAcceleration,
       isActive: () => share.subscribers > 0,

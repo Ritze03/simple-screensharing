@@ -54,6 +54,9 @@ export const displayName = () => (S.settings.name || "").trim() || autoName();
 const browserLang = () => (String(navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en");
 
 const PRESET_NAMES = ["text", "quality", "gaming"];
+/** The resolution choices of a screen share, as target heights in lines: 0 = Native (the source's size), then 1440p, 1080p, 720p (native `Resolution`).
+ *  Not part of a preset: `presetOf` ignores it. A stored other value (or none, in settings saved before it existed) is Native. */
+export const RES_TIERS = [0, 1440, 1080, 720];
 /** The keyframe intervals the stream settings offer, ms (the presets use 250 and 1000, the webcam 2000); a stored other one is listed as it is. */
 export const GOP_OPTIONS = [250, 500, 1000, 2000];
 /** The preset whose FPS, encoding mode and keyframe interval are exactly these (native `EncoderPreset::detect`), or ""
@@ -65,6 +68,7 @@ export function encoderOf(d) {
   return { latencyMode: d.latencyMode === "quality" || d.latencyMode === "realtime" ? d.latencyMode : p.latencyMode, gopMs: Number.isFinite(d.gopMs) && d.gopMs > 0 ? d.gopMs : p.gopMs };
 }
 function normalizeStream(st) {
+  st.resHeight = RES_TIERS.includes(st.resHeight) ? st.resHeight : 0;
   if (!PRESET_NAMES.includes(st.preset)) st.preset = "quality";
   const { latencyMode, gopMs } = encoderOf(st);
   Object.assign(st, { latencyMode, gopMs, preset: presetOf(st.fps, latencyMode, gopMs) });
@@ -120,7 +124,7 @@ export function loadSettings() {
     // Defaults for the next stream (the staged stream-settings modal starts from these).
     // The presets are Text, Quality and Gaming (I2); a stored "balanced" or "low_latency" (and anything unknown) is Quality, like the
     // native settings file (`rooms::StartStreamDefaults`).
-    stream: normalizeStream(Object.assign({ fps: 60, codec: "h264", preset: "quality", kbps: 6000, audio: true }, s.stream || {})),
+    stream: normalizeStream(Object.assign({ fps: 60, codec: "h264", preset: "quality", kbps: 6000, audio: true, resHeight: 0 }, s.stream || {})),
     // The webcam (task I10; native `WebcamSettings`): the camera's device id ("" = the first one), its mode `WxH@fps` ("" = the default, 1280x720 at 30),
     // the codec and the bitrate (200-12000 kbps, default 2500). The encoder is fixed: Performance, keyframe 2000 ms.
     webcam: normalizeWebcam(s.webcam),

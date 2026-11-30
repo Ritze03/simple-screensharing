@@ -242,7 +242,7 @@ export function audibleFor(items) {
 /** `res · fps · codec · rate` of an item (what the hover card prints); for an unwatched stream only the announced size. */
 export function itemNumbers(it) {
   if (it.kind === "audio") return t("ui.room.audio_only");
-  if (it.mine) return [captureRes(it.c), `${it.d.fps} fps`, codecName(it.d.codec), fmtKbps(allocated(it.d))].filter(Boolean).join(" · ");
+  if (it.mine) return [captureRes(it.c, it.d), `${it.d.fps} fps`, codecName(it.d.codec), fmtKbps(allocated(it.d))].filter(Boolean).join(" · ");
   if (!it.w) return it.s && it.s.width ? `${it.s.width}×${it.s.height}` : "";
   const st = it.w.stats;
   const fps = watchFps(it.w);
