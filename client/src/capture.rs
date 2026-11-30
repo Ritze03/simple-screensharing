@@ -1753,6 +1753,10 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(600);
 /// shared memory (SIGBUS in `queue:src`, measured: about 1 in 70 restarts when sizes changed 0.2-1.5 s apart). Waiting
 /// until the size has been quiet for this long keeps our reconnect out of a burst of changes.
 const GAMESCOPE_RESIZE_SETTLE_MS: u64 = 1500;
+/// The least wait before restarting a direct gamescope capture that died on an error rather than on [`CaptureHandle::poll_resize`]
+/// (row 224): the error comes at the first size change of a burst, the settle above has not run, and an immediate reconnect
+/// SIGBUSed the client 40 ms later. Same value and reason as [`GAMESCOPE_RESIZE_SETTLE_MS`].
+pub const GAMESCOPE_ERROR_RESTART_MIN: Duration = Duration::from_millis(GAMESCOPE_RESIZE_SETTLE_MS);
 /// No buffer at the `tee` for this long, on a source that resends its last frame while idle (`keepalive-time`),
 /// is a dead source. Faster than the pumps' watchdog (3 s + 2 s) because a portal that stops delivering after a
 /// size change gives no caps event we could notice instead (measured, #141: both variants occur).

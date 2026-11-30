@@ -7,6 +7,11 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-11-30
+
+### Fixed
+- **Gamescope sharing**: leaving and re-entering fullscreen in a game no longer closes the app.
+
 ## 2026-11-29
 
 ### Added

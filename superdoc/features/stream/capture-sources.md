@@ -115,6 +115,34 @@ in row 148; the SIGBUS above was seen in the System domain only); the user's own
 resolution; a size change landing right after a connect still crashes the client with some (now small) probability, it is a gamescope buffer bug
 that every consumer shares.
 
+### A size change that arrives as an error no longer reconnects at once (2026-11-30, row 224)
+
+**Brief.** A real crash (release build, GPU domain, AV1 via VA): leaving and re-entering fullscreen in a game killed the whole client with SIGBUS, no
+log line after the restart began. Core dump: `memcpy` <- `gst_video_frame_copy` <- `libgstva` (vapostproc copying its input into a VA surface),
+thread `portal_queue:src`.
+
+**Root cause (from the log and dump; the exact reader is inferred, not proven).**
+- The log shows `gpu_in` (vapostproc) warning "The stream is in the wrong format" first (that warning is what the VA transform posts when it cannot
+  map an input buffer for the negotiated caps, i.e. a buffer smaller than its caps), then `pipewiresrc` "Internal data stream error", the loss, and a
+  restart attempt at schedule position 0, which has no delay. The client died ~40 ms into that attempt.
+- This is the gamescope bug already documented above (a consumer that connects inside a burst of size changes gets buffers smaller than its caps and
+  the read runs past the end of the shared memory), now seen in the GPU domain. (c) The CPU copy exists because gamescope handed a mappable
+  memfd buffer, not a DMA-BUF; nothing in our caps (the source is followed by a plain `queue`) forces DMA-BUF, so gamescope may pick either.
+- The row-215 protection (`GAMESCOPE_RESIZE_SETTLE_MS`) only runs on the `poll_resize` path. Here the *error* came first (a fullscreen toggle is
+  several size changes), so the generic loss path restarted at once, in the middle of the burst. (b) The lost pipeline is not stopped until the
+  replacement is up (`finish_recovery`), so during the restart gamescope has two consumers; the crash is most likely in the new pipeline (its queue
+  thread, 40 ms after connect), the old one's queue thread had already stopped on its flow error. Not provable from the dump.
+
+**Fix.** `session::restart_floor`: a capture whose restore token is a gamescope node (`node:`) and that was lost for any reason other than
+`SOURCE_RESIZED_TEXT` waits at least `capture::GAMESCOPE_ERROR_RESTART_MIN` (1.5 s, the same value as the resize settle) before the first restart
+attempt (`begin_recovery`). *Why this and not a size guard:* SIGBUS is a bad page read inside vapostproc, nothing we can check before it from a pad
+probe once the buffer maps; the only lever we own is not connecting during the burst. *Why not force DMA-BUF caps or stop the old pipeline at the
+loss:* both change the negotiation / teardown of the GPU path and cannot be tried here (no VA resize runs); they are the next step if the crash recurs.
+Test: `session::ui_ops_tests::a_gamescope_capture_lost_on_an_error_waits_before_restarting`.
+
+**Not verified.** The real VA + gamescope fullscreen toggle (forbidden on the host GPU by the safety rule). This narrows the window like the
+row-215 settle did, it does not remove gamescope's own bug.
+
 ## The OBS virtual camera as a share source (2026-11-10, row 173)
 
 **Brief.** The user: "When sharing a screen, like gamescope, it should be able to detect the OBS virtual camera." Native client, Linux only.
