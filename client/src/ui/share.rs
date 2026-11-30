@@ -72,7 +72,10 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     let (kind, pill_t, sub) = match (state, capture, here) {
         (ShareState::Live { capture: id, .. }, Some(c), Some((did, d))) => {
             let (kind, text) = if cx.state.recovery(id).is_some() { recovering_pill() } else { dest_pill(c, d) };
-            let size = source_size(c).map(|(w, h)| format!("{w}×{h} · ")).unwrap_or_default();
+            // The size actually sent (a Resolution tier makes it differ from the source's), else the source's.
+            let live = d.live_params();
+            let sent = (live.width > 0 && live.height > 0).then_some((live.width, live.height));
+            let size = sent.or_else(|| source_size(c)).map(|(w, h)| format!("{w}×{h} · ")).unwrap_or_default();
             let sub = if awaiting_first_frame(cx, id, c, d) {
                 tr("ui.bar.waiting_title", "Waiting for the screen to change")
             } else {
@@ -119,6 +122,15 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
         if widgets::segmented(ui, &mut fps, &fps_pairs) {
             out.push(target.action(super::NextStream { framerate: fps, ..v }));
+        }
+    });
+    // Resolution (Native / 1440p / 1080p / 720p), directly under FPS: the live destination's, or the next stream's.
+    pop_heading(ui, &tr("ui.stream.resolution", "Resolution"));
+    let source_height = capture.and_then(source_size).map_or(0, |(_, h)| h);
+    crate::ui::drive_dump::line(|| format!("resolution {}", v.resolution_height));
+    egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
+        if let Some(tier) = resolution_control(ui, "res", v.resolution_height, source_height) {
+            out.push(target.action(super::NextStream { resolution_height: tier, ..v }));
         }
     });
     // What went wrong under a live share: the capture is being restarted.
@@ -181,6 +193,22 @@ pub(super) fn share_menu(ui: &mut Ui, cx: &Cx, room: RoomHandle, state: ShareSta
     let close = picked.is_some();
     out.extend(picked.unwrap_or_default());
     close
+}
+
+/// The Resolution row, shared by the share menu and the stream-settings modal: a segmented control
+/// `Native | 1440p | 1080p | 720p` in the FPS row's style. `tier` is the stored choice (a target height, 0 =
+/// Native), `source_height` the source's (0 while unknown: every tier is offered). A tier that is not smaller
+/// than the source is disabled with a tooltip, and the stored choice of such a tier shows Native lit, because
+/// that is what goes out (`capture::destination::size_for_tier`). Returns the tier clicked.
+pub(super) fn resolution_control(ui: &mut Ui, dump: &str, tier: u32, source_height: u32) -> Option<u32> {
+    use simple_screensharing_client::capture::destination::{RESOLUTION_TIERS, tier_is_effective};
+    let tiers: Vec<u32> = std::iter::once(0).chain(RESOLUTION_TIERS).collect();
+    let labels: Vec<String> = tiers.iter().map(|t| if *t == 0 { tr("ui.stream.res_native", "Native") } else { format!("{t}p") }).collect();
+    let tip = tr("ui.stream.res_not_larger", "The source isn't larger");
+    let opts: Vec<(u32, &str, bool, &str)> =
+        tiers.iter().zip(&labels).map(|(t, l)| (*t, l.as_str(), *t == 0 || tier_is_effective(*t, source_height), "")).collect();
+    let mut shown = if tier > 0 && !tier_is_effective(tier, source_height) { 0 } else { tier };
+    super::stream_settings::seg_gated(ui, dump, &mut shown, &opts, &tip).then_some(shown)
 }
 
 /// "Add X here too" / "Move X here" for every capture that is live in other rooms but not in `room`:

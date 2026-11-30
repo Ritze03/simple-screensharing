@@ -197,7 +197,7 @@ Nothing about `capture.rs`'s own tuning-control mechanism needed to change for t
 *Why this shape:* `edit_destination` needs an existing `destination_id`, and a stream that has not
 started has none. Rather than invent a third settings mechanism, a not-yet-started stream uses the
 existing pattern: **process-wide settings on `AppState`** (`framerate`, `bitrate_kbps`, `tune`,
-`quality_level`, `gop_millis`, `codec`, with setters that clamp), read by
+`quality_level`, `gop_millis`, `codec`, `resolution_height` (2026-11-30, `stream/resolution.md`), with setters that clamp), read by
 `go_live`/`start_video_share` when they build the first destination's `VideoParams`.
 
 **Persistence:** `rooms::StartStreamDefaults` (nested as `AppSettings::start_stream_defaults`) uses

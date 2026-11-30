@@ -582,6 +582,12 @@ pub struct StartStreamDefaults {
     /// than fail to load — see `VideoCodec`'s own `#[default]` doc comment.
     #[serde(default)]
     pub codec: VideoCodec,
+    /// The resolution tier of a share, saved like the other stream settings: a target height in pixels
+    /// (`capture::destination::RESOLUTION_TIERS`: 1440, 1080, 720) or 0 = Native, the source's own size.
+    /// A file that predates the field gets Native. *Why a height and not a percentage:* the user picks
+    /// "720p", and 720p means the same on every screen (`capture::destination::size_for_tier`).
+    #[serde(default)]
+    pub resolution_height: u32,
 }
 
 impl StartStreamDefaults {
@@ -613,6 +619,7 @@ impl Default for StartStreamDefaults {
             quality_level: t.quality_level,
             gop_millis: t.gop_millis,
             codec: VideoCodec::default(),
+            resolution_height: 0,
         }
     }
 }
@@ -1262,12 +1269,22 @@ mod tests {
                 quality_level: crate::capture::QualityLevel::Performance,
                 gop_millis: 250,
                 codec: crate::capture::VideoCodec::H265,
+                resolution_height: 720,
             },
             ..AppSettings::default()
         };
         let parsed: AppSettings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
         assert_eq!(parsed.start_stream_defaults, settings.start_stream_defaults);
         assert_eq!(parsed.start_stream_defaults.gop_millis, 250, "the keyframe interval is saved");
+    }
+
+    /// A settings file from before the resolution tiers has no `resolution_height`: it loads as Native (0).
+    #[test]
+    fn a_file_without_a_resolution_tier_loads_as_native() {
+        let old = "[start_stream_defaults]\nframerate = 60\nbitrate_kbps = 12000\ntune = \"low_latency\"\nquality_level = \"performance\"\ncodec = \"h264\"\n";
+        assert_eq!(toml::from_str::<AppSettings>(old).unwrap().start_stream_defaults.resolution_height, 0);
+        let new = "[start_stream_defaults]\nresolution_height = 720\n";
+        assert_eq!(toml::from_str::<AppSettings>(new).unwrap().start_stream_defaults.resolution_height, 720);
     }
 
     /// A real `settings.toml` of the Low-Latency / Balanced era (no `gop_millis`, a `rate_control`
