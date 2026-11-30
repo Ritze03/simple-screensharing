@@ -92,7 +92,7 @@ try {
   await pa.waitFor("document.querySelector('#st-fps')", { what: "stream modal (staged)" });
   const modalRes = () => pa.eval(`(() => { const row = [...document.querySelectorAll('.crow')].find((e) => /^(Resolution|Auflösung)/.test(e.innerText.trim())); const seg = row && row.querySelector('.seg'); return seg ? [...seg.querySelectorAll('button')].map((b) => b.innerText.trim() + (b.classList.contains('on') ? '*' : '') + (b.disabled ? '!' : '')).join(' ') : null; })()`);
   let mr = await modalRes();
-  check(mr === "Native 1440p 1080p 720p*", "All stream settings (staged) shows the same choice", String(mr));
+  check(mr === "Native 1440p! 1080p! 720p*", "All stream settings (staged, source known) shows the choice, tiers not below the source disabled", String(mr));
   await pa.screenshot(OUT + "res_modal_staged.png");
   await pa.waitFor("!document.querySelector('#btn-modal-go-live').disabled", { what: "go-live enabled" });
   await pa.click("#btn-modal-go-live");
@@ -160,7 +160,7 @@ try {
   await L.sleep(500);
   await openMenu();
   r = await menuRes();
-  check(r && r.opts[1].on && r.opts[1].disabled, "LIVE: 1440p stays lit but disabled", JSON.stringify(r && r.opts.map((o) => o.text + (o.on ? "*" : "") + (o.disabled ? "!" : ""))));
+  check(r && r.opts[0].on && !r.opts[1].on && r.opts[1].disabled, "LIVE: stored 1440p is not effective, so Native is lit and 1440p disabled", JSON.stringify(r && r.opts.map((o) => o.text + (o.on ? "*" : "") + (o.disabled ? "!" : ""))));
   check(/1920×1080/.test(await menuHead()), "header shows the sent 1920×1080", await menuHead());
   await closeMenu();
 

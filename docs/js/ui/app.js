@@ -28,7 +28,7 @@ import { SOUND_NAMES, SoundOut } from "./sounds.js";
 import { WATCHED, roomView, viewKey, viewOf, vg, watchFps, collect } from "./stage-state.js";
 import { fullscreenPip } from "./pip.js";
 import { renderStage, renderPoppedNote, afterRender, isDragging, bindWindow, overlays, toggleStageFullscreen } from "./stage.js";
-import { opener, openMenu, selectField, FPS_LIST, resOptions, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
+import { opener, openMenu, selectField, FPS_LIST, resOptions, resCur, PRESET_ORDER, presetLabel, presetCaption, presetPatch, encoderPatch, litPreset, gopChoices } from "./menus.js";
 
 const caps = capabilities();
 const CODECS = [["h264", "H.264"], ["av1", "AV1"], ["h265", "H.265"]];
@@ -546,10 +546,11 @@ function renderStreamModal(M, close) {
   const enc = encoderOf(d);
   const gopSel = selectField({ id: "st-gop", opts: gopChoices(d), cur: enc.gopMs, onPick: (v) => edit(encoderPatch(d, { gopMs: Number(v) })), title: t("ui.stream.keyframe_tip") });
   const fpsSel = selectField({ id: "st-fps", opts: FPS_LIST.map((f) => [f, t("ui.stream.fps", { fps: f })]), cur: d.fps, onPick: (v) => edit({ fps: Number(v) }), title: t("share.framerate_label") });
+  const srcH = (sourceSize(c) || {}).height || 0;
   const video = card(t("ui.stream.video"), null,
     ctrlRow(t("ui.stream.preset"), seg(PRESET_ORDER.map((p) => [p, presetLabel(p)]), litPreset(d), (v) => edit(presetPatch(v)))),
     ctrlRow(t("ui.stream.fps_label"), fpsSel, undefined, null, "st-fps"),
-    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(staged ? 0 : (sourceSize(c) || {}).height), d.resHeight || 0, (v) => edit({ resHeight: v }))) : null,
+    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(srcH), resCur(d.resHeight, srcH), (v) => edit({ resHeight: v }))) : null,
     ctrlRow(t("ui.stream.encoding"), seg([["realtime", t("ui.stream.ql_performance")], ["quality", t("ui.stream.ql_quality")]], enc.latencyMode, (v) => edit(encoderPatch(d, { latencyMode: v }))), undefined, t("ui.stream.encoding_tip")),
     ctrlRow(t("ui.stream.keyframe"), gopSel, undefined, t("ui.stream.keyframe_tip"), "st-gop"),
     H({ g: 2 }, SL(LABEL_W, null), FILL(h("span", { class: "cap", id: "preset-cap", text: presetCaption(d) }))));
