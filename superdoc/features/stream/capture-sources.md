@@ -145,6 +145,14 @@ bad buffer is stopped before it. *Why not `pipewiresrc always-copy`:* the copy w
 *Known gap:* check-then-read race, gamescope can truncate between our `fstat` and the copy (microseconds instead of a buffer's whole life); a
 race-free read would need our own SIGBUS handling or a DMA-BUF path, neither exists. Unit test: `capture::tests::gamescope_buffers_that_would_fault_are_rejected`.
 
+**Installed when the pipeline is built, before any state change** (`build_pipeline_from_description`, recognised by `GAMESCOPE_SOURCE_PREFIX`).
+*Why:* the first version installed it after the start returned, and the VA run still died with the same stack: a restarted pipeline that had not
+finished starting (no `capture started` line yet) was already pushing gamescope's buffers into `vapostproc` when the next size change came.
+**Verified on VA (2026-11-30, `GS_ALLOW_VA=1 hs-gamescope.sh run toggle 3`):** without the guard, and with the late guard, SIGBUS at the third
+change (2 of 2 runs); with the guard installed at build, PASS, no core dump, share live, and the log shows `dropping a buffer whose shared
+memory is smaller than it claims` at that third change (126 buffers dropped over the run). So the file-shorter-than-claimed case is the one that
+crashed. One run each; the race below was not seen.
+
 **The restart floor (row 224) stays.** `session::restart_floor`: a gamescope capture lost on an error (not `SOURCE_RESIZED_TEXT`) waits at least
 `capture::GAMESCOPE_ERROR_RESTART_MIN` (1.5 s) before the first restart attempt; `begin_recovery` logs `restart scheduled in N ms (gamescope floor M ms[,
 raised the delay])`. Harmless, shown working in the VA run (`restart scheduled in 1500 ms ... raised the delay`), keeps the reconnect out of a burst;

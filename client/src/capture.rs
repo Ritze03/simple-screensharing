@@ -1125,7 +1125,7 @@ impl CaptureSource {
                 // looks the node up by `node.name`. Keepalive and buffers as there (a still game sends nothing).
                 let name: String = node.name.chars().filter(|c| !matches!(c, '"' | '\\')).collect();
                 format!(
-                    "pipewiresrc target-object=\"{name}\" do-timestamp=true keepalive-time={} min-buffers={PORTAL_MIN_BUFFERS}",
+                    "{GAMESCOPE_SOURCE_PREFIX}\"{name}\" do-timestamp=true keepalive-time={} min-buffers={PORTAL_MIN_BUFFERS}",
                     keepalive_ms(framerate)
                 )
             }
@@ -2031,6 +2031,10 @@ fn guard_gamescope_buffers(pipeline: &gst::Pipeline) {
     });
 }
 
+/// How a direct gamescope node's source fragment starts; what [`build_pipeline_from_description`] recognises it by.
+#[cfg(target_os = "linux")]
+const GAMESCOPE_SOURCE_PREFIX: &str = "pipewiresrc target-object=";
+
 /// Name of the queue [`decoupled_source`] puts right behind the portal source.
 const PORTAL_QUEUE_NAME: &str = "portal_queue";
 
@@ -2126,6 +2130,12 @@ fn build_pipeline_from_description(description: &str, domain: CaptureDomain, ori
     let pipeline = element
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("gst::parse::launch did not return a top-level Pipeline"))?;
+    // Before any state change, not after the start: a pipeline still in its start already pushes gamescope's buffers
+    // into the consumer (measured, row 225: the SIGBUS hit a restarted pipeline that had not finished starting).
+    #[cfg(target_os = "linux")]
+    if description.contains(GAMESCOPE_SOURCE_PREFIX) {
+        guard_gamescope_buffers(&pipeline);
+    }
 
     let preview_sink = pipeline
         .by_name("preview_sink")
@@ -3191,10 +3201,6 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
     tracing::info!("capture started in the {domain:?} domain");
     let CapturePipeline { pipeline, tee, preview_sink, live, frame_seen, size: size_watch } = built;
     log_gpu_input_caps(&pipeline);
-    #[cfg(target_os = "linux")]
-    if capture_source.restarts_on_resize() {
-        guard_gamescope_buffers(&pipeline);
-    }
 
     // Size for the never-upscale clamp ([`destination::clamp_to_source`]) and
     // for whatever destination is added first: read off the tee's negotiated

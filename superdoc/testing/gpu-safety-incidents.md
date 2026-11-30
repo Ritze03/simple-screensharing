@@ -34,4 +34,5 @@ hs-gamescope.sh run toggle 3` (6 planned size changes), a `journalctl -kf` watch
 reset|ring .* timeout`. Outcome: the client died with SIGBUS (a CPU copy past the end of gamescope's memfd, not a GPU fault) at the third change;
 **no GPU fault line** in the kernel log, no watchdog trigger. Static VA caps probes (capture start, no size change) and the software-encoder
 toggle / burst runs afterwards were also clean. The `GS_ALLOW_VA=1` opt-in exists in the script for exactly such user-approved runs; the default
-still refuses a VA sharer.
+still refuses a VA sharer. Two more runs of the same command followed the same day to verify the fix (one more SIGBUS with the guard installed too
+late, then a PASS with it installed at pipeline build): three VA toggle runs in total, 18 size changes, **no GPU fault line** in any of them.
