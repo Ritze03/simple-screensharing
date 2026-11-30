@@ -7,12 +7,12 @@
 // overlays; `mk` pairs it with the element that opened it (`data-mk`), so a second click on that element closes it again.
 
 import { ENCODER_PRESETS } from "../core/index.js";
-import { S, PHONE, persistSettings, persistStage, persistRooms, toast, displayName, encoderOf, presetOf, GOP_OPTIONS } from "./store.js";
+import { S, PHONE, persistSettings, persistStage, persistRooms, toast, displayName, encoderOf, presetOf, GOP_OPTIONS, RES_TIERS } from "./store.js";
 import { t } from "./i18n.js";
 import { h, ic, pct, cbx, seg, avatarEl, EMOJI, pickEmoji, snapVolumePct, volumeWheel, VOLUME_MAX_PCT, fmtKbps, meter } from "./dom.js";
 import { roomById, setWatchVolume, setWatchMuted, unwatchStream, watchStream, connectRoom, applyLevelLoudness } from "./rooms.js";
 import {
-  allocated, allSends, capById, capInRoom, captureName, captureRes, stagedFor, captureLevel, setAudioMuted, addDest, moveDest, editDest, stopDest, stopAll, goLive, changeSource,
+  allocated, allSends, capById, capInRoom, captureName, captureRes, sourceSize, stagedFor, captureLevel, setAudioMuted, addDest, moveDest, editDest, stopDest, stopAll, goLive, changeSource,
   screens, audioInRoom, startAudio, stopWebcam, cameras, camChoice, camsListing, useCamera,
 } from "./capture.js";
 import { A } from "./actions.js";
@@ -20,6 +20,12 @@ import { viewOf, viewKey, itemById, layoutOf, setLayout, resetView, pipOn, share
 import { popoutMode } from "./popout.js";
 
 export const FPS_LIST = [15, 30, 60, 90, 120, 144, 165, 240];
+/** The resolution choices as seg options `[value, label, disabled?, title?]`: Native, then the p-tiers. While live (`srcHeight` known) a tier that is not below
+ *  the source is disabled with a tooltip, since the stream never upscales (it would go out at the native size); before sharing all four are offered. */
+export const resOptions = (srcHeight = 0) => RES_TIERS.map((v) => {
+  const off = v > 0 && srcHeight > 0 && v >= srcHeight;
+  return [v, v === 0 ? t("ui.stream.res_native") : `${v}p`, off, off ? t("ui.stream.res_not_larger") : null];
+});
 export const PRESET_ORDER = ["text", "quality", "gaming"];
 export const presetLabel = (p) => t("ui.preset." + p);
 /** "60 FPS · Quality encoding · Keyframe 1000 ms": what a preset sets (native `preset_caption`); never "(custom)". */
@@ -116,7 +122,7 @@ function shareMenu(view) {
     }
   };
   const lead = live ? pillLive() : h("span", { class: "badge badge-muted", text: cap ? t("ui.bar.ready") : t("ui.bar.off") });
-  const sub = cap ? [captureRes(cap), codecName(d.codec), fmtKbps(live ? allocated(d) : d.kbps)].filter(Boolean).join(" · ") : "";
+  const sub = cap ? [captureRes(cap, live ? d : null), codecName(d.codec), fmtKbps(live ? allocated(d) : d.kbps)].filter(Boolean).join(" · ") : "";
   const out = [
     head(lead, t("ui.bar.screen_share"), sub, true),
   ];
@@ -125,6 +131,8 @@ function shareMenu(view) {
   out.push(h("div", { class: "mrow" }, h("span", { class: "cap", text: presetCaption(d) })));
   out.push(label(t("ui.stream.fps_label")));
   out.push(h("div", { class: "mrow" }, denseSeg(FPS_LIST.map((f) => [f, String(f)]), d.fps, (v) => stay(() => edit({ fps: v }))())));
+  out.push(label(t("ui.stream.res_label")));
+  out.push(h("div", { class: "mrow" }, denseSeg(resOptions(live ? (sourceSize(live) || {}).height : 0), d.resHeight || 0, (v) => stay(() => edit({ resHeight: v }))())));
   out.push(sep());
   if (!cap) {
     // Not sharing here: an existing share can be added or moved here, a new one starts the picker.
@@ -270,7 +278,7 @@ function tileMenu() {
   if (!it) return [];
   const { r, w, s, mine } = it;
   const out = [head(avatarEl(it.owner, r.emojiOf(it.conn) || (mine ? S.settings.emoji : ""), { sm: true }), mine ? (it.cam ? t("ui.stage.your_webcam") : t("ui.stage.your_stream")) : it.owner,
-    `${it.label} · ${view.kind === "watched" ? r.name : mine ? captureRes(it.c) : it.kind === "audio" ? t("ui.room.audio_only") : [s.width ? `${s.width}×${s.height}` : ""].filter(Boolean).join("")}`)];
+    `${it.label} · ${view.kind === "watched" ? r.name : mine ? captureRes(it.c, it.d) : it.kind === "audio" ? t("ui.room.audio_only") : [s.width ? `${s.width}×${s.height}` : ""].filter(Boolean).join("")}`)];
   if (it.kind === "audio") {
     // an audio-only sender: volume while listening, and Listen / Stop listening
     if (w) out.push(...volumeRows(r, w));
