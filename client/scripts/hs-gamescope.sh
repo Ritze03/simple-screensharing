@@ -14,6 +14,7 @@
 #   size WxH | full | window one change: resize gamescope's window / fullscreen on / off
 #   repaint                  still scene only: close the dialog, the loop opens another (gamescope repaints)
 #   run single N [SEED]      share, then N changes 3-8 s apart (a fixed list: 16:9, 4:3, fullscreen on/off, ...)
+#   run toggle N             share, then N times fullscreen on and off again, 4 s apart (the "game leaves and enters fullscreen" case)
 #   run burst  B [SEED]      share, then B bursts of 5-8 changes 0.2-1.5 s apart, 6 s apart
 #   run stress SECS [SEED]   share, then SECS seconds of random sizes (16:9, 4:3, tiny, wide), singles and bursts mixed
 #   run still  [STILL_SECS]  share a still picture, resize it, stay still STILL_SECS (default 90), repaint: must be on air and show it
@@ -36,6 +37,8 @@ hs_assert_private
 # LIBVA_DRIVERS_PATH=/nonexistent (CLIENT_ENV_1 is not kept in the rig state, so /proc/<pid>/environ is what is checked).
 # GS_ASSUME_SOFTWARE=1 only for testing the guard itself; never to run on a VA rig.
 require_software_sharer() {
+    # GS_ALLOW_VA=1: a hardware-encoder run the user okayed for this one session (testing-and-verification.md, GPU rule).
+    [[ "${GS_ALLOW_VA:-}" == 1 ]] && { echo "GS_ALLOW_VA=1: running on the sharer's real encoder (user-approved run)"; return 0; }
     local pid; pid="$(hs_pid_of client1)"
     [[ -n "$pid" ]] && tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -qx 'LIBVA_DRIVERS_PATH=/nonexistent' \
         || die "the rig's sharer (client 1) was not started with software encoding (CLIENT_ENV_1 must contain LIBVA_DRIVERS_PATH=/nonexistent SSS_CAPTURE_PATH=system); refusing to resize on a VA encoder"
@@ -137,12 +140,14 @@ sleep_ms() { sleep "$(awk "BEGIN{print $1/1000}")"; }
 run() {
     local mode="$1"; shift; local rc=0 sp i k a b
     case "$mode" in
-        single|burst|stress)
+        single|burst|stress|toggle)
             local arg="${1:?N, bursts or SECS}"; RANDOM="${2:-1}"
             start vkcube; begin_share; viewer_moving 10 || { echo "the viewer shows no moving picture"; return 1; }
             sampler & sp=$!
             if [[ "$mode" == single ]]; then
                 for ((i = 0; i < arg; i++)); do do_size "${SINGLES[$((i % ${#SINGLES[@]}))]}"; rnd a 3 8; sleep "$a"; done
+            elif [[ "$mode" == toggle ]]; then   # N times fullscreen on, then off, 4 s apart; ends windowed
+                for ((i = 0; i < arg; i++)); do do_size full; sleep 4; do_size window; sleep 4; done
             elif [[ "$mode" == burst ]]; then
                 for ((i = 0; i < arg; i++)); do
                     rnd a 5 8

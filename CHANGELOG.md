@@ -16,7 +16,7 @@ All notable user-facing changes, newest first. Categories:
 ### Fixed
 - **Share menu settings**: the frame rate and preset picked in the share menu before
   sharing are now remembered.
-- **Gamescope sharing**: made a crash less likely when a game leaves or enters fullscreen while shared.
+- **Gamescope sharing**: fixed the app closing when a game leaves or enters fullscreen while shared.
 
 ## 2026-11-29
 

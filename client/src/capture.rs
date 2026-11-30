@@ -1574,7 +1574,8 @@ impl CaptureDomain {
         if matches!(source, CaptureSource::Portal(_)) && gpu_capture_available() {
             return Self::Gpu;
         }
-        // Gamescope offers DMA-BUF too; a failed GPU start falls back to the CPU path like the portal's.
+        // Gamescope hands out memfd (system memory), never DMA-BUF (row 225): the GPU domain's `vapostproc` CPU-copies it
+        // into a VA surface, guarded by `guard_gamescope_buffers`. A failed GPU start falls back to the CPU path like the portal's.
         #[cfg(target_os = "linux")]
         if matches!(source, CaptureSource::Gamescope(n) if n.kind == gamescope::Kind::Gamescope) && gpu_capture_available() {
             return Self::Gpu;
@@ -1927,6 +1928,107 @@ fn build_pipeline_in(source_fragment: &str, domain: CaptureDomain) -> Result<Cap
         CaptureDomain::System => build_pipeline_with_orientation(source_fragment, orientation_fragment()),
         CaptureDomain::Gpu => build_pipeline_from_description(&gpu_pipeline_description(source_fragment), domain, ""),
     }
+}
+
+/// Logs the caps that reach the GPU stage's sink pad, every time they change (row 225): whether the source hands DMA-BUF
+/// (`memory:DMABuf`) or mappable system memory, which the VA copy would read on the CPU. No-op in the System domain.
+fn log_gpu_input_caps(pipeline: &gst::Pipeline) {
+    let Some(pad) = pipeline.by_name(GPU_STAGE_NAME).and_then(|e| e.static_pad("sink")) else { return };
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        if let Some(gst::PadProbeData::Event(ev)) = &info.data
+            && let gst::EventView::Caps(c) = ev.view()
+        {
+            tracing::info!("capture: GPU stage input caps: {}", c.caps());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Why a direct gamescope buffer must not reach the consumers (row 225), or `Ok`. `frame_size` is the size the negotiated caps
+/// need (0 = unknown), `buf_size` the buffer's, `memories` one `(maxsize the memory claims, size of the file behind it)` per
+/// fd-backed memory (`None` = could not `fstat`, treated as fine: not our case to judge).
+///
+/// `Why (row 225):` gamescope hands out memfd buffers, never DMA-BUF (measured, nested and in the user's crash), and a
+/// consumer (`vapostproc`'s CPU copy, `videoconvert`) maps the memory with the size it claims. When gamescope resizes it
+/// truncates or reallocates the memfd, a read past the end of the file is SIGBUS, which no bus message can report.
+fn gamescope_buffer_problem(frame_size: usize, buf_size: usize, memories: &[(u64, Option<u64>)]) -> Result<(), &'static str> {
+    if frame_size > 0 && buf_size < frame_size {
+        return Err("a buffer smaller than the negotiated frame");
+    }
+    if memories.iter().any(|(claimed, file)| file.is_some_and(|f| f < *claimed)) {
+        return Err("a buffer whose shared memory is smaller than it claims");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod fdmem {
+    //! `gst_fd_memory_*` of libgstallocators (already linked by gstreamer-video/-app); the crate has no binding for it.
+    use std::os::raw::c_int;
+    #[link(name = "gstallocators-1.0")]
+    unsafe extern "C" {
+        pub fn gst_is_fd_memory(mem: *mut gstreamer::ffi::GstMemory) -> gstreamer::glib::ffi::gboolean;
+        pub fn gst_fd_memory_get_fd(mem: *mut gstreamer::ffi::GstMemory) -> c_int;
+    }
+}
+
+/// `(claimed maxsize, file size)` of every fd-backed memory of `buf`.
+#[cfg(target_os = "linux")]
+fn fd_memories(buf: &gst::BufferRef) -> Vec<(u64, Option<u64>)> {
+    let mut out = Vec::new();
+    for i in 0..buf.n_memory() {
+        let mem = buf.peek_memory(i);
+        let ptr = mem.as_ptr() as *mut gst::ffi::GstMemory;
+        // SAFETY: `ptr` is a live GstMemory kept alive by `buf`; the fd stays owned by the memory, we only fstat it.
+        unsafe {
+            if fdmem::gst_is_fd_memory(ptr) == 0 {
+                continue;
+            }
+            let fd = fdmem::gst_fd_memory_get_fd(ptr);
+            let mut st: libc::stat = std::mem::zeroed();
+            let file = if libc::fstat(fd, &mut st) == 0 { Some(st.st_size as u64) } else { None };
+            out.push((mem.maxsize() as u64, file));
+        }
+    }
+    out
+}
+
+/// Drops, at the direct gamescope `pipewiresrc`'s src pad, every buffer [`gamescope_buffer_problem`] rejects, so the CPU
+/// read of it never happens; the silence that follows is the existing loss / resize handling's cue to restart. Logs once
+/// per episode. A check-then-read race remains (gamescope can truncate between our `fstat` and the read), but the window is
+/// microseconds instead of the whole life of a buffer.
+#[cfg(target_os = "linux")]
+fn guard_gamescope_buffers(pipeline: &gst::Pipeline) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let src = pipeline.iterate_recurse().into_iter().flatten().find(|e| e.factory().is_some_and(|f| f.name() == "pipewiresrc"));
+    let Some(pad) = src.and_then(|e| e.static_pad("src")) else { return };
+    let now = pad.current_caps().and_then(|c| gst_video::VideoInfo::from_caps(&c).ok()).map(|i| i.size()).unwrap_or(0);
+    let frame_size = Mutex::new(now);
+    let in_episode = AtomicBool::new(false);
+    let dropped = AtomicU64::new(0);
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER, move |_, info| {
+        match &info.data {
+            Some(gst::PadProbeData::Event(ev)) => {
+                if let gst::EventView::Caps(c) = ev.view() {
+                    *frame_size.lock().unwrap() = gst_video::VideoInfo::from_caps(c.caps()).map(|i| i.size()).unwrap_or(0);
+                }
+            }
+            Some(gst::PadProbeData::Buffer(buf)) => {
+                let verdict = gamescope_buffer_problem(*frame_size.lock().unwrap(), buf.size(), &fd_memories(buf));
+                if let Err(why) = verdict {
+                    let n = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !in_episode.swap(true, Ordering::Relaxed) {
+                        tracing::warn!("capture: dropping {why} from the gamescope source (not read, would be SIGBUS); {n} dropped so far");
+                    }
+                    return gst::PadProbeReturn::Drop;
+                }
+                in_episode.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Name of the queue [`decoupled_source`] puts right behind the portal source.
@@ -3088,6 +3190,11 @@ async fn start_capture_with_source(framerate: u32, capture_source: CaptureSource
     };
     tracing::info!("capture started in the {domain:?} domain");
     let CapturePipeline { pipeline, tee, preview_sink, live, frame_seen, size: size_watch } = built;
+    log_gpu_input_caps(&pipeline);
+    #[cfg(target_os = "linux")]
+    if capture_source.restarts_on_resize() {
+        guard_gamescope_buffers(&pipeline);
+    }
 
     // Size for the never-upscale clamp ([`destination::clamp_to_source`]) and
     // for whatever destination is added first: read off the tee's negotiated
@@ -11701,6 +11808,18 @@ pub mod webcam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row 225: the guard's decision, a short buffer or a file smaller than the memory claims is dropped.
+    #[test]
+    fn gamescope_buffers_that_would_fault_are_rejected() {
+        let frame = 1280 * 720 * 3 / 2;
+        assert!(gamescope_buffer_problem(frame, frame, &[(frame as u64, Some(frame as u64))]).is_ok());
+        assert!(gamescope_buffer_problem(frame, frame, &[(frame as u64, Some(frame as u64 + 4096))]).is_ok(), "a bigger file is fine");
+        assert!(gamescope_buffer_problem(frame, frame, &[(frame as u64, Some(frame as u64 - 1))]).is_err(), "file shorter than the claim");
+        assert!(gamescope_buffer_problem(frame, frame - 1, &[]).is_err(), "buffer smaller than the caps' frame");
+        assert!(gamescope_buffer_problem(0, 10, &[(10, None)]).is_ok(), "unknown caps / unreadable fd: not ours to judge");
+        assert!(gamescope_buffer_problem(0, 10, &[]).is_ok(), "no fd memory");
+    }
 
     /// Task #137: GStreamer sizes `vaav1enc`'s coded buffer from the AV1 level, which falls with the
     /// frame rate; the numbers are what `Calculate codedbuf size` printed in the rig (648000 at 1080p 120).
