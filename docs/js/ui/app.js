@@ -490,9 +490,12 @@ function renderStreamModal(M, close) {
 
   // Source: the Change button is there while setting up and while live (a live change restarts the share on the new source)
   const audioCell = h("span", { class: "val center" }, liveMeter(() => captureLevel(c)));
+  const srcH = (sourceSize(c) || {}).height || 0;
   const source = card(t("ui.stream.source"), null,
     ctrlRow(t("ui.stream.screen"), T(`${captureName(c)}${captureRes(c) ? " · " + captureRes(c) : ""}`, "ro"),
       h("button", { class: "btn btn-secondary wide", type: "button", id: "btn-change-source", onclick: () => changeSource(c) }, t("ui.stream.change"))),
+    // Resolution belongs with the source, directly under the screen row (screen shares only)
+    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(srcH), resCur(d.resHeight, srcH), (v) => edit({ resHeight: v }))) : null,
     ctrlRow(t("ui.stream.audio"), T(c.audio ? t("ui.stream.audio_from_source") : t("ui.stream.audio_none"), "ro"), audioCell, t("ui.stream.audio_tip")),
     ctrlRow(null, cbx(t("ui.stream.mute_audio"), c.audioMuted, () => setAudioMuted(c, !c.audioMuted), { disabled: !c.audio })));
 
@@ -546,11 +549,9 @@ function renderStreamModal(M, close) {
   const enc = encoderOf(d);
   const gopSel = selectField({ id: "st-gop", opts: gopChoices(d), cur: enc.gopMs, onPick: (v) => edit(encoderPatch(d, { gopMs: Number(v) })), title: t("ui.stream.keyframe_tip") });
   const fpsSel = selectField({ id: "st-fps", opts: FPS_LIST.map((f) => [f, t("ui.stream.fps", { fps: f })]), cur: d.fps, onPick: (v) => edit({ fps: Number(v) }), title: t("share.framerate_label") });
-  const srcH = (sourceSize(c) || {}).height || 0;
   const video = card(t("ui.stream.video"), null,
     ctrlRow(t("ui.stream.preset"), seg(PRESET_ORDER.map((p) => [p, presetLabel(p)]), litPreset(d), (v) => edit(presetPatch(v)))),
     ctrlRow(t("ui.stream.fps_label"), fpsSel, undefined, null, "st-fps"),
-    c.kind === "screen" ? ctrlRow(t("ui.stream.res_label"), seg(resOptions(srcH), resCur(d.resHeight, srcH), (v) => edit({ resHeight: v }))) : null,
     ctrlRow(t("ui.stream.encoding"), seg([["realtime", t("ui.stream.ql_performance")], ["quality", t("ui.stream.ql_quality")]], enc.latencyMode, (v) => edit(encoderPatch(d, { latencyMode: v }))), undefined, t("ui.stream.encoding_tip")),
     ctrlRow(t("ui.stream.keyframe"), gopSel, undefined, t("ui.stream.keyframe_tip"), "st-gop"),
     H({ g: 2 }, SL(LABEL_W, null), FILL(h("span", { class: "cap", id: "preset-cap", text: presetCaption(d) }))));

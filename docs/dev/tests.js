@@ -2459,7 +2459,15 @@ test("resolution: a stored tier that is not below the source lights Native; befo
   eq(resCur(720, 1080), 720, "effective tier stays");
   eq(resCur(1440, 0), 1440, "no source known: as stored");
   eq(resCur(0, 1080), 0, "Native");
-  eq(resOptions(1080).map((o) => !!o[2]).join(), "false,true,true,false", "disabled as soon as the source is known");
+  eq(resOptions(0).map((o) => o[0]).join(), "0,1440,1080,720", "no source yet: all four");
+  eq(resOptions(0)[0][1], "Native", "no source yet: plain Native");
+  eq(resOptions(1080).map((o) => o[0]).join(), "0,720", "tiers not below the source are left out");
+  eq(resOptions(1080)[0][1], "Native · 1080p", "Native names the source height");
+  eq(resOptions(1440).map((o) => o[0]).join(), "0,1080,720", "1440p source: 1440p left out");
+  eq(resOptions(1600).map((o) => o[0]).join(), "0,1440,1080,720", "a non-standard source keeps every smaller tier");
+  eq(resOptions(1600)[0][1], "Native · 1600p", "the real height, not a tier name");
+  eq(resOptions(720).map((o) => o[0]).join(), "0", "<= 720p: only Native");
+  eq(resOptions(480).map((o) => o[0]).join(), "0", "a small source: only Native");
 });
 
 test("settings: the resolution choice defaults to Native, loads from an old file and drops garbage; it is no part of a preset", () => {
