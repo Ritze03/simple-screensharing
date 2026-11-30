@@ -491,6 +491,26 @@ async fn the_resolution_pick_of_the_idle_share_menu_is_saved_but_a_staged_one_wa
     assert_eq!(AppState::start_stream_defaults().resolution_height, 720, "a staged card saves at Go live only");
 }
 
+/// After a restart the idle share menu shows the saved settings, and an idle pick of one field keeps the others
+/// (the pick saves the whole struct): a saved 144 fps + 720p survives a fresh app and a 1080p pick.
+#[tokio::test]
+async fn saved_stream_settings_survive_a_restart_and_an_idle_pick_of_another_field() {
+    let _home = isolated_home();
+    AppState::set_start_stream_defaults(simple_screensharing_client::rooms::StartStreamDefaults {
+        framerate: 144,
+        resolution_height: 720,
+        ..AppState::start_stream_defaults()
+    });
+    let mut app = app_with_rooms(&[]);
+    let ctx = ctx();
+    let shown = NextStream::of(&app.state);
+    assert_eq!((shown.framerate, shown.resolution_height), (144, 720), "the idle menu shows the saved values");
+
+    app.apply(&ctx, UiAction::SetNextStream(NextStream { resolution_height: 1080, ..shown }));
+    let saved = AppState::start_stream_defaults();
+    assert_eq!((saved.framerate, saved.resolution_height), (144, 1080), "only the picked field changed");
+}
+
 #[tokio::test]
 async fn copy_logs_puts_the_dump_on_the_clipboard_and_toasts() {
     let _home = isolated_home();

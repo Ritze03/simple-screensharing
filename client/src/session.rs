@@ -1946,6 +1946,7 @@ impl Default for AppState {
             Err(e) => (RoomStore::default(), Some(e.to_string())),
         };
         let settings = AppSettings::load();
+        let start_defaults = settings.start_stream_defaults.sanitized();
         rust_i18n::set_locale(&settings.language);
         // The global display-name setting (Settings tab) wins once it's been
         // set; empty (never set, or explicitly cleared) falls back to the
@@ -1977,14 +1978,17 @@ impl Default for AppState {
             next_capture_id: 0,
             next_destination_id: 0,
             share_error: None,
-            bitrate_kbps: DEFAULT_BITRATE_KBPS,
-            framerate: DEFAULT_FRAMERATE,
-            // The Quality preset (`presets::EncoderPreset`), a fresh app's choice.
-            tune: crate::presets::EncoderPreset::Quality.tuning().tune,
-            quality_level: crate::presets::EncoderPreset::Quality.tuning().quality_level,
-            gop_millis: crate::presets::EncoderPreset::Quality.tuning().gop_millis,
-            codec: capture::VideoCodec::default(),
-            resolution_height: 0,
+            // The next share's settings start from the saved ones (`settings.toml [start_stream_defaults]`;
+            // a fresh install gets the Quality preset's), not from hardcoded values: the idle share menu shows
+            // these fields, and its picks are saved whole (`ui::apply` `save_next_stream_unless_staged`), so a
+            // hardcoded start would overwrite a saved 144 fps / AV1 / 720p at the first click after a restart.
+            bitrate_kbps: start_defaults.bitrate_kbps,
+            framerate: start_defaults.framerate,
+            tune: start_defaults.tune,
+            quality_level: start_defaults.quality_level,
+            gop_millis: start_defaults.gop_millis,
+            codec: start_defaults.codec,
+            resolution_height: start_defaults.resolution_height,
             new_stream_room: None,
             bandwidth_mode: settings.bandwidth_mode,
             absolute_total_kbps: settings.absolute_total_kbps,
@@ -5916,7 +5920,7 @@ impl AppState {
     /// An associated function (no `&self`) because it needs no session
     /// state, so callers need not hold the `AppState`.
     pub fn start_stream_defaults() -> StartStreamDefaults {
-        AppSettings::load().start_stream_defaults
+        AppSettings::load().start_stream_defaults.sanitized()
     }
 
     /// Persist `defaults` as the form's last-used values. Does not touch the
@@ -6626,6 +6630,40 @@ mod ui_ops_tests {
         let mut next = AppState::default();
         next.apply_start_stream_defaults();
         assert_eq!((next.framerate, next.gop_millis, next.resolution_height), (144, 500, 720), "the next share starts with them");
+    }
+
+    /// A restart must not forget the saved stream settings: the idle share menu shows the live fields and saves them whole,
+    /// so a hardcoded start would overwrite a saved 144 fps / AV1 / 720p at the first idle click.
+    #[tokio::test]
+    async fn a_fresh_app_starts_from_the_saved_stream_settings_and_an_idle_pick_keeps_the_rest() {
+        let _home = isolated_config_home();
+        let saved = StartStreamDefaults {
+            framerate: 144,
+            codec: capture::VideoCodec::Av1,
+            gop_millis: 500,
+            resolution_height: 720,
+            ..sample_defaults()
+        };
+        AppState::set_start_stream_defaults(saved);
+
+        let mut app = AppState::default();
+        assert_eq!(app.current_start_stream_settings(), saved, "loaded at startup, no Share click needed");
+        app.resolution_height = 1080; // an idle pick of another field, then the whole struct is saved
+        app.save_current_start_stream_defaults();
+        assert_eq!(AppState::start_stream_defaults(), StartStreamDefaults { resolution_height: 1080, ..saved });
+    }
+
+    /// A hand-edited resolution that is no tier starts as Native (never a 900p stream).
+    #[tokio::test]
+    async fn a_hand_edited_resolution_starts_as_native() {
+        let _home = isolated_config_home();
+        AppState::set_start_stream_defaults(StartStreamDefaults { resolution_height: 900, ..sample_defaults() });
+        assert_eq!(AppState::start_stream_defaults().resolution_height, 0);
+        assert_eq!(AppState::default().resolution_height, 0);
+        let mut app = AppState::default();
+        app.resolution_height = 720;
+        app.apply_start_stream_defaults();
+        assert_eq!(app.resolution_height, 0);
     }
 
     #[tokio::test]

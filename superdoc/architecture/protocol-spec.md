@@ -156,8 +156,12 @@ enum ClientToRelay {
 
 - **`Join`** MUST be the first message. `display_name` is UTF-8; the relay clamps it to
   64 bytes (truncating on a char boundary). `width`/`height` in `AnnounceStream` are the
-  video source dimensions (`0`/`0` for audio) — they let the UI lay out a tile before the
-  first frame decodes. `label` (e.g. `"Monitor 1"`) is UTF-8, clamped to 64 bytes.
+  size the video is **sent** at (`0`/`0` for audio): the source size, or the smaller
+  size a sharer chose with the resolution tiers (`features/stream/resolution.md`). They are
+  only a tile-layout hint that lets the UI lay out a tile before the first frame decodes,
+  and the aspect ratio is unchanged by a tier. *Why:* a viewer sizes its tile for the
+  picture it will actually get; a decoder never trusts them, it reads the real size from
+  the bitstream. `label` (e.g. `"Monitor 1"`) is UTF-8, clamped to 64 bytes.
 - **`Leave`** is a graceful departure; an abrupt QUIC connection close MUST be treated by
   the relay as an implicit `Leave` (removes the member, stops their streams, emits the
   deltas).
