@@ -110,38 +110,57 @@ nested gamescope in the rig, shares it (`SHARE_PICK=gamescope`), changes its siz
 encoding only (`CLIENT_ENV_1/2="LIBVA_DRIVERS_PATH=/nonexistent SSS_CAPTURE_PATH=system"`). Unit test:
 `session::ui_ops_tests::a_resized_gamescope_source_is_restarted_not_swapped`.
 
-**Not verified.** The GPU / DMA-BUF domain (not run through a resize, by the safety rule: the restart on a VA encoder is the same path that faulted
+**Not verified (as of row 215; settled by the 2026-11-30 section above).** The GPU / DMA-BUF domain (not run through a resize, by the safety rule: the restart on a VA encoder is the same path that faulted
 in row 148; the SIGBUS above was seen in the System domain only); the user's own gamescope build (`gamescope-<name>`); a game changing its own
 resolution; a size change landing right after a connect still crashes the client with some (now small) probability, it is a gamescope buffer bug
 that every consumer shares.
 
-### A size change that arrives as an error no longer reconnects at once (2026-11-30, row 224)
+### The gamescope read is guarded against SIGBUS (2026-11-30, rows 224 and 225)
 
-**Brief.** A real crash (release build, GPU domain, AV1 via VA): leaving and re-entering fullscreen in a game killed the whole client with SIGBUS, no
+**Brief.** A real crash (release build, GPU domain, AV1 via VA): leaving and re-entering fullscreen in a game killed the client with SIGBUS, no
 log line after the restart began. Core dump: `memcpy` <- `gst_video_frame_copy` <- `libgstva` (vapostproc copying its input into a VA surface),
-thread `portal_queue:src`.
+thread `portal_queue:src`. Reproduced on purpose on 2026-11-30 (user-approved VA run, `GS_ALLOW_VA=1 hs-gamescope.sh run toggle`): same stack,
+at the third fullscreen change, with the 1.5 s restart floor below already active.
 
-**Root cause (from the log and dump; the exact reader is inferred, not proven).**
-- The log shows `gpu_in` (vapostproc) warning "The stream is in the wrong format" first (that warning is what the VA transform posts when it cannot
-  map an input buffer for the negotiated caps, i.e. a buffer smaller than its caps), then `pipewiresrc` "Internal data stream error", the loss, and a
-  restart attempt at schedule position 0, which has no delay. The client died ~40 ms into that attempt.
-- This is the gamescope bug already documented above (a consumer that connects inside a burst of size changes gets buffers smaller than its caps and
-  the read runs past the end of the shared memory), now seen in the GPU domain. (c) The CPU copy exists because gamescope handed a mappable
-  memfd buffer, not a DMA-BUF; nothing in our caps (the source is followed by a plain `queue`) forces DMA-BUF, so gamescope may pick either.
-- The row-215 protection (`GAMESCOPE_RESIZE_SETTLE_MS`) only runs on the `poll_resize` path. Here the *error* came first (a fullscreen toggle is
-  several size changes), so the generic loss path restarted at once, in the middle of the burst. (b) The lost pipeline is not stopped until the
-  replacement is up (`finish_recovery`), so during the restart gamescope has two consumers; the crash is most likely in the new pipeline (its queue
-  thread, 40 ms after connect), the old one's queue thread had already stopped on its flow error. Not provable from the dump.
+**Root cause.**
+- Gamescope hands out **memfd buffers (system memory), never DMA-BUF**: with a VA `vapostproc` downstream, `pipewiresrc` negotiates plain
+  `video/x-raw, format=NV12` (static probe, nested gamescope; the sharer log of the VA run shows the same `GPU stage input caps`, no `memory:DMABuf`),
+  and a forced `video/x-raw(memory:DMABuf)[,format=DMA_DRM[,drm-format=..]]` fails with `No supported formats found` / `no more input formats`
+  (and such a failed negotiation kills gamescope's PipeWire thread until gamescope restarts). So the "GPU domain" for a gamescope node still
+  CPU-copies each frame (`vapostproc` maps the memfd, copies it into a VA surface). Not measurable against the user's own gamescope build, but the
+  user's core dump has the same CPU copy in its stack.
+- The mapping `gst_fd_memory` makes is as large as the memory claims (`maxsize`). When gamescope resizes it truncates or reallocates the memfd: a
+  buffer can be smaller than its caps (the "wrong format" warning, `gst_video_frame_map` fails) or its file shorter than the claimed memory
+  (map succeeds, the copy touches pages past EOF: BUS_ADRERR). SIGBUS is a signal, not a GStreamer error, so nothing can report it.
+- Any CPU reader at any size change is exposed, not only a reconnect inside a burst: the VA run restarted cleanly 1.5 s after the error and still
+  died at the next change. Row 215's 1-in-70 System-domain SIGBUS is the same bug.
 
-**Fix.** `session::restart_floor`: a capture whose restore token is a gamescope node (`node:`) and that was lost for any reason other than
-`SOURCE_RESIZED_TEXT` waits at least `capture::GAMESCOPE_ERROR_RESTART_MIN` (1.5 s, the same value as the resize settle) before the first restart
-attempt (`begin_recovery`). *Why this and not a size guard:* SIGBUS is a bad page read inside vapostproc, nothing we can check before it from a pad
-probe once the buffer maps; the only lever we own is not connecting during the burst. *Why not force DMA-BUF caps or stop the old pipeline at the
-loss:* both change the negotiation / teardown of the GPU path and cannot be tried here (no VA resize runs); they are the next step if the crash recurs.
-Test: `session::ui_ops_tests::a_gamescope_capture_lost_on_an_error_waits_before_restarting`.
+**Fix.** `capture::guard_gamescope_buffers`, both domains, direct gamescope nodes only (`CaptureSource::restarts_on_resize`): a pad probe on the
+gamescope `pipewiresrc`'s src pad checks every buffer with `gamescope_buffer_problem` (pure, unit tested): buffer size >= the negotiated caps' frame
+size, and for each fd-backed memory `fstat(fd).st_size >= maxsize` (`gst_fd_memory_get_fd` from libgstallocators, already linked by gstreamer-video).
+A buffer that fails is dropped (never read) and one warning is logged per episode (`capture: dropping a buffer ... from the gamescope source (not
+read, would be SIGBUS)`); the silence that follows is the existing resize / loss handling's cue to restart.
+*Why a probe and not DMA-BUF caps:* gamescope will not negotiate DMA-BUF (above), and the GPU domain's SHM read is then the unsafe part, so the
+bad buffer is stopped before it. *Why not `pipewiresrc always-copy`:* the copy would run in the source's own thread and fault there instead.
+*Known gap:* check-then-read race, gamescope can truncate between our `fstat` and the copy (microseconds instead of a buffer's whole life); a
+race-free read would need our own SIGBUS handling or a DMA-BUF path, neither exists. Unit test: `capture::tests::gamescope_buffers_that_would_fault_are_rejected`.
 
-**Not verified.** The real VA + gamescope fullscreen toggle (forbidden on the host GPU by the safety rule). This narrows the window like the
-row-215 settle did, it does not remove gamescope's own bug.
+**Installed when the pipeline is built, before any state change** (`build_pipeline_from_description`, recognised by `GAMESCOPE_SOURCE_PREFIX`).
+*Why:* the first version installed it after the start returned, and the VA run still died with the same stack: a restarted pipeline that had not
+finished starting (no `capture started` line yet) was already pushing gamescope's buffers into `vapostproc` when the next size change came.
+**Verified on VA (2026-11-30, `GS_ALLOW_VA=1 hs-gamescope.sh run toggle 3`):** without the guard, and with the late guard, SIGBUS at the third
+change (2 of 2 runs); with the guard installed at build, PASS, no core dump, share live, and the log shows `dropping a buffer whose shared
+memory is smaller than it claims` at that third change (126 buffers dropped over the run). So the file-shorter-than-claimed case is the one that
+crashed. One run each; the race below was not seen.
+
+**The restart floor (row 224) stays.** `session::restart_floor`: a gamescope capture lost on an error (not `SOURCE_RESIZED_TEXT`) waits at least
+`capture::GAMESCOPE_ERROR_RESTART_MIN` (1.5 s) before the first restart attempt; `begin_recovery` logs `restart scheduled in N ms (gamescope floor M ms[,
+raised the delay])`. Harmless, shown working in the VA run (`restart scheduled in 1500 ms ... raised the delay`), keeps the reconnect out of a burst;
+by itself it did not stop the crash.
+
+**Measured (rig, software encoder on both clients).** `run toggle 5` (10 changes) and `run burst 4 7` (23 changes): share live, no core dump, viewer
+follows the final size; the guard dropped a buffer smaller than the negotiated frame 3 times in these 33 changes (one warning each), every one a
+read that would have gone past a short buffer. Not measured: the guard on the VA path (final VA run by the lead), the user's own gamescope build.
 
 ## The OBS virtual camera as a share source (2026-11-10, row 173)
 

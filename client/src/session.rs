@@ -3872,7 +3872,17 @@ impl AppState {
             _ => 0,
         };
         tracing::warn!("capture {capture_id:?}: source lost ({reason}); restarting the capture (schedule position {attempt})");
-        let Some(delay) = capture_restart_delay(attempt).map(|d| d.max(restart_floor(restore_token.as_deref(), &reason))) else {
+        let floor = restart_floor(restore_token.as_deref(), &reason);
+        let scheduled = capture_restart_delay(attempt);
+        if let Some(d) = scheduled {
+            tracing::info!(
+                "capture {capture_id:?}: restart scheduled in {} ms (gamescope floor {} ms{})",
+                d.max(floor).as_millis(),
+                floor.as_millis(),
+                if floor > d { ", raised the delay" } else { "" }
+            );
+        }
+        let Some(delay) = scheduled.map(|d| d.max(floor)) else {
             self.recoveries.insert(
                 capture_id,
                 CaptureRecovery {

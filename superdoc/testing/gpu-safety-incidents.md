@@ -25,3 +25,14 @@ timeout and ring reset twice, `vcn_unified_1` once; each `Ring ... reset succeed
 reset` followed, and the desktop session stayed up. Cause: running the whole suite instead of a filtered one; the rig was not
 involved (it ran software encode/decode and showed no `vcn_unified` or `mmhub` lines). Rule: `claude-instructions/testing-and-verification.md`
 "GPU: the rig shares the host's real GPU".
+
+## 2026-11-30: user-approved VA gamescope fullscreen-toggle run (rows 224/225)
+
+The user okayed one bounded hardware-encoder run to reproduce a gamescope SIGBUS (`features/stream/capture-sources.md`, "The gamescope read is
+guarded against SIGBUS"). Rig with the sharer on the real VA encoder (viewer on software decode), nested gamescope, `GS_ALLOW_VA=1
+hs-gamescope.sh run toggle 3` (6 planned size changes), a `journalctl -kf` watchdog that would run `hs-rig.sh down` on `mmhub page fault|vcn_unified|GPU
+reset|ring .* timeout`. Outcome: the client died with SIGBUS (a CPU copy past the end of gamescope's memfd, not a GPU fault) at the third change;
+**no GPU fault line** in the kernel log, no watchdog trigger. Static VA caps probes (capture start, no size change) and the software-encoder
+toggle / burst runs afterwards were also clean. The `GS_ALLOW_VA=1` opt-in exists in the script for exactly such user-approved runs; the default
+still refuses a VA sharer. Two more runs of the same command followed the same day to verify the fix (one more SIGBUS with the guard installed too
+late, then a PASS with it installed at pipeline build): three VA toggle runs in total, 18 size changes, **no GPU fault line** in any of them.
