@@ -10,7 +10,7 @@ All notable user-facing changes, newest first. Categories:
 ## 2026-11-30
 
 ### Fixed
-- **Gamescope sharing**: leaving and re-entering fullscreen in a game no longer closes the app.
+- **Gamescope sharing**: made a crash less likely when a game leaves or enters fullscreen while shared.
 
 ## 2026-11-29
 
