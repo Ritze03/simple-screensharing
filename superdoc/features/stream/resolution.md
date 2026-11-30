@@ -38,6 +38,11 @@ missing: `DestEdit::scale_percent` (a share of the source) was never set by any 
 | Start | `AppState::go_live` builds the first destination's `VideoParams` with `size_for_tier(source, AppState::resolution_height)`; `add_destination` does the same when it has no sibling to copy |
 | Edit buffer of a new destination | `destination::tier_of(params, source, stored)`: the destination's own height when smaller than the source, else the stored choice when that is not effective on this source (so an FPS edit later does not drop it), else Native |
 
+`tier_of` only reads a height back as a tier when it *is* one (`RESOLUTION_TIERS`). After a source resize the
+recovery re-add takes the proportional size of `rescale_for_new_source` (720p on a 1080p source that became 1440p is
+1706x960): that height is no tier, so `tier_of` keeps the stored tier instead, and the row still lights 720p and the
+next edit does not save a stray 960.
+
 A source that changes size under a live share (monitor mode, rotation) is still carried over by
 `rescale_for_new_source`, which keeps the destination's *share of the source*, not the tier; the next settings edit
 resolves the tier against the new source again. Left alone on purpose: a rotation to portrait makes "720p" ambiguous
@@ -49,6 +54,17 @@ anyway, and the rescale path is shared with the resize recovery (`stream/capture
 live copy `AppState::resolution_height`, carried by `ui::NextStream::resolution_height`. Saved at Go live, on every
 edit of a live share (`apply_destination_edit`, from the edit buffer) and loaded by `apply_start_stream_defaults`
 before each share, like FPS and the rest (`stream/encoder-tuning.md` "Start-stream defaults").
+
+**Loaded at startup.** `AppState::default()` seeds the next-stream fields (FPS, bitrate, tune, quality, keyframe
+interval, codec, resolution) from `settings.toml [start_stream_defaults]`, not from hardcoded values. *Why:* the idle
+share menu shows these fields and saves them **whole**, so with hardcoded starting values the first click after a
+restart (say Resolution 1080p) would have replaced a saved Gaming / 144 fps / AV1 / 720p with 60 fps / H.264. Seeding in
+`default()` (which already reads the settings) was preferred over calling `apply_start_stream_defaults` once at app
+start: one place, no second step to forget. `apply_start_stream_defaults` still reloads before each share.
+
+**A hand-edited resolution is clamped.** `StartStreamDefaults::sanitized` (applied when seeding and by
+`AppState::start_stream_defaults`) turns anything that is neither 0 nor in `RESOLUTION_TIERS` into Native
+(`destination::clamp_tier`), so `resolution_height = 900` cannot start a 900p stream.
 
 **The idle share menu saves at once** (`ui/apply.rs` `save_next_stream_unless_staged`): a pick made while no share is
 staged is written to the saved defaults immediately. *Why:* the menu entry and the bar's button both start a share
@@ -68,7 +84,10 @@ the modal is the editor and Go live saves, as before (user, 2026-11-05: "not sav
 streamt. Es soll nicht penetrant sein." So no dialog before the picker and no new button on the bar: the choice sits
 in the menu people already open for FPS and Preset, and is remembered so it is asked once, not on every share.
 
-Tests: `capture::destination::tests` (tier math, never upscale, even widths, `tier_of`, a tier switch is a
-`BranchSwap`), `session::ui_ops_tests::an_edit_resolves_its_resolution_tier_against_the_source`,
+Tests: `capture::destination::tests` (tier math, never upscale, even widths, `tier_of` incl. a stray height,
+`clamp_tier`, a tier switch is a `BranchSwap`), `rooms::tests::a_hand_edited_resolution_that_is_no_tier_is_clamped_to_native`,
+`session::ui_ops_tests::a_fresh_app_starts_from_the_saved_stream_settings_and_an_idle_pick_keeps_the_rest`,
+`...::a_hand_edited_resolution_starts_as_native`,
+`ui::tests::saved_stream_settings_survive_a_restart_and_an_idle_pick_of_another_field`, `session::ui_ops_tests::an_edit_resolves_its_resolution_tier_against_the_source`,
 `rooms::tests::a_file_without_a_resolution_tier_loads_as_native`,
 `ui::tests::the_resolution_pick_of_the_idle_share_menu_is_saved_but_a_staged_one_waits_for_go_live`.

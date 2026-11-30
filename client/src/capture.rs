@@ -6305,12 +6305,20 @@ pub mod destination {
         if params.height == 0 || source.height == 0 {
             stored
         } else if params.height < source.height {
-            params.height
+            // A height that is no tier (a proportional `rescale_for_new_source` after the source changed size:
+            // 720p on 1080p, source now 1440p -> 960) is not the user's choice: keep the stored tier, or the row
+            // would light nothing and the next edit would save the stray height.
+            if RESOLUTION_TIERS.contains(&params.height) { params.height } else { stored }
         } else if stored > 0 && !tier_is_effective(stored, source.height) {
             stored
         } else {
             0
         }
+    }
+
+    /// `height` when it is Native (0) or one of [`RESOLUTION_TIERS`], else Native: for a value read from a file.
+    pub fn clamp_tier(height: u32) -> u32 {
+        if height == 0 || RESOLUTION_TIERS.contains(&height) { height } else { 0 }
     }
 
     /// `params` (a destination's settings on the old source) carried over to a
@@ -7561,6 +7569,16 @@ pub mod destination {
             // Native while a tier that could apply is saved: the stream wins.
             assert_eq!(tier_of(p(1920, 1080), source, 720), 0);
             assert_eq!(tier_of(p(0, 0), source, 720), 720, "size unknown: the saved choice");
+            // A proportional rescale after the source grew (720p of 1080p -> 960 of 1440): no tier, keep the stored one.
+            let grown = SourceCaps { width: 2560, height: 1440, ..source };
+            assert_eq!(tier_of(p(1706, 960), grown, 720), 720, "a stray height is not a tier");
+            assert_eq!(tier_of(p(1706, 960), grown, 0), 0);
+            assert_eq!(tier_of(p(1280, 720), grown, 1080), 720, "a real tier height still wins");
+        }
+
+        #[test]
+        fn a_value_from_a_file_that_is_no_tier_clamps_to_native() {
+            assert_eq!([0, 720, 900, 1080, 1440, 2160].map(clamp_tier), [0, 720, 0, 1080, 1440, 0]);
         }
 
         #[test]

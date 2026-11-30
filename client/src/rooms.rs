@@ -591,6 +591,13 @@ pub struct StartStreamDefaults {
 }
 
 impl StartStreamDefaults {
+    /// `self` with a hand-edited `resolution_height` that is neither Native (0) nor one of
+    /// `capture::destination::RESOLUTION_TIERS` reset to Native, so a file saying 900 cannot start a 900p stream.
+    pub fn sanitized(mut self) -> Self {
+        self.resolution_height = crate::capture::destination::clamp_tier(self.resolution_height);
+        self
+    }
+
     fn default_framerate() -> u32 {
         crate::session::DEFAULT_FRAMERATE
     }
@@ -1276,6 +1283,15 @@ mod tests {
         let parsed: AppSettings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
         assert_eq!(parsed.start_stream_defaults, settings.start_stream_defaults);
         assert_eq!(parsed.start_stream_defaults.gop_millis, 250, "the keyframe interval is saved");
+    }
+
+    /// A hand-edited resolution that is no tier loads as Native.
+    #[test]
+    fn a_hand_edited_resolution_that_is_no_tier_is_clamped_to_native() {
+        for (h, want) in [(900, 0), (1, 0), (4320, 0), (0, 0), (720, 720), (1080, 1080), (1440, 1440)] {
+            let d = StartStreamDefaults { resolution_height: h, ..StartStreamDefaults::default() };
+            assert_eq!(d.sanitized().resolution_height, want, "{h}");
+        }
     }
 
     /// A settings file from before the resolution tiers has no `resolution_height`: it loads as Native (0).
