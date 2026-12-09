@@ -64,6 +64,16 @@ sudo dnf install cargo gcc pkgconf-pkg-config \
 - **GPU drivers**: a Vulkan driver for rendering and a VA-API driver for hardware encode/decode. Nobara ships
   Mesa with H.264/H.265 VA-API enabled (`mesa-vulkan-drivers-freeworld`, `mesa-libgallium-freeworld`); Intel
   needs `intel-media-driver`.
+- **Stock Fedora (AMD)**: Fedora's Mesa leaves out H.264/H.265 encoding. Without H.264 the app falls back to
+  slow software encoding and offers no codec choice (no H.265, no AV1, even if the GPU can encode AV1).
+  Install RPM Fusion's driver alongside it (`dnf swap mesa-va-drivers ...` fails when Steam is installed),
+  then clear GStreamer's plugin cache so it sees the new encoders:
+
+  ```bash
+  sudo dnf install mesa-va-drivers-freeworld
+  rm -rf ~/.cache/gstreamer-1.0
+  gst-inspect-1.0 vah264enc >/dev/null && echo ok   # prints ok when hardware H.264 works
+  ```
 - `pw-cli`/`pw-link`/`pw-dump`/`pw-loopback` (per-app audio) come with `pipewire-utils`.
 
 </details>
