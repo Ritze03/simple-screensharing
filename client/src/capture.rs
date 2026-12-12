@@ -2031,6 +2031,76 @@ fn guard_gamescope_buffers(pipeline: &gst::Pipeline) {
     });
 }
 
+/// The decision of [`repair_frozen_source_pts`], free of GStreamer so it is unit-testable. Times are nanoseconds.
+///
+/// While the source's PTS keeps advancing it is left alone. The first buffer whose PTS is missing or not past the
+/// previous one switches the stream to restamping for good: from then on every buffer gets its arrival running time,
+/// kept strictly increasing. `Why for good:` switching back to the source's own PTS later would mix two timelines in
+/// one stream, and an arrival time is what `do-timestamp=true` asks for anyway.
+#[derive(Debug, Default)]
+struct PtsRepair {
+    last: Option<u64>,
+    restamping: bool,
+}
+
+impl PtsRepair {
+    /// The PTS to give a buffer, or `None` to keep its own. `arrival` is its arrival running time, if known.
+    fn decide(&mut self, pts: Option<u64>, arrival: Option<u64>) -> Option<u64> {
+        if !self.restamping {
+            match (pts, self.last) {
+                (Some(p), None) => {
+                    self.last = Some(p);
+                    return None;
+                }
+                (Some(p), Some(l)) if p > l => {
+                    self.last = Some(p);
+                    return None;
+                }
+                _ => self.restamping = true,
+            }
+        }
+        let floor = self.last.map_or(0, |l| l + 1);
+        let new = arrival.unwrap_or(floor).max(floor);
+        self.last = Some(new);
+        Some(new)
+    }
+}
+
+/// Restamps, at the `pipewiresrc` src pad, the buffers of a source whose PTS stops advancing ([`PtsRepair`]), with
+/// their arrival running time: the DTS `do-timestamp=true` sets, else the pipeline clock.
+///
+/// `Why (measured on niri 26.04 + xdg-desktop-portal-gnome, PipeWire 1.6.12, GStreamer 1.28.9):` niri's ScreenCast
+/// stream reaches `pipewiresrc` with a PTS frozen at the first frame's value (every buffer the same PTS, while the
+/// `do-timestamp` DTS advances ~6 ms per frame at 165 Hz). Every [`branch::RateCap`] then sees "no time has passed" and
+/// drops every frame after the first: the share sends one IDR and freezes (`the source delivers frames but the encoder
+/// emits none`; 0 encoded fps in `live_portal_capture_feeds_a_destination_branch`, 30 fps with this probe). Sources whose
+/// PTS advances (xdg-desktop-portal-wlr, a direct gamescope node) pass through untouched.
+fn repair_frozen_source_pts(pipeline: &gst::Pipeline) {
+    use std::sync::Mutex;
+    let src = pipeline.iterate_recurse().into_iter().flatten().find(|e| e.factory().is_some_and(|f| f.name() == "pipewiresrc"));
+    let Some(src) = src else { return };
+    let Some(pad) = src.static_pad("src") else { return };
+    let repair = Mutex::new(PtsRepair::default());
+    let weak_src = src.downgrade();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data else { return gst::PadProbeReturn::Ok };
+        let arrival = buffer.dts().or_else(|| {
+            let el = weak_src.upgrade()?;
+            Some(el.clock()?.time().saturating_sub(el.base_time()?))
+        });
+        let mut repair = repair.lock().unwrap();
+        let was_restamping = repair.restamping;
+        let Some(new_pts) = repair.decide(buffer.pts().map(|t| t.nseconds()), arrival.map(|t| t.nseconds())) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if !was_restamping {
+            tracing::info!("capture: the source's PTS does not advance ({:?}); restamping frames with their arrival time", buffer.pts());
+        }
+        buffer.make_mut().set_pts(gst::ClockTime::from_nseconds(new_pts));
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// How a direct gamescope node's source fragment starts; what [`build_pipeline_from_description`] recognises it by.
 #[cfg(target_os = "linux")]
 const GAMESCOPE_SOURCE_PREFIX: &str = "pipewiresrc target-object=";
@@ -2135,6 +2205,10 @@ fn build_pipeline_from_description(description: &str, domain: CaptureDomain, ori
     #[cfg(target_os = "linux")]
     if description.contains(GAMESCOPE_SOURCE_PREFIX) {
         guard_gamescope_buffers(&pipeline);
+    }
+    // Before any state change too, so the very first buffer passes it.
+    if description.starts_with("pipewiresrc") {
+        repair_frozen_source_pts(&pipeline);
     }
 
     let preview_sink = pipeline
@@ -11825,6 +11899,43 @@ mod tests {
         assert!(gamescope_buffer_problem(frame, frame - 1, &[]).is_err(), "buffer smaller than the caps' frame");
         assert!(gamescope_buffer_problem(0, 10, &[(10, None)]).is_ok(), "unknown caps / unreadable fd: not ours to judge");
         assert!(gamescope_buffer_problem(0, 10, &[]).is_ok(), "no fd memory");
+    }
+
+    /// niri's ScreenCast stream: the PTS stays at the first frame's value. Every later buffer gets its arrival time.
+    #[test]
+    fn a_frozen_source_pts_is_restamped_with_the_arrival_time() {
+        let mut r = PtsRepair::default();
+        assert_eq!(r.decide(Some(2_358_544), Some(4_717_088)), None, "the first buffer keeps its PTS");
+        assert_eq!(r.decide(Some(2_358_544), Some(10_424_374)), Some(10_424_374));
+        assert_eq!(r.decide(Some(2_358_544), Some(16_724_417)), Some(16_724_417));
+    }
+
+    /// xdg-desktop-portal-wlr and gamescope: an advancing PTS is never touched.
+    #[test]
+    fn an_advancing_source_pts_is_left_alone() {
+        let mut r = PtsRepair::default();
+        for (i, pts) in [1_000, 7_000, 13_000, 19_000].into_iter().enumerate() {
+            assert_eq!(r.decide(Some(pts), Some(pts + 50 + i as u64)), None);
+        }
+    }
+
+    /// Once restamping, a source PTS that starts advancing again is still replaced: one timeline per stream.
+    #[test]
+    fn restamping_never_switches_back_to_the_source_pts() {
+        let mut r = PtsRepair::default();
+        r.decide(Some(5_000), Some(5_000));
+        assert_eq!(r.decide(Some(5_000), Some(9_000)), Some(9_000));
+        assert_eq!(r.decide(Some(1_000_000), Some(15_000)), Some(15_000));
+    }
+
+    /// The restamped PTS strictly increases, even with no arrival time or one that runs behind.
+    #[test]
+    fn restamped_pts_strictly_increases() {
+        let mut r = PtsRepair::default();
+        assert_eq!(r.decide(None, None), Some(0), "a missing PTS starts restamping");
+        assert_eq!(r.decide(None, None), Some(1));
+        assert_eq!(r.decide(Some(0), Some(0)), Some(2), "an arrival behind the last PTS is pushed past it");
+        assert_eq!(r.decide(None, Some(100)), Some(100));
     }
 
     /// Task #137: GStreamer sizes `vaav1enc`'s coded buffer from the AV1 level, which falls with the
