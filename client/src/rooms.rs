@@ -393,6 +393,10 @@ pub struct AppSettings {
     /// you are there is watched at once. On by default (user request 2026-11-11).
     #[serde(default = "AppSettings::default_auto_watch")]
     pub auto_watch: bool,
+    /// Settings > Interface > "Window sharing": the share picker also offers single windows (user request
+    /// 2026-12-12). Off by default; read at the start of each share (`capture::portal_source_types`).
+    #[serde(default)]
+    pub offer_window_sharing: bool,
     /// Ceiling, as a percent of wall-clock time, on how much faster than
     /// live the View tab's jitter buffer is allowed to play back queued
     /// video while shrinking back down after a jitter spike
@@ -641,6 +645,7 @@ impl Default for AppSettings {
             destination_floor_kbps: Self::default_destination_floor_kbps(),
             max_jitter_buffer_ms: Self::default_max_jitter_buffer_ms(),
             auto_watch: true,
+            offer_window_sharing: false,
             catch_up_speed_percent: Self::default_catch_up_speed_percent(),
             start_stream_defaults: StartStreamDefaults::default(),
             display_name: String::new(),
@@ -1037,6 +1042,7 @@ mod tests {
             destination_floor_kbps: 750,
             max_jitter_buffer_ms: 3_500,
             auto_watch: false,
+            offer_window_sharing: true,
             catch_up_speed_percent: 8,
             start_stream_defaults: StartStreamDefaults::default(),
             display_name: "mo".to_string(),
@@ -1060,6 +1066,8 @@ mod tests {
         assert_eq!(parsed.destination_floor_kbps, 750);
         assert_eq!(parsed.max_jitter_buffer_ms, 3_500);
         assert!(!parsed.auto_watch);
+        assert!(parsed.offer_window_sharing);
+        assert!(!AppSettings::default().offer_window_sharing);
         assert_eq!(parsed.catch_up_speed_percent, 8);
         assert_eq!(parsed.display_name, "mo");
         assert!(parsed.send_diagnostics);

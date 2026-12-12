@@ -24,7 +24,7 @@
 //!   recently saved room. `Why:` the lib keeps no "last server" setting, and
 //!   the newest saved room is the last server the user created or joined on.
 //! - **Settings** (`Modal::Settings`, 640): tabs Profile / Interface / Diagnostics, cards Profile / Language / Display /
-//!   Sounds (task I9: notification volume, live while dragged and saved on release, and a Test button per
+//!   Window sharing (row 226: offer windows in the share picker) / Sounds (task I9: notification volume, live while dragged and saved on release, and a Test button per
 //!   sound) / Diagnostics (copy or save the in-memory log, `logbuf`; opt-in upload to the relay). The Boost
 //!   slider (task #114) left for the audio settings menu (`audio_settings.rs`, task I7). Text and
 //!   sliders are buffered and pushed when the edit settles
@@ -55,7 +55,7 @@ pub enum AddTab {
     Create,
 }
 
-/// The Settings modal's tabs (user request 2026-11-04). Interface = Language, Display, Sounds.
+/// The Settings modal's tabs (user request 2026-11-04). Interface = Language, Display, Window sharing, Sounds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
@@ -634,6 +634,26 @@ fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
                             ),
                             None,
                         );
+                    }
+                });
+            }
+            if st.settings_tab == SettingsTab::Interface {
+                widgets::card(ui, &tr("ui.settings.window_sharing_card", "Window sharing"), None, |ui| {
+                    let mut offer = cx.shell.offer_window_sharing;
+                    let label = tr("ui.settings.window_sharing_check", "Offer windows in the share picker");
+                    let r = widgets::ctrl_row(
+                        ui,
+                        &tr("ui.settings.window_sharing", "Windows"),
+                        Some(&tr(
+                            "ui.settings.window_sharing_tip",
+                            "On: the share picker also lists single windows, not just whole screens. Whether it does depends on your desktop. Resizing a shared window restarts the share briefly. Applies to the next share.",
+                        )),
+                        |ui| widgets::checkbox(ui, &mut offer, &label),
+                    );
+                    drive_dump::rect(|| "settings.window_sharing".into(), r.rect);
+                    drive_dump::line(|| format!("window_sharing {}", if offer { "on" } else { "off" }));
+                    if r.changed() {
+                        cx.act(UiAction::SetOfferWindowSharing(offer));
                     }
                 });
             }

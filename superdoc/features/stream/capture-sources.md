@@ -263,7 +263,7 @@ The code under test is the row-148 WIP: `poll_resize` reshape retries (`RESHAPE_
 
 **What was exercised.** Real window share: `HS_PATTERN=window` puts a floating `vkcube` window on the captured output, xdpw 0.8.4 picks it
 with `chooser_type=dmenu` (`grep -m1 '^Window: vkcube'`), the sharer runs with `SSS_PORTAL_SOURCES=window` (test knob in
-`portal_source_types`; the product asks for monitors only), `hs-resize.sh winstress|ostress` resize it with `swaymsg resize`. Also the output
+`portal_source_types`; since row 226 the product has the Settings > Interface > Window sharing toggle for the same thing, see "Window sharing toggle" below), `hs-resize.sh winstress|ostress` resize it with `swaymsg resize`. Also the output
 mode change (`hs-resize.sh ostress` without `RESIZE_TARGET=win`). Software = `LIBVA_DRIVERS_PATH=/nonexistent SSS_CAPTURE_PATH=system` in
 `CLIENT_ENV_1` and `_2` (the log then says `VAAPI encoder element 'vah264enc' is not available`, `capture started in the System domain`, the
 viewer `H.264 decoding via avdec_h264 (software)`).
@@ -433,3 +433,14 @@ delay.
 stage: `wait_for_source_frame(Indefinite)` keeps waiting (the destination stays `Starting`)
 and the recorded error is not surfaced until something fails. A source that dies that early
 is normally caught by `start_pipeline_bounded` (its bus poll), so it has not been seen.
+
+## Window sharing toggle (2026-12-12, row 226)
+
+Settings > Interface > **Window sharing** ("Offer windows in the share picker", `AppSettings::offer_window_sharing`, default off,
+`UiAction::SetOfferWindowSharing`). `capture::portal_source_types` asks the portal for monitors always, plus windows when the setting is on
+**or** `SSS_PORTAL_SOURCES` contains `window` (the old test knob still works). The setting is read from `settings.toml` at each portal request,
+so it applies to the next share with no restart and flipping it never touches a running share (a restore token only matters for the next picker).
+Whether the picker then lists windows is up to the portal backend.
+
+Why: user request 2026-12-12; MangoWC (xdg-desktop-portal-wlr) users want to share a single window. Off by default because a window resize
+restarts the share (see "Resize recovery verified" above) and that is the open row-148 problem.

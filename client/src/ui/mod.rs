@@ -432,6 +432,8 @@ pub enum UiAction {
     SetSendDiagnostics(bool),
     /// Settings > Playback: "Automatically watch new streams" (row 175).
     SetAutoWatch(bool),
+    /// Settings > Interface: "Offer windows in the share picker" (row 226).
+    SetOfferWindowSharing(bool),
     /// Settings > Audio boost: the sender-side multiplier (slider; persisted, pushed to running
     /// audio shares). Task #114.
     SetAudioGain(f64),
@@ -611,6 +613,8 @@ pub struct Shell {
     pub live_previews: HashMap<simple_screensharing_client::session::CaptureSourceId, LiveTile>,
     /// Settings > Playback > "Automatically watch new streams" (`AppSettings::auto_watch`).
     pub auto_watch: bool,
+    /// Settings > Interface > Window sharing (`AppSettings::offer_window_sharing`).
+    pub offer_window_sharing: bool,
     /// Per room, the streams already seen ([`AutoWatchSeen`]); what makes a stream "new" for auto-watch.
     auto_seen: HashMap<RoomHandle, AutoWatchSeen>,
 }
@@ -1372,7 +1376,7 @@ impl App {
             nav: Nav { view, ..Default::default() },
             shell: {
                 let saved = simple_screensharing_client::rooms::AppSettings::load();
-                Shell { stage: StageSettings::from_saved(saved.stage), auto_watch: saved.auto_watch, ..Shell::default() }
+                Shell { stage: StageSettings::from_saved(saved.stage), auto_watch: saved.auto_watch, offer_window_sharing: saved.offer_window_sharing, ..Shell::default() }
             },
             videos: VideoViews::default(),
             sidebar: Default::default(),

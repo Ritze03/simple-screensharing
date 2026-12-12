@@ -1307,12 +1307,17 @@ async fn open_portal_capture() -> Result<PortalCapture> {
 
 /// [`open_portal_capture`] with an optional token to restore.
 ///
-/// The source types the portal is asked for: monitors, plus windows when `SSS_PORTAL_SOURCES` contains `window`
-/// (a test knob, row 148: lets the headless rig's xdpw offer a window to share so a window resize can be measured; the
-/// product asks for monitors only).
+/// The source types the portal is asked for: monitors, plus windows when Settings > Interface > "Window sharing"
+/// (`AppSettings::offer_window_sharing`, read from disk per share, so it applies to the next share without a
+/// restart) is on, or `SSS_PORTAL_SOURCES` contains `window` (the row-148 test knob, still honoured).
 fn portal_source_types() -> ashpd::enumflags2::BitFlags<SourceType> {
+    let env = std::env::var("SSS_PORTAL_SOURCES").is_ok_and(|v| v.contains("window"));
+    portal_source_types_for(env || crate::rooms::AppSettings::load().offer_window_sharing)
+}
+
+fn portal_source_types_for(windows: bool) -> ashpd::enumflags2::BitFlags<SourceType> {
     let mut types = ashpd::enumflags2::BitFlags::from(SourceType::Monitor);
-    if std::env::var("SSS_PORTAL_SOURCES").is_ok_and(|v| v.contains("window")) {
+    if windows {
         types |= SourceType::Window;
     }
     types
@@ -14168,6 +14173,12 @@ mod tests {
 #[cfg(test)]
 mod resize_recovery_tests {
     use super::*;
+
+    #[test]
+    fn portal_source_types_offers_windows_only_when_asked() {
+        assert_eq!(portal_source_types_for(false), SourceType::Monitor);
+        assert_eq!(portal_source_types_for(true), SourceType::Monitor | SourceType::Window);
+    }
     use destination::{SourceCaps, VideoParams};
 
     fn params(w: u32, h: u32) -> VideoParams {
