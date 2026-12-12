@@ -463,6 +463,14 @@ impl App {
                     tracing::warn!("failed to save the auto-watch preference: {e:#}");
                 }
             }
+            UiAction::SetOfferWindowSharing(on) => {
+                self.shell.offer_window_sharing = on;
+                let mut settings = simple_screensharing_client::rooms::AppSettings::load();
+                settings.offer_window_sharing = on;
+                if let Err(e) = settings.save() {
+                    tracing::warn!("failed to save the window-sharing preference: {e:#}");
+                }
+            }
             UiAction::SetSendDiagnostics(on) => self.state.set_send_diagnostics(on),
             UiAction::SetAudioGain(g) => {
                 self.state.set_audio_gain(g);

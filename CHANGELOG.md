@@ -9,6 +9,10 @@ All notable user-facing changes, newest first. Categories:
 
 ## 2026-12-12
 
+### Added
+- **Window sharing**: a new setting lets the share picker offer single windows, not just whole
+  screens.
+
 ### Fixed
 - **Screen sharing on niri**: fixed a screen share freezing on its first picture on the niri
   desktop.

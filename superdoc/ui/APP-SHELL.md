@@ -60,7 +60,7 @@ call, not in side panels.
 - **The Stream Control / View / Settings nav rail is gone.** Settings is a modal opened
   from the user band's gear; sharing lives in the stage's control bar; watching is the
   the room's stage.
-- **Settings is a modal with four tabs** (Playback is back since 2026-11-04, row 136), Profile | Interface (Language, Display, Sounds) | Playback (Jitter buffer, Catch-up speed) | Diagnostics (a
+- **Settings is a modal with four tabs** (Playback is back since 2026-11-04, row 136), Profile | Interface (Language, Display, Window sharing, Sounds) | Playback (Jitter buffer, Catch-up speed) | Diagnostics (a
   `widgets::segmented` row, `ModalsState::settings_tab`, opens on Profile and keeps the choice while the app runs); the
   body has one height on every tab (`SETTINGS_BODY_H`). The browser has Profile | Interface (Language, Sounds) | Playback | Connection.
   Level loudness is not in Settings: it is a control-bar button (`SETTINGS.md`, "Level loudness: a control-bar button").
