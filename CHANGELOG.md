@@ -7,6 +7,12 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-12
+
+### Fixed
+- **Screen sharing on niri**: fixed a screen share freezing on its first picture on the niri
+  desktop.
+
 ## 2026-11-30
 
 ### Added

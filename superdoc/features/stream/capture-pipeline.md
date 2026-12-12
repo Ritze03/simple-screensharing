@@ -19,6 +19,11 @@ pipewiresrc(DMA-BUF) ! vapostproc(video-direction=auto) ! VAMemory NV12 ! tee
 A direct gamescope node is the exception to "DMA-BUF" above: it gives plain system-memory NV12 (memfd), so `vapostproc` CPU-copies it, and a probe
 on the source pad (`guard_gamescope_buffers`, both domains) drops buffers that would read past the memfd. See `capture-sources.md`, "The gamescope read is guarded against SIGBUS".
 
+Every `pipewiresrc` source also gets `repair_frozen_source_pts` on its src pad (both domains): once a source's PTS
+stops advancing, every buffer is restamped with its arrival running time, strictly increasing (`PtsRepair`). Why:
+niri's ScreenCast stream reaches `pipewiresrc` with a PTS frozen at the first frame, so every `RateCap` dropped
+everything after the first frame and the share froze on one IDR. Sources with an advancing PTS pass untouched.
+
 System domain (Windows, x264enc machines, tests):
 <platform source> ! videoconvert ! capsfilter(format=BGRx) ! tee
     ├─ queue ! videorate(1fps)  ! RGB ! appsink   (JPEG thumbnails, fixed)
