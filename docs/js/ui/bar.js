@@ -16,7 +16,7 @@ import { applyLevelLoudness } from "./rooms.js";
 import { t } from "./i18n.js";
 import { h, ic, longPress } from "./dom.js";
 import { A } from "./actions.js";
-import { capInRoom, screens, stagedFor, setAudioMuted, webcamInRoom, webcamCap, audioInRoom, startWebcam, stopWebcam, stopDest, camSupported, camsRequested, camsListing, refreshCameras, camChoice, cameras } from "./capture.js";
+import { capInRoom, screens, stagedFor, setAudioMuted, webcamInRoom, webcamCap, audioInRoom, startWebcam, stopWebcam, stopDest, camSupported, camsRequested, camsListing, refreshCameras, camChoice, cameras, camBlockReason } from "./capture.js";
 import { viewKey, layoutOf, LAYOUTS } from "./stage-state.js";
 import { opener, openMenu, shareRoomOf } from "./menus.js";
 import { toast } from "./store.js";
@@ -29,7 +29,11 @@ function split({ main, menu, state = "", disabled = false, mainOpensMenu = false
   const open = S.menu && S.menu.mk === menu.mk;
   const o = opener(menu.mk, menu.kind, menu.extra);
   return h("div", { class: "splitb" + (state ? " " + state : "") + (open ? " open" : ""), "data-anchor": menu.mk },
-    h("button", { type: "button", class: "cb", id: main.id || null, title: main.title, "aria-label": main.title, "aria-pressed": main.pressed != null ? String(main.pressed) : null, disabled: disabled || null, ...(mainOpensMenu ? o : { onclick: main.onclick }) }, ic(main.icon)),
+    // `main.blocked` (a reason): the button looks disabled but a tap says why in a toast. A disabled button is silent on a phone, where
+    // no tooltip ever shows (row 227: "the webcam does nothing" on Firefox for Android).
+    h("button", { type: "button", class: "cb", id: main.id || null, title: main.title, "aria-label": main.title, "aria-pressed": main.pressed != null ? String(main.pressed) : null,
+      "aria-disabled": main.blocked ? "true" : null, disabled: (!main.blocked && disabled) || null,
+      ...(main.blocked ? { onclick: () => toast(main.blocked, "videocam_off", { err: true }) } : mainOpensMenu ? o : { onclick: main.onclick }) }, ic(main.icon)),
     h("button", { type: "button", class: "cb caret", title: arrowTitle || main.title, "aria-label": arrowTitle || main.title, disabled: arrowDisabled ?? disabled ?? null, ...o }, ic("expand_more")));
 }
 
@@ -87,10 +91,12 @@ export function renderBar(view, host, { fullscreen = false } = {}) {
   if (canCam && !camsRequested()) setTimeout(refreshCameras, 0);
   const camName = (camChoice() && camChoice().name) || "";
   const noCam = !wc && !cameras().length;
-  const camTitle = !camSupported() || !caps.canShareStream ? t("ui.err.cannot_cam") : wc ? t("ui.bar.stop_webcam_tip", { camera: camName }) : noCam ? (!camsRequested() || camsListing() ? t("ui.bar.webcam_looking") : t("ui.bar.webcam_none")) : wcElsewhere ? t("ui.bar.move_webcam_tip", { camera: camName }) : t("ui.bar.share_webcam_tip", { camera: camName });
+  const camBlocked = !wc && camBlockReason(caps); // this browser cannot send a camera at all: the reason, for the title and a tap
+  const camTitle = camBlocked ? camBlocked : wc ? t("ui.bar.stop_webcam_tip", { camera: camName }) : noCam ? (!camsRequested() || camsListing() ? t("ui.bar.webcam_looking") : t("ui.bar.webcam_none")) : wcElsewhere ? t("ui.bar.move_webcam_tip", { camera: camName }) : t("ui.bar.share_webcam_tip", { camera: camName });
   const camBtn = !r && !wc ? null : split({
     main: {
       id: "btn-webcam", title: camTitle, icon: wc ? "videocam" : "videocam_off",
+      blocked: camBlocked ? camBlocked : joined && noCam && camsRequested() && !camsListing() ? t("ui.bar.webcam_none") : null,
       onclick: () => (wc ? (stopWebcam(), toast(t("ui.toast.stopped_in", { room: shareRoom.name }), "videocam_off")) : startWebcam(shareRoom)),
     },
     menu: { mk: "cam", kind: "cam", extra: { viewKey: key } }, state: wc ? "on" : "", disabled: !canCam || noCam, arrowTitle: t("ui.bar.webcam_caret"), arrowDisabled: !canCam,

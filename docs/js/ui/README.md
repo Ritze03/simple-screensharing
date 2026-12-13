@@ -56,7 +56,9 @@ all paths relative so GitHub Pages can serve `docs/` under `/simple-screensharin
   (`stage-state.js` `collect`, kind `audio`) only while its owner shares no screen (with a screen the audio rides along with the screen's watch).
 * **A webcam is a capture like a screen** (`kind: "webcam"`, label exactly `Webcam`, `getUserMedia` with `audio: false`, Performance mode, keyframe 2000 ms, one at a time:
   a click while it runs in another room moves it). `stage-state.js` `collect` gives it an item (`cam: true`) next to the stream items; `pipPairs` (a port of native `pip_pairs`)
-  pairs it with its owner's first playing screen share when the view has "Webcam in picture" on.
+  pairs it with its owner's first playing screen share when the view has "Webcam in picture" on. **Off always wins** (row 227): camera switches run one at a time
+  (`serial`, newest only via `camGen`), a share that finishes starting after its capture ended is stopped at once (`startDest` re-checks `c.ended`), and `endCapture`
+  stops every camera stream the webcam opened; `superdoc/features/website/webcam-and-audio.md` "Switch and Off".
 * **Pop-out.** `documentPictureInPicture.requestWindow()` (Chromium 116+) is a real always-on-top window; the tile's canvas
   moves into it (no second decode). One such window per page, so popping out another stream brings the first back.
   Without it, the canvas moves into a fullscreen stage instead. A tile double-click always uses that stage (`popOut(w, onBack, "fullscreen")`).
