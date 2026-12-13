@@ -418,8 +418,8 @@ select.field { cursor: pointer; padding-right: 6px; }
 .cgroup { display: flex; align-items: center; gap: 4px; padding: 4px; background: var(--stage-group); border: 1px solid var(--stage-group-border); border-radius: 12px; }
 .cb { height: var(--stage-btn-h); min-width: 44px; box-sizing: border-box; border-radius: 9px; border: 0; background: transparent; color: var(--text); display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; padding: 0 10px; flex: 0 0 auto; }
 .cb .ms { font-size: 22px; }
-.cb:hover:not(:disabled) { background: var(--stage-btn-hover); }
-.cb:disabled { cursor: default; opacity: .45; }
+.cb:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--stage-btn-hover); }
+.cb:disabled, .cb[aria-disabled="true"] { cursor: default; opacity: .45; }
 .cb.dim { color: var(--text-dim); min-width: 40px; padding: 0 8px; }
 .cb.dim:hover { color: var(--text); }
 .cb.sel { color: var(--accent-lighter); background: var(--accent-chip-bg); }

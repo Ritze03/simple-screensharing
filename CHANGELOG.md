@@ -7,6 +7,14 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-13
+
+### Fixed
+- **Webcam off**: turning the webcam off now always stops it, also right after switching
+  cameras on a phone.
+- **Webcam in Firefox**: the webcam now works in Firefox on a computer, and a webcam button that
+  cannot work in a browser says why when you tap it.
+
 ## 2026-12-12
 
 ### Added

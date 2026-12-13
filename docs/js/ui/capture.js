@@ -189,7 +189,12 @@ function adopt(c, stream) {
     track.addEventListener("ended", () => {
       // The browser's own "Stop sharing" (or the source window closed, the camera pulled out) ends every clone too. Not a track that
       // "Change source" replaced.
-      if (!S.captures.includes(c) || (c.video || c.audio) !== track) return;
+      if (c.ended || (c.video || c.audio) !== track) return;
+      // A phone can end the old camera when the next one opens (a switch is in flight): the switch carries on; if it fails, it ends the capture.
+      if (c.switching) {
+        c.lostDuringSwitch = true;
+        return;
+      }
       endCapture(c);
       if (c.kind === "webcam") toast(t("errors.webcam_lost", { reason: t("ui.webcam.lost_reason") }), "videocam_off", { err: true });
       else toast(t("ui.toast.ended_by_browser"), "stop_circle");
@@ -239,19 +244,38 @@ async function swapStream(c, stream, cfg = {}) {
     try {
       await startDest(c, room, { ...encCfg(d), ...cfg }, { state: "restarting" });
     } catch (e) {
+      if (e.cancelled) continue;
       d.state = "live";
       toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
     }
   }
-  if (old) old.getTracks().forEach((tr) => tr.stop());
+  if (old) {
+    old.getTracks().forEach((tr) => tr.stop());
+    if (c.opened) c.opened.delete(old);
+  }
+  // Every destination failed or went away meanwhile: a live capture with no destination would hold the camera open with the UI showing it off.
+  if (c.state === "live" && !c.dests.size) endCapture(c);
   invalidate();
 }
+
+/** Run `fn` after every earlier queued operation of capture `c` has finished (a camera switch, a settings restart): two of them never
+ *  interleave their `await`s, so a slower one can never put back a destination a later one already replaced (row 227). */
+function serial(c, fn) {
+  const run = (c.queue || Promise.resolve()).then(fn, fn);
+  c.queue = run.catch(() => {});
+  return run;
+}
+
+/** A start that the capture's end (or a newer start) made pointless: not an error to show. */
+const cancelled = () => Object.assign(new Error("cancelled"), { cancelled: true });
 
 export function discard(c) {
   endCapture(c, { silent: true });
 }
 
 function endCapture(c) {
+  c.ended = true; // checked after every await of a start, a switch or a restart: whatever arrives after this is stopped at once (row 227)
+  c.camGen = (c.camGen || 0) + 1; // a camera switch in flight is superseded
   if (c.previewEl) {
     c.previewEl.pause();
     c.previewEl.srcObject = null;
@@ -260,6 +284,7 @@ function endCapture(c) {
   }
   for (const roomId of [...c.dests.keys()]) stopDest(c, roomId, { keepCapture: true });
   if (c.stream) c.stream.getTracks().forEach((tr) => tr.stop());
+  for (const st of c.opened || []) st.getTracks().forEach((tr) => tr.stop()); // every camera stream this webcam opened, also one mid-switch
   stopMeter(c);
   S.captures = S.captures.filter((x) => x !== c);
   if (S.modal && S.modal.kind === "stream" && S.modal.cap === c.id) S.modal = null;
@@ -268,6 +293,7 @@ function endCapture(c) {
 }
 
 async function startDest(c, room, cfg, { state = "starting" } = {}) {
+  if (c.ended) throw cancelled();
   if (!room.client || room.state !== "joined" || !room.inCall) throw new Error(t("ui.err.not_connected")); // not in the call: look-only, no share (native `apply.rs` guard)
   const audioOnly = c.kind === "audio";
   const clones = audioOnly ? [] : [c.video.clone()];
@@ -284,8 +310,9 @@ async function startDest(c, room, cfg, { state = "starting" } = {}) {
   const kbps = allocated(d);
   const startOnce = (codec) => room.client.startShare({
       stream: new MediaStream(clones), audio: !!c.audio, codec, fps: cfg.fps, bitrateKbps: kbps, maxHeight: c.kind === "screen" ? cfg.resHeight : 0, preset: cfg.preset, latencyMode: cfg.latencyMode, gopMs: cfg.gopMs, label: c.label,
-      // a webcam's encoder is fixed (plan D8): Performance, a keyframe every 2000 ms; an audio share has no video encoder at all
-      ...(c.kind === "webcam" ? { gopMs: WEBCAM_GOP_MS, latencyMode: "realtime" } : {}),
+      // a webcam's encoder is fixed (plan D8): Performance, a keyframe every 2000 ms; an audio share has no video encoder at all. A webcam whose codec
+      // fails at the first frame carries on with another one (Firefox: H.264 is "supported" but has no encoder without OpenH264; AV1 works).
+      ...(c.kind === "webcam" ? { gopMs: WEBCAM_GOP_MS, latencyMode: "realtime", fallbackCodecs: ["h264", "av1", "h265"] } : {}),
       ...(audioOnly ? { audioOnly: true } : {}),
     });
   try {
@@ -300,18 +327,30 @@ async function startDest(c, room, cfg, { state = "starting" } = {}) {
     if (c.audioMuted) d.share.muteAudio(true);
   } catch (e) {
     clones.forEach((tr) => tr.stop());
-    if (!prev) c.dests.delete(room.id);
+    if (!prev && c.dests.get(room.id) === d) c.dests.delete(room.id);
     invalidate();
-    throw e;
+    throw d.stopping || c.ended ? cancelled() : e;
+  }
+  // Off (or a leave, or a newer restart that retired this one) happened while the share was starting: it must not go on air (row 227: the
+  // share was put back into a capture the UI had already ended, so the camera kept streaming with the button showing it off).
+  if (c.ended || d.stopping || !S.captures.includes(c)) {
+    retire(d);
+    if (c.dests.get(room.id) === d) c.dests.delete(room.id);
+    invalidate();
+    throw cancelled();
   }
   d.state = "live";
+  const cur = c.dests.get(room.id);
   c.dests.set(room.id, d);
+  // Retire whatever this one replaces: the destination it was started for AND the one in its place now (they differ when two restarts overlapped).
   if (prev && prev !== d) retire(prev);
+  if (cur && cur !== d && cur !== prev) retire(cur);
   applyBandwidth();
   invalidate();
   return d;
 }
 
+// Idempotent, and must stay so: a destination retired while its share was still starting is retired again once the share arrives (startDest).
 function retire(d) {
   d.stopping = true;
   try {
@@ -331,7 +370,7 @@ export async function goLive(c, room) {
     await startDest(c, room, cfg);
     toast(t("ui.toast.live_in", { room: room.name }), "cast");
   } catch (e) {
-    toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
+    if (!e.cancelled) toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
     if (!c.dests.size) endCapture(c);
   }
 }
@@ -343,7 +382,7 @@ export async function addDest(c, room) {
     await startDest(c, room, encCfg(src));
     toast(t("ui.toast.live_in", { room: room.name }), "cast");
   } catch (e) {
-    toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
+    if (!e.cancelled) toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
   }
 }
 
@@ -360,7 +399,7 @@ export async function moveDest(c, from, to) {
     toast(t("ui.toast.moved", { room: to.name }), "swap_horiz");
   } catch (e) {
     d.state = "live";
-    toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
+    if (!e.cancelled) toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
   }
   invalidate();
 }
@@ -405,7 +444,7 @@ export async function editDest(c, room, patch) {
   } catch (e) {
     d.state = "live";
     d.applying = false;
-    toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
+    if (!e.cancelled) toast(t("ui.toast.share_failed", { error: e.message }), "error", { err: true });
   }
   invalidate();
 }
@@ -442,7 +481,7 @@ export function onShareEvent(room, detail) {
       if (d && d.share === share && !d.stopping) {
         c.dests.delete(room.id);
         d.clones.forEach((tr) => tr.stop());
-        if (!c.dests.size && c.state === "live") endCapture(c);
+        if (!c.dests.size && c.state === "live" && !c.switching) endCapture(c); // a switch in flight decides at its end (swapStream)
       }
     }
     applyBandwidth();
@@ -507,6 +546,18 @@ export const WEBCAM_KBPS_MIN = 200;
 export const WEBCAM_KBPS_MAX = 12000;
 export const WEBCAM_KBPS_DEFAULT = 2500;
 export const camSupported = () => !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && navigator.mediaDevices.enumerateDevices);
+/** Firefox on Android: Gecko ships WebCodecs there only in Nightly builds (pref `dom.media.webcodecs.enabled` is `@IS_NIGHTLY_BUILD@` on
+ *  Android), so a release build can neither encode nor decode; the message names a browser that can. */
+export const isFirefoxAndroid = () => typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent || "") && /Firefox\//.test(navigator.userAgent || "");
+/** Why this browser cannot send a camera at all (`caps` = core `capabilities()`), or null when it can. The first missing piece, in words. */
+export function camBlockReason(caps) {
+  if (caps.secureContext === false) return t("ui.err.cam_https");
+  if (!caps.webCodecsEncode || !caps.webCodecsDecode) return t(isFirefoxAndroid() ? "ui.err.cam_firefox_android" : "ui.err.cam_no_encoder");
+  if (!caps.frameSource) return t("ui.err.cam_no_frames");
+  if (!camSupported()) return t("ui.err.cam_no_camera_api");
+  if (!caps.canShareStream) return t("ui.err.cannot_cam");
+  return null;
+}
 
 // What `enumerateDevices` found (`list`), what each camera can do at most (`caps`, from a track that was open: `getCapabilities()` needs one).
 const CAM = { list: [], listing: false, asked: false, caps: new Map() };
@@ -566,7 +617,7 @@ export function camMode(cam) {
 }
 
 /** Open the chosen camera in `mode` (the sizes are `ideal`: the browser gives what the camera can). Refuses to leave without a stream. */
-async function openCamera(cam, mode) {
+async function openCamera(cam, mode, c) {
   const video = { width: { ideal: mode.w }, height: { ideal: mode.h }, frameRate: { ideal: mode.fps } };
   let stream;
   try {
@@ -575,6 +626,7 @@ async function openCamera(cam, mode) {
     if (e && e.name === "OverconstrainedError" && cam && cam.id) stream = await navigator.mediaDevices.getUserMedia({ video, audio: false }); // that camera is gone: the default one
     else throw e;
   }
+  if (c) (c.opened || (c.opened = new Set())).add(stream); // endCapture stops it whatever happens in between
   const track = stream.getVideoTracks()[0];
   try {
     const caps = track.getCapabilities ? track.getCapabilities() : null;
@@ -611,13 +663,13 @@ export async function startWebcam(room) {
   invalidate();
   let stream;
   try {
-    stream = await openCamera(cam, camMode(cam));
+    stream = await openCamera(cam, camMode(cam), c);
   } catch (e) {
+    if (!c.ended) toast(t("ui.toast.webcam_failed", { error: camError(e) }), "error", { err: true });
     endCapture(c);
-    toast(t("ui.toast.webcam_failed", { error: e.message || String(e) }), "error", { err: true });
     return null;
   }
-  if (!S.captures.includes(c)) {
+  if (c.ended) {
     stream.getTracks().forEach((tr) => tr.stop());
     return null;
   }
@@ -628,50 +680,75 @@ export async function startWebcam(room) {
     await startDest(c, room, c.staged);
     toast(t("ui.toast.live_in", { room: room.name }), "videocam");
   } catch (e) {
-    toast(t("ui.toast.webcam_failed", { error: e.message }), "error", { err: true });
+    if (!e.cancelled) toast(t("ui.toast.webcam_failed", { error: e.message || String(e) }), "error", { err: true });
     if (!c.dests.size) endCapture(c);
     return null;
   }
   return c;
 }
 
+/** What a failed camera open says to the user: the browser's own words, made readable for the cases a phone hits. */
+function camError(e) {
+  const n = e && e.name;
+  if (n === "NotAllowedError" || n === "SecurityError") return t("ui.webcam.err_denied");
+  if (n === "NotFoundError" || n === "OverconstrainedError") return t("ui.webcam.err_not_found");
+  if (n === "NotReadableError" || n === "AbortError") return t("ui.webcam.err_busy");
+  return (e && e.message) || String(e);
+}
+
 /** Stop the webcam wherever it is. */
 export function stopWebcam() {
-  const c = webcamCap();
-  if (c) endCapture(c);
+  for (const c of S.captures.filter((x) => x.kind === "webcam")) endCapture(c);
 }
 
 /** The camera or mode changed (the webcam menu / modal): a running webcam restarts on it, new share first, like a live source change. */
+//  Row 227: switches are serialized per capture and only the newest one runs (`camGen`): three quick taps on the camera menu used to run three
+//  overlapping swaps whose shares all went on air, one of which no destination map held any more, so Off could not stop it.
 export async function restartWebcam() {
   const c = webcamCap();
   if (!c || c.state !== "live" || !c.dests.size) return;
-  const cam = camChoice();
-  let stream;
-  try {
-    stream = await openCamera(cam, camMode(cam));
-  } catch (e) {
-    toast(t("ui.toast.webcam_failed", { error: e.message || String(e) }), "error", { err: true });
-    return;
-  }
-  if (!S.captures.includes(c)) {
-    stream.getTracks().forEach((tr) => tr.stop());
-    return;
-  }
-  const cfg = webcamCfg(cam);
-  await swapStream(c, stream, { fps: cfg.fps });
+  const gen = (c.camGen = (c.camGen || 0) + 1);
+  const stale = () => c.ended || c.camGen !== gen;
+  return serial(c, async () => {
+    if (stale()) return; // a newer switch (or Off) came while this one waited: it never opens a camera
+    const cam = camChoice();
+    c.switching = true;
+    let stream;
+    try {
+      try {
+        stream = await openCamera(cam, camMode(cam), c);
+      } catch (e) {
+        if (!stale()) toast(t("ui.toast.webcam_failed", { error: camError(e) }), "error", { err: true });
+        if (c.lostDuringSwitch || (c.video && c.video.readyState === "ended")) endCapture(c); // the old camera is gone too: nothing left to send
+        return;
+      }
+      if (stale()) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
+      const cfg = webcamCfg(cam);
+      await swapStream(c, stream, { fps: cfg.fps });
+    } finally {
+      c.switching = false;
+      c.lostDuringSwitch = false;
+    }
+    if (!c.ended && c.state === "live" && !c.dests.size) endCapture(c);
+  });
 }
 
 /** The webcam's codec changed (restarts the destination) or its bitrate (in place): apply the saved settings to a running webcam. */
 export async function applyWebcamSettings() {
   const c = webcamCap();
   if (!c || c.state !== "live") return;
-  const wc = S.settings.webcam;
-  for (const [roomId, d] of [...c.dests]) {
-    const room = S.rooms.find((r) => r.id === roomId);
-    if (!room) continue;
-    if (d.codec !== wc.codec) await editDest(c, room, { codec: wc.codec });
-    else if (d.kbps !== wc.kbps) await editDest(c, room, { kbps: wc.kbps });
-  }
+  return serial(c, async () => {
+    const wc = S.settings.webcam;
+    for (const [roomId, d] of [...c.dests]) {
+      const room = S.rooms.find((r) => r.id === roomId);
+      if (!room || c.ended) continue;
+      if (d.codec !== wc.codec) await editDest(c, room, { codec: wc.codec });
+      else if (d.kbps !== wc.kbps) await editDest(c, room, { kbps: wc.kbps });
+    }
+  });
 }
 
 /* ============================== audio-only share (task I10) ==============================

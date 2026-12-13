@@ -26,6 +26,31 @@ have nothing to mute, and the old dead button said "share again and tick the bro
 
 **Webcam on a phone without `MediaStreamTrackProcessor` (iPhone, row 218):** the Webcam button needs only WebCodecs encoding and a frame source (`capabilities().canShareStream`); frames then come from a hidden `<video>`. `features/website/phone.md` "Webcam from an iPhone".
 
+**Switch and Off (row 227, 2026-12-13).** User report: on an iPhone (Chrome, Firefox and Safari, all WebKit) the webcam went on streaming after Off, though the
+button showed it off, mostly after switching cameras. *Root cause* (`capture.js`, reproduced in headless Chromium by `dev/e2e/phone-webcam.mjs --switch-only`,
+12 of 50 checks failed before the fix): `restartWebcam` (the camera menu / modal) ran **overlapping** `swapStream`s; each `startDest` read the destination it
+replaces (`prev`) **before** its `await startShare(...)` and put its own share back **after** it, so of three quick switches the middle share was never retired and
+lived on outside `c.dests` (two webcams at the viewer, one left after Off). The same `startDest` also put a share that finished starting **after** Off back into a
+capture `endCapture` had already removed: the UI said off, the clone of the new camera kept encoding. The element frame source (iPhone) starts slower
+(`await video.play()`), which is why the window was mostly hit there. *Fix:* the capture is the single owner of its camera: `endCapture` sets `c.ended` and stops every
+stream the webcam opened (`c.opened`); `startDest` re-checks after its await and stops a share whose capture ended or whose destination was retired meanwhile
+(`cancelled`, no toast), and retires both the destination it was started for and the one in its place now; camera switches and settings restarts run one at a time
+per capture (`serial`) and only the newest switch opens a camera (`c.camGen`); while a switch is in flight the old track ending (a phone may end it when the next
+camera opens) or its share stopping does not end the webcam, the switch decides at its end; a live capture with no destination left is ended (it would hold the
+camera open). Core: `VideoSender` started-then-stopped starts nothing and its element start gives up when the track ended (Gecko's `play()` of a stopped track never
+settles: a share stuck in `client.shares` with its `<video>` left), `startShare` never announces a share `stopShare()` hit while starting or whose track ended,
+and drops a failed share with `#forgetShare` (`splice(indexOf(...))` with -1 removed the newest *running* share from the list). *Why serialize instead of
+"cancel the old one":* a WebCodecs share cannot be aborted mid-start, and a phone opening two cameras at once is what WebKit handles worst.
+**Webcam failures say why.** A tap on a Webcam button that cannot work (no WebCodecs, no frame source, no https, no camera found) shows the reason as a toast
+(`bar.js` `split` `main.blocked`, `capture.js` `camBlockReason`; the button keeps the disabled look via `aria-disabled`): a disabled button is silent on a phone, where
+no tooltip shows. Firefox for Android release builds have no WebCodecs at all (`features/website/phone.md`), the message names Chrome or Firefox Nightly. A failed
+`getUserMedia` names the case (denied, no camera, camera busy). **Codec fallback:** desktop Firefox 162 accepts H.264 in `isConfigSupported` but fails at the first
+`encode()` ("The given encoding is not supported.", no OpenH264 in a fresh profile) while AV1 encodes; a webcam share passes `fallbackCodecs` and `VideoSender`
+switches codec when the encoder fails before its first unit (receivers sniff the codec, the wire does not change). *Checked 2026-12-13:* `dev/webcam-switch.html`
+(the real site in an iframe, both engines, a core observer as the relay's view) 15/15 in headless Firefox 162 (element frame source, H.264 -> AV1 fallback,
+decoded by the observer) and 15/15 in Chromium. *Unproven:* a real iPhone, Firefox Nightly on Android (MediaCodec H.264 encode, `requestVideoFrameCallback` on a
+hidden 2 px `<video>`): reasoned from the desktop Gecko run, not tried on a device.
+
 **The webcam** (D7: *"A webcam is an ordinary `StreamKind::Video` stream whose label starts with `Webcam`"*, D10: *"the browser uses `getUserMedia`"*). `capture.js` has a third capture kind
 `webcam`: the label is exactly `Webcam` (`WEBCAM_LABEL`), `getUserMedia({ video, audio: false })` (a sender with a webcam and audio shares that audio as an audio-only share), encoder fixed
 to Performance with a keyframe every 2000 ms (`startShare({ gopMs: 2000, latencyMode: "realtime" })`, D8), one at a time like native (a click while it runs in another room **moves** it). The

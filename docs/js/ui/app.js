@@ -18,7 +18,7 @@ import {
 import {
   capById, capInRoom, capsInRoom, webcamInRoom, webcamCap, liveRoomIds, allDests, allocated, applyBandwidth, captureName, captureRes, sourceSize, stage, discard, goLive,
   stopDest, editDest, captureLevel, changeSource, setAudioMuted, startAudio, startWebcam, stopWebcam, cameras, camChoice, camModes, camMode, modeKey, camsRequested, camsListing,
-  refreshCameras, probeCamera, useCamera, useMode, useCodec, useKbps, WEBCAM_KBPS_MIN, WEBCAM_KBPS_MAX,
+  refreshCameras, probeCamera, isFirefoxAndroid, useCamera, useMode, useCodec, useKbps, WEBCAM_KBPS_MIN, WEBCAM_KBPS_MAX,
 } from "./capture.js";
 import { popOut, closePopout, popStage as popoutStage, closeStage, stageWindow } from "./popout.js";
 import { A } from "./actions.js";
@@ -302,7 +302,7 @@ function capsBanner() {
   if (caps.canWatch) return null;
   // Say what is missing (a blank or half-working page is worse): the three things canWatch needs.
   const list = [!caps.webTransport && "WebTransport", !caps.webCodecsDecode && "WebCodecs", !caps.secureContext && "https"].filter(Boolean).join(", ");
-  return banner("block", t("ui.err.browser_unsupported") + " " + t("ui.err.missing", { list }), null, { error: true });
+  return banner("block", t("ui.err.browser_unsupported") + " " + t("ui.err.missing", { list }) + (isFirefoxAndroid() && !caps.webCodecsDecode ? " " + t("ui.err.firefox_android") : ""), null, { error: true });
 }
 
 /** The stage region: the stage itself, or a note with "Bring it back" while it is open in its own window. */

@@ -124,7 +124,7 @@ Needs WebTransport with `serverCertificateHashes` (the relay's self-signed certi
 | browser | watch | share screen | share webcam |
 | --- | --- | --- | --- |
 | Chrome / Edge / Samsung Internet on Android | yes (Chrome for Android lists `serverCertificateHashes` from 157; older ones: no pinning, so only a relay with a CA certificate) | no (`getDisplayMedia` does not exist on Android) | yes (`getUserMedia` + WebCodecs encode + `MediaStreamTrackProcessor`) |
-| Firefox for Android | no (WebCodecs missing in 159 per caniuse) | no | no |
+| Firefox for Android | no in release builds: Gecko enables WebCodecs on Android only in Nightly (`dom.media.webcodecs.enabled` is `@IS_NIGHTLY_BUILD@` under `MOZ_WIDGET_ANDROID` in `modules/libpref/init/StaticPrefList.yaml`, mozilla-central as read 2026-12-13; MDN BCD `VideoEncoder`/`VideoDecoder` `firefox_android: false`), so `VideoEncoder`, `VideoDecoder` and `VideoFrame` do not exist; the page says so with a Firefox-for-Android hint (row 227) | no | no in release (a tap on the Webcam button says why); Nightly: reasoned to work through the element frame source, not tried on a device (`features/website/webcam-and-audio.md` "Switch and Off") |
 | Safari on iOS 26.4 or newer (and every iOS browser, they are WebKit) | yes (WebTransport + `serverCertificateHashes` from 26.4, WebCodecs from 26.0) | no (no `getDisplayMedia` on iPhone) | built, **not yet tried on a device** (row 218, see "Webcam from an iPhone"): frames are read through a hidden `<video>`, so the button is enabled |
 | iOS before 26.4 | no (no certificate pinning; WebCodecs partial) | no | no |
 

@@ -197,6 +197,7 @@ const share = await client.startShare({
                                 // (browsers refuse audio alone) and its video track stopped at once.
   displayMediaOptions,          // merged into the getDisplayMedia() argument
   gopMs, latencyMode, hardwareAcceleration,   // overrides
+  fallbackCodecs,               // codecs to switch to if the encoder fails before its first unit (the webcam passes h264, av1, h265: Firefox's H.264 passes isConfigSupported, then fails at encode)
 });
 share.stats(); share.muteAudio(true); share.setBitrate(kbps); share.requestKeyframe(); share.stop();
 share.stream  // the MediaStream, e.g. for a local <video> preview
@@ -217,7 +218,8 @@ Behaviour that matches the native sender:
   (native waits a full interval for the first one).
 * **Backpressure.** If the transport backs up, whole frames are dropped and a keyframe is forced (an encoded frame was lost);
   if the encoder backs up, input frames are dropped (nothing was encoded, so no keyframe is needed).
-* **A webcam** (task I10) is an ordinary video share: `startShare({ stream: <getUserMedia video-only stream>, label: "Webcam", gopMs: 2000, latencyMode: "realtime", audio: false })`.
+* **A webcam** (task I10) is an ordinary video share: `startShare({ stream: <getUserMedia video-only stream>, label: "Webcam", gopMs: 2000, latencyMode: "realtime", audio: false })`. A share `stopShare()` hit
+  while it was starting, or whose video track ended meanwhile, is never announced: `startShare` rejects instead (row 227).
   Anyone who sees a stream labelled `Webcam*` treats it as a webcam (`isWebcamLabel`, `WEBCAM_LABEL`, both exported); nothing else on the wire differs.
 * **An audio-only share** (`audioOnly: true`) announces one audio stream (label `o.label`, default `Audio`) and nothing else: `ShareHandle.audioOnly`, `videoStreamId: null`,
   `sender: null`; `stopShare`, stats, reconnect re-announce and `SubscriberCount` all handle the missing video half. Native senders can share the same way (I7), and the

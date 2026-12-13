@@ -144,13 +144,18 @@ export class VideoSender {
    * @param {(u:{ptsUs:number, keyframe:boolean, payload:Uint8Array})=>void} o.onUnit
    * @param {()=>boolean} o.isActive         false = nobody watches: don't encode (previews still sample frames)
    * @param {(frame:VideoFrame)=>void} [o.onCapturedFrame]  called for EVERY captured frame before it is encoded or dropped
+   * @param {string[]} [o.fallbackCodecs]  codecs to try, in order, when the encoder fails before it produced a single unit (Firefox: H.264 passes
+   *                                       `isConfigSupported` but fails at the first encode without its OpenH264 plugin). Receivers sniff the
+   *                                       codec from the bitstream, so nothing on the wire changes. Default: none.
+   * @param {(codec:string)=>void} [o.onCodecChange]
    */
   constructor({
     track, codec, fps, bitrateKbps, maxHeight = 0, onUnit, isActive = () => true, isBackedUp = () => false, onCapturedFrame = null, onError = () => {},
-    clock = new MediaClock(), gopMs = DEFAULT_GOP_MS, latencyMode = "realtime",
+    clock = new MediaClock(), gopMs = DEFAULT_GOP_MS, latencyMode = "realtime", fallbackCodecs = [], onCodecChange = () => {},
     hardwareAcceleration = "no-preference", maxEncodeQueue = 4, now = () => performance.now(),
   }) {
-    Object.assign(this, { track, codec, fps, bitrateKbps, maxHeight, onUnit, isActive, isBackedUp, onCapturedFrame, onError, clock, gopMs, latencyMode, hardwareAcceleration, maxEncodeQueue, now });
+    Object.assign(this, { track, codec, fps, bitrateKbps, maxHeight, onUnit, isActive, isBackedUp, onCapturedFrame, onError, clock, gopMs, latencyMode, hardwareAcceleration, maxEncodeQueue, now, onCodecChange });
+    this.fallbackCodecs = fallbackCodecs.filter((c) => c !== codec);
     this.encoder = null;
     this.reader = null;
     this.stopped = false;
@@ -170,7 +175,7 @@ export class VideoSender {
     this.lastCaptureTs = 0;
     this.stats = {
       captured: 0, encoded: 0, keepaliveKeyframes: 0, skippedIdle: 0, skippedRate: 0, droppedBackpressure: 0, keyframes: 0,
-      bytes: 0, keyframesWithoutParams: 0, reconfigures: 0, codecString: null, frameSource: "processor", av1TdAdded: 0, av1SeqHdrAdded: 0,
+      bytes: 0, keyframesWithoutParams: 0, reconfigures: 0, codecString: null, frameSource: "processor", av1TdAdded: 0, av1SeqHdrAdded: 0, codecFallbacks: [],
     };
     this.encTimes = [];
     this.byteTimes = [];
@@ -191,6 +196,7 @@ export class VideoSender {
     const s = this.track.getSettings();
     const { width, height } = fitSize(s.width || 1920, s.height || 1080, this.maxHeight);
     await this.#configure(width, height);
+    if (this.stopped) return this.stop(); // stopped while the encoder was being set up: start nothing (row 227)
     if (frameSource() === "processor") {
       const processor = new MediaStreamTrackProcessor({ track: this.track });
       this.reader = processor.readable.getReader();
@@ -198,7 +204,7 @@ export class VideoSender {
     } else {
       await this.#startElement();
     }
-    this.keepaliveTimer = setInterval(() => this.#keepalive(), 100);
+    if (!this.stopped) this.keepaliveTimer = setInterval(() => this.#keepalive(), 100);
   }
 
   // Frame source without MediaStreamTrackProcessor: a hidden muted playsinline <video> plays the track, requestVideoFrameCallback fires per new
@@ -221,11 +227,22 @@ export class VideoSender {
     };
     document.addEventListener("visibilitychange", this.onVisible);
     try {
-      await v.play();
+      // play() of a track that was stopped meanwhile never settles in Gecko (row 227: a share stuck "starting" forever, its element left in the
+      // page): give up as soon as the track ended or the sender was stopped. `stop()` fires no "ended" event, hence the poll.
+      let poll = null;
+      try {
+        await Promise.race([v.play(), new Promise((_, reject) => {
+          const look = () => (this.stopped || this.track.readyState === "ended" ? reject(new Error("the camera track ended before the share started")) : (poll = setTimeout(look, 200)));
+          look();
+        })]);
+      } finally {
+        clearTimeout(poll);
+      }
     } catch (e) {
       this.#stopElement();
       throw e;
     }
+    if (this.stopped) return this.#stopElement(); // stopped while play() was pending
     this.stats.frameSource = "element";
     this.#armElement();
   }
@@ -319,6 +336,7 @@ export class VideoSender {
       }
       if (chosen) break;
     }
+    if (this.stopped) return; // stopped during the probe: no new encoder (stop() already closed the old one)
     if (!chosen) throw new Error(`this browser cannot encode ${this.codec.toUpperCase()} at ${width}x${height}@${this.fps}`);
     if (this.encoder && this.encoder.state !== "closed") {
       try {
@@ -331,10 +349,23 @@ export class VideoSender {
     this.stats.codecString = chosen.codec;
     this.encoder = new VideoEncoder({
       output: (chunk, meta) => this.#onChunk(chunk, meta),
-      error: (e) => this.onError(e),
+      error: (e) => this.#onEncoderError(e),
     });
     this.encoder.configure(chosen);
     this.wantKeyframe = true;
+  }
+
+  // An encoder that fails before its first unit, with a fallback codec left: carry on with that codec (no viewer saw a byte of this one).
+  #onEncoderError(e) {
+    if (this.stopped) return;
+    if (this.stats.encoded > 0 || !this.fallbackCodecs.length) return this.onError(e);
+    const next = this.fallbackCodecs.shift();
+    this.stats.codecFallbacks.push(`${this.codec} -> ${next}: ${(e && e.message) || e}`);
+    this.codec = next;
+    // The failed encoder is closed, so frames are skipped until the new one is configured (#handleFrame checks its state).
+    this.#configure(this.width, this.height).then(() => {
+      if (!this.stopped) this.onCodecChange(next);
+    }, (e2) => this.#onEncoderError(e2));
   }
 
   #onChunk(chunk, meta) {

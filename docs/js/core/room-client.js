@@ -1212,6 +1212,7 @@ export class RoomClient extends EventTarget {
    * @param {string} [o.label="Screen"]               the stream label ("Webcam" makes it a webcam, by the label rule of `isWebcamLabel`)
    * @param {number} [o.gopMs]                        keyframe interval (default: the preset's)
    * @param {"quality"|"realtime"} [o.latencyMode]    encoder mode (default: the preset's)
+   * @param {string[]} [o.fallbackCodecs]             codecs to switch to when the encoder fails before its first unit (`VideoSender`)
    * @param {MediaStream} [o.stream]          use this stream instead of calling getDisplayMedia (tests, custom pickers)
    * @param {object} [o.displayMediaOptions]  merged into the getDisplayMedia() argument
    * @param {boolean} [o.previews=true]
@@ -1265,6 +1266,11 @@ export class RoomClient extends EventTarget {
     if (!audioOnly) share.sender = new VideoSender({
       track: videoTrack, codec, fps, bitrateKbps, maxHeight, clock,
       gopMs: o.gopMs ?? preset.gopMs, latencyMode: o.latencyMode ?? preset.latencyMode,
+      fallbackCodecs: o.fallbackCodecs ?? [],
+      onCodecChange: (c) => {
+        share.codec = c;
+        share.codecString = share.sender.stats.codecString;
+      },
       hardwareAcceleration: o.hardwareAcceleration ?? this.hardwareAcceleration,
       isActive: () => share.subscribers > 0,
       // a paced frame is on its way: drop INPUT frames meanwhile (nothing encoded, no reference chain broken) instead of
@@ -1289,11 +1295,18 @@ export class RoomClient extends EventTarget {
     try {
       if (share.sender) await share.sender.start();
     } catch (e) {
-      this.shares.splice(this.shares.indexOf(share), 1);
+      this.#forgetShare(share);
       if (ownsStream) stream.getTracks().forEach((t) => t.stop());
       throw e;
     }
     share.codecString = share.sender ? share.sender.stats.codecString : null;
+    if (videoTrack && videoTrack.readyState === "ended") {
+      // the source ended while the encoder started (a camera turned off meanwhile): nothing would ever be sent
+      this.#forgetShare(share);
+      share.sender.stop();
+      if (ownsStream) stream.getTracks().forEach((t) => t.stop());
+      throw new Error("the video source ended before the share started");
+    }
 
     if (audioTrack) {
       share.audioSender = new AudioSender({
@@ -1308,7 +1321,7 @@ export class RoomClient extends EventTarget {
       } catch (e) {
         if (audioOnly) {
           // an audio-only share with no working encoder has nothing left to send
-          this.shares.splice(this.shares.indexOf(share), 1);
+          this.#forgetShare(share);
           if (ownsStream) stream.getTracks().forEach((t) => t.stop());
           throw e;
         }
@@ -1319,6 +1332,13 @@ export class RoomClient extends EventTarget {
       }
     }
 
+    // stopShare() ran while the encoders were starting (a leave, or the app gave up on it): never announce it, it would be a stream nobody can stop.
+    if (share.ended) {
+      share.sender && share.sender.stop();
+      share.audioSender && share.audioSender.stop();
+      if (ownsStream) stream.getTracks().forEach((t) => t.stop());
+      throw new Error("the share was stopped while it was starting");
+    }
     (videoTrack || audioTrack).addEventListener("ended", () => {
       this.dispatchEvent(new CustomEvent("share", { detail: { state: "ended-by-browser", share } }));
       this.stopShare(share);
@@ -1350,6 +1370,13 @@ export class RoomClient extends EventTarget {
     for (const share of this.shares) {
       this.#startPreviewTimer(share);
     }
+  }
+
+  // Drop a share that never went on air from the list. Not `splice(indexOf)`: a share stopShare() already removed has index -1, and
+  // splice(-1, 1) would drop the LAST share instead, a running one the client could then never stop again (row 227).
+  #forgetShare(share) {
+    const i = this.shares.indexOf(share);
+    if (i >= 0) this.shares.splice(i, 1);
   }
 
   stopShare(share) {
