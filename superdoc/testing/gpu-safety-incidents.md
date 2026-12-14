@@ -62,3 +62,12 @@ through the encoder helper; viewer: 8 restarts 20 s apart, each building a fresh
 encoder) gave **no reproduction and no kernel line**; the decode bench (VA encode + decode of all three codecs, in and out
 of the helper), the hardware decode tests through the helper and the encoder helper / branch tests were also clean.
 The crash proofs are injected (`SSS_DEC_HELPER_FAULT`).
+
+**Remaining in-process VA users (row 231, same day).** Mesa aborts per amdgpu context, and a VCN per-ring reset errors
+only the hung job's context; each VA display is its own context, and the app's remaining one (`vapostproc`) submits only
+to the compute queue (Mesa source and an `LD_PRELOAD` CS logger, `client/scripts/amdgpu-cs-log.c`). The one in-process VCN
+user left, the start-up `vah264enc` probe, moved to a `--va-probe` child. Proof and source references:
+`features/stream/encoder-isolation.md` "In-process VA users". In the rig the logger's fault mode failed the helpers' VCN
+submissions with `-ETIME` (Mesa printed its real "guilty of a hard recovery" line and aborted each helper); both apps
+stayed up. A real VCN hang was not provoked on purpose (the escalation risk above); the kernel watch (`journalctl -k -f`,
+amdgpu/vcn/ring/gpu lines) stayed empty for all row-231 runs.

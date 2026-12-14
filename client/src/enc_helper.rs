@@ -407,6 +407,85 @@ pub fn spawn(
     Ok(guard)
 }
 
+/// The hidden switch that runs the start-up VA encoder probe (`capture::run_va_probe`) in a child (row 231).
+pub const PROBE_ARG: &str = "--va-probe";
+/// Exit codes of a [`PROBE_ARG`] child. Anything else (a signal, `/bin/false`'s 1) is not an answer.
+pub const PROBE_AVAILABLE: i32 = 10;
+pub const PROBE_UNAVAILABLE: i32 = 11;
+/// Longest a probe child may take (its pipeline waits at most 3 s for PAUSED, GStreamer start-up ~0.1-0.3 s).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs the VA encoder probe in a child process, like the encoders themselves (row 231). `Some(answer)` from
+/// a child that answered (or crashed or hung: VA unusable, so `Some(false)`); `None` when no child could run
+/// it (spawn failure, an exit code that is no answer): the caller then probes in this process, as before.
+///
+/// `Why:` the probe encodes one frame with `vah264enc`, i.e. submits work to the video engine (VCN) from the
+/// app's own GPU context. A VCN hang during that frame would make *that* context guilty and Mesa would
+/// `abort()` the app, the one in-process VCN user left after rows 228/229
+/// (`features/stream/encoder-isolation.md` "In-process VA users").
+pub fn probe_in_child() -> Option<bool> {
+    let exe = match std::env::var_os("SSS_ENC_HELPER_EXE") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::current_exe().ok()?,
+    };
+    probe_with(&exe)
+}
+
+fn probe_with(exe: &std::path::Path) -> Option<bool> {
+    let mut cmd = Command::new(exe);
+    cmd.arg(PROBE_ARG).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.env_remove("GST_DEBUG_FILE").env_remove("GST_TRACERS");
+    let started = std::time::Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("the VA probe process could not be started ({e}); probing in this process");
+            return None;
+        }
+    };
+    let pid = child.id();
+    let stderr = child.stderr.take();
+    let log = std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                tracing::info!("VA probe {pid}: {line}");
+            }
+        }
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < PROBE_TIMEOUT => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = log.join();
+    let ms = started.elapsed().as_millis();
+    match status {
+        None => {
+            tracing::warn!("the VA probe process hung for {ms} ms and was killed; using software encoder");
+            Some(false)
+        }
+        Some(s) if s.code() == Some(PROBE_AVAILABLE) => {
+            tracing::info!("VA probe process {pid}: the VA H.264 encoder works ({ms} ms)");
+            Some(true)
+        }
+        Some(s) if s.code() == Some(PROBE_UNAVAILABLE) => Some(false),
+        Some(s) if s.signal().is_some() => {
+            tracing::warn!("the VA probe process crashed ({}); using software encoder", describe_status(s));
+            Some(false)
+        }
+        Some(s) => {
+            tracing::warn!("the VA probe process gave no answer ({}); probing in this process", describe_status(s));
+            None
+        }
+    }
+}
+
 pub(crate) fn wait_for_exit(child: &Arc<Mutex<Option<Child>>>) -> Option<std::process::ExitStatus> {
     // Its stdout closed: it is exiting. Give it a moment, then make sure it is gone.
     for _ in 0..50 {
@@ -1036,5 +1115,14 @@ mod tests {
         assert_eq!(fault_after("vah264enc rate-control=vbr"), None);
         unsafe { std::env::remove_var("SSS_ENC_HELPER_FAULT") };
         assert_eq!(fault_after("vaav1enc"), None);
+    }
+
+    /// A probe child that gives no answer (spawn failure, an exit code that is not one of the two) leaves the
+    /// probe to the app process (row 231).
+    #[test]
+    fn a_probe_child_without_an_answer_is_no_answer() {
+        assert_eq!(probe_with(std::path::Path::new("/nonexistent/simple-screensharing")), None);
+        assert_eq!(probe_with(std::path::Path::new("/bin/false")), None);
+        assert_eq!(probe_with(std::path::Path::new("/bin/true")), None);
     }
 }

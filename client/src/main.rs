@@ -205,6 +205,11 @@ fn run() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some(simple_screensharing_client::enc_helper::HELPER_ARG) {
         std::process::exit(simple_screensharing_client::enc_helper::run_helper());
     }
+    // The start-up VA encoder probe (row 231): it encodes a frame, so it runs in a child too.
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some(simple_screensharing_client::enc_helper::PROBE_ARG) {
+        std::process::exit(simple_screensharing_client::capture::run_va_probe());
+    }
     // The VA decoder helper (row 229): one per watched stream's hardware decoder, for the same reason.
     #[cfg(target_os = "linux")]
     if args.first().map(String::as_str) == Some(simple_screensharing_client::decode::helper::HELPER_ARG) {
