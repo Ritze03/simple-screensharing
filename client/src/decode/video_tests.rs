@@ -480,3 +480,53 @@ fn deltas_of_the_other_bitstream_family_are_held_until_a_keyframe() {
     assert!(!shared.needs_keyframe());
     assert_eq!(worker.pushed(), 5);
 }
+
+/// Row 229: a VA decoder in its helper process aborts (`SSS_DEC_HELPER_FAULT`, the way Mesa's driver does after
+/// a VCN ring reset); the test process (the "app") lives on, the stream continues in software, the codec is
+/// remembered as crashed and a notice is queued. Hardware and the app binary are needed, and it sets a
+/// process-wide variable, so it is ignored; run it alone by name:
+/// `SSS_DEC_HELPER_EXE=<target>/release/simple-screensharing-client cargo test -p simple-screensharing-client --lib
+/// decode::video_tests::a_crashed_decoder_helper_falls_back_to_software -- --ignored --exact`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a VA decoder and the app binary (SSS_DEC_HELPER_EXE); sets SSS_DEC_HELPER_FAULT"]
+fn a_crashed_decoder_helper_falls_back_to_software() {
+    if std::env::var_os("SSS_DEC_HELPER_EXE").is_none() || !have("vah264dec") {
+        eprintln!("SKIP: no SSS_DEC_HELPER_EXE or no vah264dec");
+        return;
+    }
+    // SAFETY: this test runs alone (ignored, run by name).
+    unsafe { std::env::set_var("SSS_DEC_HELPER_FAULT", "h264:10") };
+    let Some(aus) = clip(VideoCodec::H264, 150, 15) else { return };
+    let mut dec = StreamDecoder::new(STREAM).unwrap();
+    let source = dec.frames();
+    for au in &aus[..60] {
+        dec.feed(&media(au));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        wait_for(5, || dec.decoder_name().as_deref() == Some("avdec_h264")),
+        "no software fallback after the helper aborted: {:?}",
+        dec.stats().info
+    );
+    assert!(super::video::decoder_crashed(VideoCodec::H264), "the crash must be remembered for the session");
+    assert!(
+        super::take_decoder_notices().contains(&super::DecoderNotice::CrashFallback { codec: VideoCodec::H264 }),
+        "the UI must be told"
+    );
+    let before = source.frames_decoded();
+    for au in &aus[60..] {
+        dec.feed(&media(au));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wait_for(10, || source.frames_decoded() >= before + 60), "software decoding did not continue: {} -> {}", before, source.frames_decoded());
+    assert!(!dec.stats().info.hardware);
+    // A new decoder of the same codec goes to software at once.
+    let mut second = StreamDecoder::new(STREAM).unwrap();
+    for au in &aus[..30] {
+        second.feed(&media(au));
+    }
+    assert!(wait_for(10, || second.frames().frames_decoded() >= 20));
+    assert_eq!(second.decoder_name().as_deref(), Some("avdec_h264"));
+    unsafe { std::env::remove_var("SSS_DEC_HELPER_FAULT") };
+}

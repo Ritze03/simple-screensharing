@@ -205,6 +205,11 @@ fn run() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some(simple_screensharing_client::enc_helper::HELPER_ARG) {
         std::process::exit(simple_screensharing_client::enc_helper::run_helper());
     }
+    // The VA decoder helper (row 229): one per watched stream's hardware decoder, for the same reason.
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some(simple_screensharing_client::decode::helper::HELPER_ARG) {
+        std::process::exit(simple_screensharing_client::decode::helper::run_helper());
+    }
     #[cfg(windows)]
     use_bundled_gstreamer();
     let mode = match parse_args(std::env::args().skip(1)) {

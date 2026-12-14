@@ -77,6 +77,12 @@ the viewer is the only one (a valve pause/resume), and one IDR goes to everybody
   count) and silence of every watched stream, not just one. A decoder that stays stuck after L2 does *not*
   escalate to a reconnect (a deliberate deviation from "L2 failed 10 s -> L3": reconnecting cannot fix a local
   decoder and would interrupt the user's own shares); it repeats L1/L2 at the 10 s cap.
+- **L3 is logged once per episode** (row 229): `recovery::tick` returns `Reconnect` on every 100 ms tick while the
+  silence lasts, and the driver only reconnects when *every* watched stream of the room is silent, so a per-tick
+  warning became ~550 identical lines in one user's log while another stream kept the room alive.
+  `StreamDecoder::note_l3` now warns once when the episode starts (`recovery L3, nothing received for 8 s on a flowing
+  stream (the room reconnects unless another watched stream still delivers)`) and logs one info line when it ends
+  (`recovery L3 episode over after X s (N recovery ticks saw the stream silent)`).
 - **Idle sharers**: the 8 s silence rule assumes a sharer sends >= 2 fps (Linux capture `keepalive-time`,
   browser keepalive, the stalled 2 fps resend). A Windows `d3d11screencapturesrc` share of a static desktop
   is the one case that was not verified to heartbeat.

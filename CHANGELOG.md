@@ -12,6 +12,9 @@ All notable user-facing changes, newest first. Categories:
 ### Fixed
 - **Graphics driver crash**: when the graphics driver's video encoder crashes, the app keeps
   running and your stream goes on in H.264. A short message tells you.
+- **Graphics driver crash while watching**: when the graphics driver's video decoder crashes, the
+  app keeps running and the stream you watch goes on. A short message tells you.
+- **Shorter log**: a stream that stops sending no longer fills the log with the same warning.
 
 ## 2026-12-13
 

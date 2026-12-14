@@ -8133,6 +8133,15 @@ pub mod branch {
             }
         }
 
+        /// Whether this branch's encoder helper could not start at all (`enc_helper::HelperGuard::unusable`).
+        pub fn encoder_helper_unusable(&self) -> bool {
+            match &self.encoder {
+                BranchEncoder::Element(_) => false,
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => h.unusable(),
+            }
+        }
+
         /// The encoder helper's process id, if this branch's encoder runs in one.
         pub fn encoder_pid(&self) -> Option<u32> {
             match &self.encoder {
@@ -9003,6 +9012,11 @@ pub mod branch {
                 // An encoder process that crashed (row 228) retries on the session's fallback (VA H.264 for
                 // H.265/AV1), anything else on software as before.
                 let retry = match branch.encoder_crash() {
+                    // The helper process could not start at all (row 229): the same encoder in this process.
+                    None if branch.encoder_helper_unusable() => {
+                        tracing::warn!("encode branch {id:?}: the encoder helper could not start ({e:#}); retrying {:?} via {:?} in this process", settings.codec, settings.backend);
+                        settings
+                    }
                     Some(crash) => {
                         let crashed = branch.codec();
                         note_encoder_crash(crashed);
