@@ -51,3 +51,14 @@ watchdog. The setup was an AV1 screen share 1080p60 at 200 kbps plus an AV1 fake
 stop/start cycles and 16 live 30/60 fps swaps (two AV1 encoders at once during each swap), 20 s apart, gave **no
 reproduction and no kernel line**. The proofs therefore use injected aborts (`kill -ABRT`, `SSS_ENC_HELPER_FAULT`). The
 VA round-trip harness, the branch tests and the rig runs on the new build also left no kernel line.
+
+**Decoders too (row 229, same day).** A second user (Navi31, Mesa 26.2.8, a build from before row 228) reported repeated
+`ring vcn_unified_0 timeout, signaled seq=X, emitted seq=X+2` -> `Ring vcn_unified_0 reset succeeded` lines within ~30 s,
+and the app dumping core 2 s after the last one; on another day two such timeouts did not crash the app. So a ring reset
+does not always abort our process: only the context that ran the hung job is guilty, and it can be a decoder's as well as
+an encoder's (no stack trace says which it was there). The VA decoders now run in a helper too
+(`features/video/decoder-isolation.md`). A natural attempt in the rig on the new build (sharer: AV1 1080p240 at 20 Mbit/s
+through the encoder helper; viewer: 8 restarts 20 s apart, each building a fresh `vaav1dec` helper next to the running
+encoder) gave **no reproduction and no kernel line**; the decode bench (VA encode + decode of all three codecs, in and out
+of the helper), the hardware decode tests through the helper and the encoder helper / branch tests were also clean.
+The crash proofs are injected (`SSS_DEC_HELPER_FAULT`).

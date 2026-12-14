@@ -310,11 +310,27 @@ fn chain(codec: VideoCodec) -> Chain {
     }
 }
 
+/// Where a pipeline runs.
+enum Runner {
+    /// In this process.
+    Local { pipeline: Pipeline, appsrc: AppSrc, bus: Bus },
+    /// A VA decoder in a helper process (row 229, `decode/helper.rs`): a driver `abort()` kills only it.
+    #[cfg(target_os = "linux")]
+    Helper(super::helper::DecodeHelper),
+}
+
+/// Why a pipeline failed, from its bus or its helper process.
+pub(super) struct Failure {
+    pub text: String,
+    /// The helper process was killed by a signal (a driver abort): remembered for the session.
+    pub crashed: bool,
+    /// The helper process could not start at all: the same decoder is rebuilt in this process.
+    pub unusable: bool,
+}
+
 /// A built, running pipeline for one codec on one backend.
 struct Active {
-    pipeline: Pipeline,
-    appsrc: AppSrc,
-    bus: Bus,
+    runner: Runner,
     codec: VideoCodec,
     backend: Backend,
     decoder_name: &'static str,
@@ -332,16 +348,22 @@ struct Active {
 impl Active {
     /// Access units sitting in `appsrc`'s queue, not yet pushed downstream.
     fn queued(&self) -> u64 {
-        // The typed getter is behind gstreamer-app's `v1_20` feature; the
-        // property itself exists on every GStreamer >= 1.20.
-        if self.appsrc.has_property("current-level-buffers") {
-            self.appsrc.property::<u64>("current-level-buffers")
-        } else {
-            0
+        match &self.runner {
+            // The typed getter is behind gstreamer-app's `v1_20` feature; the
+            // property itself exists on every GStreamer >= 1.20.
+            Runner::Local { appsrc, .. } if appsrc.has_property("current-level-buffers") => appsrc.property::<u64>("current-level-buffers"),
+            Runner::Local { .. } => 0,
+            #[cfg(target_os = "linux")]
+            Runner::Helper(h) => h.queued(),
         }
     }
 
     fn push(&self, pts_us: u64, keyframe: bool, data: Vec<u8>) {
+        let appsrc = match &self.runner {
+            Runner::Local { appsrc, .. } => appsrc,
+            #[cfg(target_os = "linux")]
+            Runner::Helper(h) => return h.push(pts_us, keyframe, data),
+        };
         let mut buffer = Buffer::from_slice(data);
         if let Some(b) = buffer.get_mut() {
             b.set_pts(ClockTime::from_useconds(pts_us));
@@ -351,8 +373,40 @@ impl Active {
         }
         // A push failure (flushing during teardown, a decoder choking on a
         // corrupt access unit) is the "glitch and continue" case.
-        if let Err(e) = self.appsrc.push_buffer(buffer) {
+        if let Err(e) = appsrc.push_buffer(buffer) {
             tracing::debug!("appsrc rejected an access unit: {e:?}");
+        }
+    }
+
+    /// A pipeline error (bus `Error`) or the helper's death, if one happened.
+    fn failure(&self) -> Option<Failure> {
+        match &self.runner {
+            Runner::Local { bus, .. } => {
+                let mut failure: Option<Failure> = None;
+                while let Some(msg) = bus.pop() {
+                    match msg.view() {
+                        MessageView::Error(e) => {
+                            let text = format!("{} ({:?})", e.error(), e.debug());
+                            // `text` (with the debug string) can carry paths: it feeds the failure, the log gets the message only.
+                            tracing::warn!("decode pipeline error from {:?}: {}", e.src().map(|s| s.path_string()), e.error());
+                            failure.get_or_insert(Failure { text, crashed: false, unusable: false });
+                        }
+                        MessageView::Warning(w) => {
+                            tracing::warn!("decode pipeline warning from {:?}: {}", w.src().map(|s| s.path_string()), w.error());
+                        }
+                        _ => {}
+                    }
+                }
+                failure
+            }
+            #[cfg(target_os = "linux")]
+            Runner::Helper(h) => h.failure(),
+        }
+    }
+
+    fn end_of_stream(&self) {
+        if let Runner::Local { appsrc, .. } = &self.runner {
+            let _ = appsrc.end_of_stream();
         }
     }
 }
@@ -366,7 +420,94 @@ impl Drop for Active {
             self.decoder_name,
             if self.backend == Backend::Hardware { "hardware" } else { "software" }
         );
-        let _ = self.pipeline.set_state(State::Null);
+        if let Runner::Local { pipeline, .. } = &self.runner {
+            let _ = pipeline.set_state(State::Null);
+        }
+        // A helper is stopped by its own drop.
+    }
+}
+
+/// VA decoders whose helper process *crashed* (died of a signal) this session, one bit per codec (row 229).
+/// Every later pipeline of that codec, on any stream, uses software. `Why session-only:` the same reasoning as
+/// the encoders' `capture::VA_CRASHED_CODECS` (a hang depends on driver, kernel and load; a saved flag would
+/// outlive a driver fix).
+static VA_DECODER_CRASHED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn codec_bit(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::H265 => 2,
+        VideoCodec::Av1 => 4,
+    }
+}
+
+/// Records a crashed VA decoder; `true` if it is the first crash of that codec this session.
+pub(super) fn note_decoder_crash(codec: VideoCodec) -> bool {
+    VA_DECODER_CRASHED.fetch_or(codec_bit(codec), std::sync::atomic::Ordering::Relaxed) & codec_bit(codec) == 0
+}
+
+/// Whether the VA decoder for `codec` crashed this session.
+pub(super) fn decoder_crashed(codec: VideoCodec) -> bool {
+    VA_DECODER_CRASHED.load(std::sync::atomic::Ordering::Relaxed) & codec_bit(codec) != 0
+}
+
+/// Fault injection for tests (`SSS_DEC_HELPER_FAULT=<h264|h265|av1|any>:<frames>`): the *hardware* decoder of
+/// that codec calls `abort()` after that many decoded frames, the way Mesa's VA driver does after a VCN ring
+/// reset. In a helper that kills the helper; with the helper off (`SSS_DEC_HELPER=0`) it kills the app, which
+/// is the behaviour before row 229.
+pub(super) fn fault_after(codec: VideoCodec) -> Option<u64> {
+    let spec = std::env::var("SSS_DEC_HELPER_FAULT").ok()?;
+    let (which, frames) = spec.split_once(':')?;
+    let hit = match which {
+        "any" => true,
+        "h264" => codec == VideoCodec::H264,
+        "h265" => codec == VideoCodec::H265,
+        "av1" => codec == VideoCodec::Av1,
+        _ => false,
+    };
+    hit.then(|| frames.parse().ok()).flatten()
+}
+
+/// Caches the `VideoInfo` of the decoder's output caps (re-parsed only when the caps change).
+#[derive(Default)]
+pub(super) struct OutputInfo {
+    cached: Option<(Caps, VideoInfo)>,
+}
+
+impl OutputInfo {
+    pub(super) fn get(&mut self, codec: VideoCodec, caps: &gstreamer::CapsRef) -> Option<&VideoInfo> {
+        if !self.cached.as_ref().is_some_and(|(c, _)| c.as_ref() == caps) {
+            match VideoInfo::from_caps(caps) {
+                Ok(info) => {
+                    tracing::info!("{} decoder output is {}x{} {:?}", codec.name(), info.width(), info.height(), info.format());
+                    self.cached = Some((caps.to_owned(), info));
+                }
+                Err(e) => {
+                    tracing::warn!("decoded sample had unusable caps {caps}: {e}");
+                    return None;
+                }
+            }
+        }
+        self.cached.as_ref().map(|(_, info)| info)
+    }
+}
+
+/// Publishes one decoded NV12 buffer (from an in-process appsink or a decoder helper) into `shared`.
+pub(super) fn publish_decoded(shared: &Shared, codec: VideoCodec, info: &VideoInfo, buffer: Buffer) {
+    let pts_us = buffer.pts().map(|p| p.useconds());
+    if let Some(pts) = pts_us {
+        shared.note_decoded(pts);
+    }
+    let mapped = match VideoFrame::from_buffer_readable(buffer, info) {
+        Ok(f) => f,
+        Err(_) => {
+            tracing::warn!("failed to map decoded video buffer readable; dropping frame");
+            return;
+        }
+    };
+    match DecodedFrame::new(mapped, info, pts_us, shared.next_seq(), codec, shared.display_hint()) {
+        Ok(frame) => shared.publish(frame),
+        Err(why) => tracing::warn!("dropping decoded frame: {why}"),
     }
 }
 
@@ -378,6 +519,39 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
         Backend::Hardware => spec.hw_decoder,
         Backend::Software => spec.sw_decoder,
     };
+
+    // A VA decoder runs in a helper process (row 229) unless that is switched off or cannot start; then it
+    // runs here, as before.
+    #[cfg(target_os = "linux")]
+    if backend == Backend::Hardware && super::helper::enabled() {
+        if ElementFactory::find(decoder_name).is_none() {
+            return Err(anyhow!("GStreamer element `{decoder_name}` is unavailable"));
+        }
+        let config = super::helper::Config {
+            codec: codec.name().to_string(),
+            appsrc_caps: spec.appsrc_caps.to_string(),
+            parse: spec.parse.to_string(),
+            decoder: decoder_name.to_string(),
+            stream: shared.timing_stream(),
+            fault_after: None, // filled by `spawn`
+        };
+        let decoded_at_build = shared.decoded_total();
+        match super::helper::DecodeHelper::spawn(config, codec, shared.clone()) {
+            Ok(helper) => {
+                return Ok(Active {
+                    runner: Runner::Helper(helper),
+                    codec,
+                    backend,
+                    decoder_name,
+                    built_at: Instant::now(),
+                    decoded_at_build,
+                    replay: Some(Vec::new()),
+                    stream: shared.timing_stream(),
+                });
+            }
+            Err(e) => tracing::warn!("{} decoder helper could not start, decoding in the app process: {e:#}", codec.name()),
+        }
+    }
 
     let make = |factory: &str| -> Result<Element> {
         ElementFactory::make(factory)
@@ -443,7 +617,11 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
     });
 
     let cb_shared = shared.clone();
-    let mut cached: Option<(Caps, VideoInfo)> = None;
+    let mut output = OutputInfo::default();
+    // Fault injection on the in-process hardware decoder (`SSS_DEC_HELPER_FAULT` with `SSS_DEC_HELPER=0`):
+    // aborts the app, as a driver abort here would.
+    let fault = (backend == Backend::Hardware).then(|| fault_after(codec)).flatten();
+    let mut frames = 0u64;
     appsink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -451,33 +629,14 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
                 let (Some(buffer), Some(caps)) = (sample.buffer_owned(), sample.caps()) else {
                     return Ok(gstreamer::FlowSuccess::Ok);
                 };
-                if !cached.as_ref().is_some_and(|(c, _)| c.as_ref() == caps) {
-                    match VideoInfo::from_caps(caps) {
-                        Ok(info) => {
-                            tracing::info!("{} decoder output is {}x{} {:?}", codec.name(), info.width(), info.height(), info.format());
-                            cached = Some((caps.to_owned(), info));
-                        }
-                        Err(e) => {
-                            tracing::warn!("decoded sample had unusable caps {caps}: {e}");
-                            return Ok(gstreamer::FlowSuccess::Ok);
-                        }
-                    }
-                }
-                let info = &cached.as_ref().expect("just filled").1;
-                let pts_us = buffer.pts().map(|p| p.useconds());
-                if let Some(pts) = pts_us {
-                    cb_shared.note_decoded(pts);
-                }
-                let mapped = match VideoFrame::from_buffer_readable(buffer, info) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        tracing::warn!("failed to map decoded video buffer readable; dropping frame");
-                        return Ok(gstreamer::FlowSuccess::Ok);
-                    }
+                let Some(info) = output.get(codec, caps) else {
+                    return Ok(gstreamer::FlowSuccess::Ok);
                 };
-                match DecodedFrame::new(mapped, info, pts_us, cb_shared.next_seq(), codec, cb_shared.display_hint()) {
-                    Ok(frame) => cb_shared.publish(frame),
-                    Err(why) => tracing::warn!("dropping decoded frame: {why}"),
+                publish_decoded(&cb_shared, codec, info, buffer);
+                frames += 1;
+                if fault.is_some_and(|n| frames >= n) {
+                    tracing::error!("SSS_DEC_HELPER_FAULT: aborting the app after {frames} decoded frames (test fault injection, decoder in process)");
+                    std::process::abort();
                 }
                 Ok(gstreamer::FlowSuccess::Ok)
             })
@@ -492,9 +651,7 @@ fn build(codec: VideoCodec, backend: Backend, shared: &Arc<Shared>) -> Result<Ac
 
     let stream = shared.timing_stream();
     Ok(Active {
-        pipeline,
-        appsrc,
-        bus,
+        runner: Runner::Local { pipeline, appsrc, bus },
         codec,
         backend,
         decoder_name,
@@ -588,7 +745,7 @@ impl Worker {
     fn start(&mut self, codec: VideoCodec) {
         self.active = None; // tears the old pipeline down
         self.last_codec = Some(codec);
-        if !self.hw_failed.contains(&codec) {
+        if !self.hw_failed.contains(&codec) && !decoder_crashed(codec) {
             match build(codec, Backend::Hardware, &self.shared) {
                 Ok(active) => return self.adopt(active),
                 Err(e) => {
@@ -638,16 +795,26 @@ impl Worker {
     /// frame the access units pushed so far are replayed into the new
     /// pipeline; otherwise decoding resumes at the next keyframe.
     pub(super) fn fall_back_to_software(&mut self, why: &str) {
+        self.rebuild(why, true);
+    }
+
+    /// Replaces a failed hardware pipeline: with software (`software`), or with the same hardware decoder again
+    /// (its helper could not start; `start` now builds it in process). Replays like [`Self::fall_back_to_software`].
+    fn rebuild(&mut self, why: &str, software: bool) {
         let Some(mut old) = self.active.take() else { return };
         if old.backend != Backend::Hardware {
             self.active = Some(old);
             return;
         }
-        tracing::warn!("{} hardware decoder {} failed ({why}); falling back to software", old.codec.name(), old.decoder_name);
+        if software {
+            tracing::warn!("{} hardware decoder {} failed ({why}); falling back to software", old.codec.name(), old.decoder_name);
+        }
         let codec = old.codec;
         let replay = old.replay.take();
         drop(old);
-        self.hw_failed.insert(codec);
+        if software {
+            self.hw_failed.insert(codec);
+        }
         self.start(codec);
         match (replay, &self.active) {
             (Some(aus), Some(active)) => {
@@ -660,26 +827,31 @@ impl Worker {
     }
 
     fn poll_bus(&mut self) {
-        let mut failure: Option<String> = None;
-        if let Some(active) = &self.active {
-            while let Some(msg) = active.bus.pop() {
-                match msg.view() {
-                    MessageView::Error(e) => {
-                        let text = format!("{} ({:?})", e.error(), e.debug());
-                        // `text` (with the debug string) can carry paths: it feeds the failure, the log gets the message only.
-                        tracing::warn!("decode pipeline error from {:?}: {}", e.src().map(|s| s.path_string()), e.error());
-                        failure.get_or_insert(text);
-                    }
-                    MessageView::Warning(w) => {
-                        tracing::warn!("decode pipeline warning from {:?}: {}", w.src().map(|s| s.path_string()), w.error());
-                    }
-                    _ => {}
-                }
+        let Some(failure) = self.active.as_ref().and_then(Active::failure) else { return };
+        if failure.crashed
+            && let Some(active) = &self.active
+        {
+            // A driver abort (row 229): this codec decodes in software for the rest of the session, on every
+            // stream, and the user hears about it once.
+            let codec = active.codec;
+            tracing::error!(
+                "stream {}: the {} hardware decoder crashed ({}); this stream goes on with software decoding",
+                active.stream,
+                codec.name(),
+                failure.text
+            );
+            if note_decoder_crash(codec) {
+                super::push_decoder_notice(super::DecoderNotice::CrashFallback { codec });
             }
         }
-        if let Some(text) = failure {
-            self.fall_back_to_software(&text);
+        if failure.unusable {
+            tracing::warn!(
+                "the decoder helper could not start ({}); VA decoders run in the app process for the rest of this session",
+                failure.text
+            );
+            return self.rebuild(&failure.text, false);
         }
+        self.fall_back_to_software(&failure.text);
     }
 
     /// Probation bookkeeping for a HW decoder: close it once the first frame
@@ -834,7 +1006,7 @@ pub(super) fn run(rx: std_mpsc::Receiver<PipelineMsg>, shared: Arc<Shared>, allo
         }
     }
     if let Some(active) = &worker.active {
-        let _ = active.appsrc.end_of_stream();
+        active.end_of_stream();
     }
     Ok(())
 }

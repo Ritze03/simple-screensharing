@@ -36,8 +36,13 @@ helper:     appsrc ! vapostproc ! VAMemory NV12 ! va*enc ! <output caps> ! appsi
 - **Force-keyframe events** on `helper_out` are caught and forwarded, and bitrate changes too
   (`EncodeBranch::set_bitrate_kbps` → `HelperGuard::set_bitrate_kbps`).
 - **The encoder element is picked from the sink template** (`dmabuf_nv12_format`: the first `NV12:<modifier>` of its
-  `memory:DMABuf` caps). If an encoder takes no DMA-BUF NV12, or the helper cannot start, the branch is built in process
-  as before (warn log).
+  `memory:DMABuf` caps). If an encoder takes no DMA-BUF NV12, or the helper cannot be spawned, the branch is built in
+  process as before (warn log).
+- **Ready handshake (row 229):** the helper writes an `R` record once GStreamer is up and its configuration is read. A
+  helper that ends *before* it, not by a signal, cannot start at all (`HelperGuard::unusable`): `HELPER_UNUSABLE` turns
+  `enabled()` off for the session and the first-keyframe retry (`add_branch_live_waiting`) rebuilds the *same* VA encoder
+  in process. `Why:` tested with `SSS_ENC_HELPER_EXE=/bin/false`, such a helper failed the branch like a broken encoder and
+  the share went to software x264 at 1080p240.
 - `SSS_ENC_HELPER=0` turns the helper off. Unit tests have it off unless `SSS_ENC_HELPER_EXE` names the app binary,
   because the test harness binary has no `--encode-helper`.
 
@@ -80,8 +85,7 @@ with the ordinary failure ladder (seen in the rig). Only the reader thread repor
 
 ## Not covered
 
-- **Decoders stay in process.** A guilty context in `vah264dec` / `vaav1dec` could still abort the app (unproven:
-  not seen and not reproduced).
+- ~~Decoders stay in process.~~ Since row 229 they run in their own helper: `features/video/decoder-isolation.md`.
 - The natural VCN hang did not reproduce in the rig (28 AV1 encoder constructions on the old build, including 16 with
   two AV1 encoders running at once, no kernel line). So "a second encoder starting triggers it" is unproven, and
   construction is not serialized.
@@ -100,6 +104,12 @@ with the ordinary failure ladder (seen in the rig). Only the reader thread repor
   live. A new share in the same session starts directly on the remembered fallback.
 - Before the fix (old build): `kill -ABRT <app pid>` killed the app with a core (`coredumpctl`: SIGABRT, `present`).
   `tgkill` on the cs0 thread did nothing (the signal is blocked).
+
+- **Spawn failure (row 229, rig):** `SSS_ENC_HELPER_EXE=/nonexistent/...` logs `the encoder helper could not be set up
+  (starting the encoder helper process: No such file or directory (os error 2)); encoding in this process` and the
+  branch's first keyframe arrives from the in-process `vah264enc`. `SSS_ENC_HELPER_EXE=/bin/false` (spawns, exits 1 before
+  ready): `encoder helper <pid> could not start; encoders run in the app process for the rest of this session`, then
+  the same branch rebuilt via the in-process VA encoder (first keyframe 3 ms later).
 
 Test hooks: `SSS_ENC_HELPER=0`, `SSS_ENC_HELPER_EXE=<path>`, `SSS_ENC_HELPER_FAULT=<av1|h265|h264|any>:<N>`
 (`client/scripts/README.md`).

@@ -27,6 +27,8 @@ HW: appsrc ! {h264,h265,av1}parse ! va{h264,h265,av1}dec ! video/x-raw,format=NV
 SW: appsrc ! {h264,h265,av1}parse ! {avdec_h264,avdec_h265,av1dec} ! videoconvert ! video/x-raw,format=NV12 ! appsink(sync=false)
 ```
 
+- **Hardware decoders run in a helper process** on Linux (row 229, `decode/helper.rs`): a driver abort kills only the
+  helper, and the stream continues in software. Transport, costs and fallbacks: `decoder-isolation.md`.
 - **Software fallback** (dav1d is not installed, hence `av1dec`) kicks in on element
   build/link failure, a bus error, or no decoded frame within 2 s of the first push
   (`HW_PROBATION`). It **replays the pushed access units** into the new pipeline so the stream

@@ -1488,6 +1488,18 @@ impl App {
                 }
             }
         }
+        // A hardware decoder crashed and that codec now decodes in software (row 229): say so.
+        for notice in simple_screensharing_client::decode::take_decoder_notices() {
+            match notice {
+                simple_screensharing_client::decode::DecoderNotice::CrashFallback { codec } => {
+                    self.now = ctx.input(|i| i.time);
+                    self.toast(
+                        tr_with("ui.toast.decoder_crashed", "The graphics driver's %{codec} decoder crashed. Streams go on with software decoding.", &[("codec", codec.name())]),
+                        "warning",
+                    );
+                }
+            }
+        }
         self.state.poll_audio_sources();
         self.state.poll_webcams();
         // Rate-limited + hysteresis-filtered internally; cheap most frames.

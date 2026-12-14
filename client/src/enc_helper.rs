@@ -64,6 +64,15 @@ const TAG_EOS: u8 = b'E';
 const OUT_CAPS: u8 = b'C';
 const OUT_SAMPLE: u8 = b'S';
 const OUT_EOS: u8 = b'E';
+/// The helper runs (GStreamer is up, the configuration was read): a death before it means the helper itself cannot
+/// start, not that the encoder failed.
+const OUT_READY: u8 = b'R';
+
+/// Set for the rest of the session once a helper could not start (it ended before it was ready, not by a signal):
+/// [`enabled`] is then `false` and encoders run in the app process, as before row 228. `Why:` without it a broken
+/// helper binary moved every share to software x264 through the ordinary failure ladder (tested with
+/// `SSS_ENC_HELPER_EXE=/bin/false`, row 229).
+static HELPER_UNUSABLE: AtomicBool = AtomicBool::new(false);
 
 const NONE_TS: u64 = u64::MAX;
 
@@ -73,6 +82,9 @@ const NONE_TS: u64 = u64::MAX;
 /// the app binary.
 pub fn enabled() -> bool {
     if cfg!(test) && std::env::var_os("SSS_ENC_HELPER_EXE").is_none() {
+        return false;
+    }
+    if HELPER_UNUSABLE.load(Ordering::Relaxed) {
         return false;
     }
     std::env::var("SSS_ENC_HELPER").map(|v| v != "0").unwrap_or(true)
@@ -137,6 +149,10 @@ struct Shared {
     /// the reason. An ordinary error exit (the encoder refused a frame) leaves it `None`, so the
     /// pump's usual failure ladder handles that one.
     crash: Mutex<Option<String>>,
+    /// The helper said it runs ([`OUT_READY`]).
+    ready: AtomicBool,
+    /// It ended before that, not by a signal: the helper cannot start (see [`HELPER_UNUSABLE`]).
+    unusable: AtomicBool,
     /// Frames sent and not yet answered, by PTS (see [`MAX_IN_FLIGHT`]).
     in_flight: Mutex<VecDeque<(u64, gst::Buffer)>>,
     last_caps: Mutex<Option<gst::Caps>>,
@@ -187,6 +203,12 @@ impl HelperGuard {
     /// pump reads to move the destination to H.264 at once.
     pub fn crash(&self) -> Option<String> {
         self.shared.crash.lock().unwrap().clone()
+    }
+
+    /// Whether the helper could not start at all (it ended before it was ready, not by a signal). From then on
+    /// [`enabled`] is `false`; the caller retries the same encoder in process.
+    pub fn unusable(&self) -> bool {
+        self.shared.unusable.load(Ordering::Relaxed)
     }
 }
 
@@ -248,6 +270,8 @@ pub fn spawn(
         stopping: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         crash: Mutex::new(None),
+        ready: AtomicBool::new(false),
+        unusable: AtomicBool::new(false),
         in_flight: Mutex::new(VecDeque::new()),
         last_caps: Mutex::new(None),
         bitrate: AtomicU32::new(initial_bitrate_kbps),
@@ -365,6 +389,10 @@ pub fn spawn(
             }
             if status.is_some_and(|s| s.signal().is_some()) {
                 *shared.crash.lock().unwrap() = Some(reason.clone());
+            } else if !shared.ready.load(Ordering::Relaxed) {
+                shared.unusable.store(true, Ordering::Relaxed);
+                HELPER_UNUSABLE.store(true, Ordering::Relaxed);
+                tracing::warn!("encoder helper {} could not start; encoders run in the app process for the rest of this session", shared.pid);
             }
             tracing::error!(
                 "encoder helper {} ({}): {reason}; {} frames sent, {} dropped while it was busy",
@@ -379,7 +407,7 @@ pub fn spawn(
     Ok(guard)
 }
 
-fn wait_for_exit(child: &Arc<Mutex<Option<Child>>>) -> Option<std::process::ExitStatus> {
+pub(crate) fn wait_for_exit(child: &Arc<Mutex<Option<Child>>>) -> Option<std::process::ExitStatus> {
     // Its stdout closed: it is exiting. Give it a moment, then make sure it is gone.
     for _ in 0..50 {
         let mut slot = child.lock().unwrap();
@@ -397,7 +425,7 @@ fn wait_for_exit(child: &Arc<Mutex<Option<Child>>>) -> Option<std::process::Exit
     c.wait().ok()
 }
 
-fn describe_status(status: std::process::ExitStatus) -> String {
+pub(crate) fn describe_status(status: std::process::ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("exit code {code}"),
         (None, Some(sig)) => {
@@ -536,6 +564,7 @@ fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_
                 let _ = output.end_of_stream();
                 return Ok(());
             }
+            OUT_READY => shared.ready.store(true, Ordering::Relaxed),
             other => tracing::warn!("encoder helper {}: unknown record {other}", shared.pid),
         }
     }
@@ -598,6 +627,10 @@ fn helper_main() -> Result<()> {
     }
     let config: Config = serde_json::from_slice(&buf[1..n]).context("configuration")?;
     let fault = fault_after(&config.encoder);
+    {
+        let mut out = &records_eos;
+        write_record(&mut out, OUT_READY, &[]).context("announcing the helper")?;
+    }
 
     let description = format!(
         "appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=4 \
@@ -804,7 +837,7 @@ fn write_record(out: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
 // SOCK_SEQPACKET with SCM_RIGHTS.
 // ---------------------------------------------------------------------------------------------
 
-fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: plain syscall writing two descriptors into `fds`.
     let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
@@ -816,7 +849,22 @@ fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// Sends one datagram, non-blocking (a full socket is `WouldBlock`: the caller drops the frame).
-fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+pub(crate) fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    sendmsg_fds(sock, data, fds, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+}
+
+/// Sends one datagram, waiting while the socket is full (the decoder helper's records: losing one would
+/// desynchronise the parent's counters).
+pub(crate) fn send_with_fds_blocking(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    loop {
+        match sendmsg_fds(sock, data, fds, libc::MSG_NOSIGNAL) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
+fn sendmsg_fds(sock: RawFd, data: &[u8], fds: &[RawFd], flags: libc::c_int) -> io::Result<()> {
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
     // SAFETY: `msghdr` is plain data; every pointer set below points into locals that outlive `sendmsg`.
     let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -838,12 +886,12 @@ fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
         }
     }
     // SAFETY: `hdr` is fully initialised above.
-    let r = unsafe { libc::sendmsg(sock, &hdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    let r = unsafe { libc::sendmsg(sock, &hdr, flags) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Receives one datagram (blocking) and the descriptors that came with it.
-fn recv_with_fds(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+pub(crate) fn recv_with_fds(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
     // SAFETY: as in `send_with_fds`.
     let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };

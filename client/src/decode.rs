@@ -304,6 +304,8 @@ use crate::protocol::{ConnId, StreamId};
 mod avsync;
 mod codec;
 mod frame;
+#[cfg(target_os = "linux")]
+pub mod helper;
 pub mod playout;
 mod recovery;
 #[cfg(test)]
@@ -321,6 +323,27 @@ pub use recovery::{RecoveryAction, ViewState};
 use recovery::{FrameObs, Recovery};
 pub use frame::{DecodedFrame, DecoderInfo, DecoderStats, FrameSource, YuvMatrix};
 use video::PipelineMsg;
+
+/// Things the user should hear about from the video decoders (row 229). Pushed by the pipeline threads, drained
+/// once per frame by the UI ([`take_decoder_notices`]), which shows each as a toast.
+static DECODER_NOTICES: std::sync::Mutex<Vec<DecoderNotice>> = std::sync::Mutex::new(Vec::new());
+
+/// One entry of [`DECODER_NOTICES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderNotice {
+    /// The hardware decoder for `codec` crashed (its helper process died of a signal); that codec now decodes in
+    /// software for the rest of the session.
+    CrashFallback { codec: VideoCodec },
+}
+
+fn push_decoder_notice(notice: DecoderNotice) {
+    DECODER_NOTICES.lock().unwrap().push(notice);
+}
+
+/// Takes the pending [`DecoderNotice`]s (the UI calls this once per frame).
+pub fn take_decoder_notices() -> Vec<DecoderNotice> {
+    std::mem::take(&mut *DECODER_NOTICES.lock().unwrap())
+}
 
 /// Sliding-window size for [`StreamDecoder::current_fps`] — wide enough to
 /// smooth over normal frame-to-frame jitter but narrow enough to react
@@ -776,6 +799,12 @@ pub struct StreamDecoder {
     /// Whether the most recent frame carried the sender's advisory
     /// [`crate::protocol::MEDIA_FLAG_STALLED`] bit.
     last_frame_stalled: bool,
+    /// The L3 episode being reported: when it started and how many recovery ticks returned
+    /// [`RecoveryAction::Reconnect`] since. `Why:` the tick runs every 100 ms and returns `Reconnect`
+    /// on each one while the silence lasts (the driver only acts when *every* watched stream of the room
+    /// is silent), so a line per tick was ~550 identical warnings in one user's log. Now: one warning when
+    /// it starts, one info line when it ends.
+    l3_episode: Option<(Instant, u32)>,
     /// This sender's A/V sync state, joined on the first frame (the `ConnId` is only known
     /// then). Feeds the audio delay; see `decode/avsync.rs`.
     av_sync: Option<Arc<AvSync>>,
@@ -846,6 +875,7 @@ impl StreamDecoder {
             created_at: Instant::now(),
             last_frame_at: None,
             last_frame_stalled: false,
+            l3_episode: None,
             av_sync: None,
         })
     }
@@ -1097,12 +1127,34 @@ impl StreamDecoder {
             Some(RecoveryAction::RequestKeyframe) => {
                 tracing::info!("stream {}: recovery L1, requesting a keyframe ({:?}, {} so far)", self.stream_id, self.recovery.episode_reason(), self.recovery.asks_total);
             }
-            Some(RecoveryAction::Reconnect) => {
-                tracing::warn!("stream {}: recovery L3, nothing received for 8 s on a flowing stream", self.stream_id);
-            }
-            None => {}
+            Some(RecoveryAction::Reconnect) | None => {}
         }
+        self.note_l3(now, action == Some(RecoveryAction::Reconnect));
         action
+    }
+
+    /// Logs an L3 episode once when it starts and once when it ends (see [`Self::l3_episode`]).
+    fn note_l3(&mut self, now: Instant, reconnect: bool) {
+        match (&mut self.l3_episode, reconnect) {
+            (None, true) => {
+                tracing::warn!(
+                    "stream {}: recovery L3, nothing received for 8 s on a flowing stream (the room reconnects unless another watched stream still delivers)",
+                    self.stream_id
+                );
+                self.l3_episode = Some((now, 1));
+            }
+            (Some((_, ticks)), true) => *ticks += 1,
+            (Some((since, ticks)), false) => {
+                tracing::info!(
+                    "stream {}: recovery L3 episode over after {:.1} s ({} recovery ticks saw the stream silent)",
+                    self.stream_id,
+                    now.saturating_duration_since(*since).as_secs_f32(),
+                    ticks
+                );
+                self.l3_episode = None;
+            }
+            (None, false) => {}
+        }
     }
 
     /// What a tile should say about this stream's health (never acts on it).
@@ -2253,6 +2305,21 @@ mod preview_tests {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// Row 229: an L3 episode is one warning, not one per 100 ms tick; its end resets it.
+    #[test]
+    fn an_l3_episode_is_logged_once_and_ends_when_the_stream_returns() {
+        let mut dec = StreamDecoder::new_software_only(7).expect("decoder");
+        let t0 = Instant::now();
+        for i in 0..550u32 {
+            dec.note_l3(t0 + Duration::from_millis(100 * u64::from(i)), true);
+        }
+        assert_eq!(dec.l3_episode.map(|(since, ticks)| (since, ticks)), Some((t0, 550)), "one episode, every tick counted");
+        dec.note_l3(t0 + Duration::from_secs(60), false);
+        assert!(dec.l3_episode.is_none(), "the episode ends when the stream delivers again");
+        dec.note_l3(t0 + Duration::from_secs(70), true);
+        assert_eq!(dec.l3_episode.map(|(_, ticks)| ticks), Some(1), "a new silence is a new episode");
+    }
 
     /// First frame is always displayed immediately (no delay), and it
     /// establishes the `last` reference point later frames are paced

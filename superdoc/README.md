@@ -43,6 +43,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [Playout buffer](features/video/playout-buffer.md): the viewer-side jitter buffer.
   - [Viewer recovery](features/video/viewer-recovery.md): L1 / L2 / L3 escalation.
   - [Selective retransmission](features/video/selective-retransmission.md): NACK from the viewer's side.
+  - [Decoder isolation](features/video/decoder-isolation.md): VA decoders in a helper process, the software fallback when the driver aborts (row 229).
 - [Website](features/website.md): hub of the browser client. Pages in `features/website/`:
   - [The stage](features/website/stage.md): tiles, control bar, layouts, chrome, tile fullscreen, stage tests.
   - [Website on a phone](features/website/phone.md): dropouts, decoder failures, supported phones, wake lock.
