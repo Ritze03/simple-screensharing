@@ -42,7 +42,13 @@ connection with `object.linger=false` is destroyed when the connection ends; `pw
 (`main`: interactive iff no command arguments; it reads stdin lines and quits on EOF), so keeping its stdin pipe
 open keeps the sink; `PR_SET_PDEATHSIG` (`die_with_parent`) and the pipe closing cover SIGKILL. The alternative,
 `pactl load-module module-null-sink`, persists in the daemon until unloaded and would need a stale-sink sweep at
-every start. *Why not stay with a tuned `pw-loopback`:* its capture side is a stream whose clock is someone
+every start.
+
+*Why `PR_SET_PDEATHSIG` is safe here (row 230, checked):* the kernel ties the signal to the forking *thread*, and a
+`spawn_blocking` thread exits after about 10 s idle. `spawn_sink` is a plain function run from `start_audio_sharing`,
+which `session.rs` starts with `tokio::spawn` on the multi-thread runtime (`main.rs`, `Runtime::new`). That runs on a
+worker thread, and workers live as long as the runtime, i.e. the process. So the `pw-cli` is not killed early. Keep
+it that way: never call `spawn_sink` or `die_with_parent` from `spawn_blocking`. *Why not stay with a tuned `pw-loopback`:* its capture side is a stream whose clock is someone
 else's; the properties that would help (`node.always-process`, `node.passive`) cannot be validated without
 creating an audio stream, whereas the null-sink factory is the documented way to get a node with its own clock.
 
