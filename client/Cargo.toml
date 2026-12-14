@@ -92,6 +92,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 # `libc` was already in the dependency tree; this pins no new version.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# DMA-BUF memory for the VA encoder helper process (src/enc_helper.rs): frames cross the process boundary as
+# DMA-BUF file descriptors. Same gstreamer-rs release as the other gstreamer crates.
+gstreamer-allocators = "0.24.5"
 
 # `test-util` (paused/advanceable virtual time) lets `session.rs`'s connect
 # timeout test simulate the 15s-class wait without a real 15s sleep — see

@@ -50,8 +50,9 @@ screen (or alone, a screen share is not needed), with its own destinations and i
   old files load) is strings, so a camera that is unplugged or a mode it no longer offers falls back to the first camera
   and its default mode (`webcam::resolve`) **without overwriting the saved names**. A new camera resets the mode.
 - **Encoder (D8): fixed** `Performance`, `TuneMode::LowLatency`, keyframe 2000 ms (`EncodeChoice::webcam`, shared with
-  the screen's `EncodeChoice::screen` through `start_sharing_with_source`); only the codec and the bitrate (default
-  2500 kbps, 200-12000) are the user's. The destination's `params.framerate` is the mode's rate, so the encoder never
+  the screen's `EncodeChoice::screen` through `start_sharing_with_source`); only the codec (default H.264,
+  `VideoCodec::default()`; the browser's `normalizeWebcam` too) and the bitrate (default 2500 kbps, 200-12000) are the
+  user's. The webcam has its own codec setting and never inherits the screen's. The destination's `params.framerate` is the mode's rate, so the encoder never
   asks the camera for more than it gives (`RateCap` is a cap, never a floor, as for screens).
 - **No audio rides with a webcam.** `RoomSession::sync_audio_watches` skips a webcam's watch when it picks the sender's
   audio to follow (`is_webcam_stream_in`), the tile has no volume row ("No audio in this stream"), and

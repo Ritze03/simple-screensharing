@@ -7,6 +7,12 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-14
+
+### Fixed
+- **Graphics driver crash**: when the graphics driver's video encoder crashes, the app keeps
+  running and your stream goes on in H.264. A short message tells you.
+
 ## 2026-12-13
 
 ### Fixed
