@@ -36,3 +36,18 @@ reset|ring .* timeout`. Outcome: the client died with SIGBUS (a CPU copy past th
 toggle / burst runs afterwards were also clean. The `GS_ALLOW_VA=1` opt-in exists in the script for exactly such user-approved runs; the default
 still refuses a VA sharer. Two more runs of the same command followed the same day to verify the fix (one more SIGBUS with the guard installed too
 late, then a PASS with it installed at pipeline build): three VA toggle runs in total, 18 size changes, **no GPU fault line** in any of them.
+
+## 2026-12-14: VCN hang during VA AV1 encoding killed the app (row 228)
+
+On the user's machine (Mesa 26.3, amdgpu, a 7.x kernel) the app died with SIGABRT while it ran two VA AV1 encoders
+(a 1080p60 screen share at 200 kbps that had just started, and an AV1 webcam) and one VA H.264 decoder. Kernel:
+`Starting vcn_unified_0 ring reset`, `regUVD_POWER_STATUS failed to reach value`, `Ring vcn_unified_0 reset succeeded`,
+`[drm] device wedged, but no recovery needed`. The desktop survived. The core shows the abort on Mesa's `cs0` submission
+thread (a guilty context after the reset). A friend hit the same crash twice. Fix: VA encoders in a helper process
+(`features/stream/encoder-isolation.md`).
+
+With the user's consent for this task, reproduction ran in the rig on the real GPU, using the old build and a kernel-log
+watchdog. The setup was an AV1 screen share 1080p60 at 200 kbps plus an AV1 fake webcam plus an H.264 decode. 12
+stop/start cycles and 16 live 30/60 fps swaps (two AV1 encoders at once during each swap), 20 s apart, gave **no
+reproduction and no kernel line**. The proofs therefore use injected aborts (`kill -ABRT`, `SSS_ENC_HELPER_FAULT`). The
+VA round-trip harness, the branch tests and the rig runs on the new build also left no kernel line.

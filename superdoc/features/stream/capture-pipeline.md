@@ -16,6 +16,10 @@ pipewiresrc(DMA-BUF) ! vapostproc(video-direction=auto) ! VAMemory NV12 ! tee
     ├─ queue ! valve[RateCap] ! vapostproc ! VAMemory NV12 ! capssetter(fps) ! va*enc ! appsink   ← destination A (room 1)
     └─ queue ! valve[RateCap] ! vapostproc ! VAMemory NV12 ! capssetter(fps) ! va*enc ! appsink   ← destination B (room 2)
 
+Linux since 2026-12-14 (row 228): the `va*enc` of a destination branch runs in a helper process. The branch ends in
+`vapostproc ! DMABuf ! appsink`, and the access units come back through an `appsrc` into the same appsink
+(`encoder-isolation.md`).
+
 A direct gamescope node is the exception to "DMA-BUF" above: it gives plain system-memory NV12 (memfd), so `vapostproc` CPU-copies it, and a probe
 on the source pad (`guard_gamescope_buffers`, both domains) drops buffers that would read past the memfd. See `capture-sources.md`, "The gamescope read is guarded against SIGBUS".
 

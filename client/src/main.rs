@@ -199,6 +199,12 @@ fn run() -> anyhow::Result<()> {
         attach_parent_console();
         std::process::exit(simple_screensharing_client::ctl::run(&args[1..]));
     }
+    // The VA encoder helper (row 228): a child this binary starts for each hardware encoder, so a
+    // driver crash kills only the helper. Like `--ctl`, it returns before any app setup.
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some(simple_screensharing_client::enc_helper::HELPER_ARG) {
+        std::process::exit(simple_screensharing_client::enc_helper::run_helper());
+    }
     #[cfg(windows)]
     use_bundled_gstreamer();
     let mode = match parse_args(std::env::args().skip(1)) {

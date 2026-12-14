@@ -29,6 +29,8 @@ pub mod bandwidth;
 pub mod capture;
 pub mod ctl;
 pub mod decode;
+#[cfg(target_os = "linux")]
+pub mod enc_helper;
 pub mod diag_upload;
 #[cfg(test)]
 mod end_to_end_test;

@@ -26,6 +26,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [Encoder tuning](features/stream/encoder-tuning.md): presets, tuning controls, backend mapping, start-stream defaults.
   - [Resolution](features/stream/resolution.md): the sharer's Native / 1440p / 1080p / 720p choice, never upscale, how it reaches the encoder, where it is saved.
   - [Encoder failures and freezes](features/stream/encoder-failures.md): live settings changes, coded-buffer and AV1 branch deaths, freeze root causes.
+  - [Encoder isolation](features/stream/encoder-isolation.md): VA encoders in a helper process, the H.264 fallback when the driver aborts (row 228).
   - [Rate control](features/stream/rate-control.md): history of the modes, why encoding is always Dynamic.
   - [VA-API target-usage](features/stream/vaapi-target-usage.md): the bitfield on Mesa AMD and how it reaches the hardware.
   - [Video codec selection](features/stream/video-codecs.md): H.264 / H.265 / AV1 threading, availability probe, codec strings.

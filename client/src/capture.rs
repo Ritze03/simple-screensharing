@@ -192,7 +192,7 @@
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -462,11 +462,7 @@ impl EncoderBackend {
                 // `gst-inspect-1.0` on an AMD RDNA3 GPU (see
                 // [`VAAPI_H265_ENCODER_ELEMENT`]/[`VAAPI_AV1_ENCODER_ELEMENT`]'s
                 // doc comments) — so only the element name varies by codec.
-                let element = match codec {
-                    VideoCodec::H264 => VAAPI_ENCODER_ELEMENT,
-                    VideoCodec::H265 => VAAPI_H265_ENCODER_ELEMENT,
-                    VideoCodec::Av1 => VAAPI_AV1_ENCODER_ELEMENT,
-                };
+                let element = vaapi_encoder_element(codec);
                 // `vbr` needs two more properties:
                 // - `target-percentage`: VBR-only property, "the percentage
                 //   for 'target bitrate'/'maximum bitrate'" — the real encode
@@ -580,6 +576,82 @@ pub enum VideoCodec {
     H265,
     /// `vaav1enc` (VAAPI only — see this type's doc comment).
     Av1,
+}
+
+/// The `va*enc` element for `codec`.
+fn vaapi_encoder_element(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => VAAPI_ENCODER_ELEMENT,
+        VideoCodec::H265 => VAAPI_H265_ENCODER_ELEMENT,
+        VideoCodec::Av1 => VAAPI_AV1_ENCODER_ELEMENT,
+    }
+}
+
+/// VA codecs whose encoder *crashed* this session (row 228): one bit per [`VideoCodec`]. A crash is the
+/// encoder helper process dying of a signal (Mesa's VA driver `abort()`s after a VCN ring reset; see
+/// `enc_helper.rs`). From then on every new or rebuilt branch of this process skips that codec
+/// ([`after_encoder_crashes`]). `Why only for this session, not persisted:` the hang behind it depends on
+/// the driver, the kernel and what else the GPU does at that moment; a flag on disk would quietly turn AV1
+/// off for good after one bad evening, with nothing in the UI to say so or to undo it. A restart of the
+/// app tries the chosen codec again.
+static VA_CRASHED_CODECS: AtomicU8 = AtomicU8::new(0);
+
+fn codec_bit(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::H265 => 2,
+        VideoCodec::Av1 => 4,
+    }
+}
+
+/// Records that the VA encoder for `codec` crashed: see [`VA_CRASHED_CODECS`].
+pub fn note_encoder_crash(codec: VideoCodec) {
+    VA_CRASHED_CODECS.fetch_or(codec_bit(codec), Ordering::Relaxed);
+}
+
+/// Whether the VA encoder for `codec` crashed this session.
+pub fn encoder_crashed(codec: VideoCodec) -> bool {
+    VA_CRASHED_CODECS.load(Ordering::Relaxed) & codec_bit(codec) != 0
+}
+
+/// The backend and codec to really build for a requested pair, given this session's encoder crashes: a VA
+/// H.265 or AV1 encoder that crashed is replaced by VA H.264, a VA H.264 encoder that crashed by software
+/// x264. Anything else is returned unchanged.
+pub fn after_encoder_crashes(backend: EncoderBackend, codec: VideoCodec) -> (EncoderBackend, VideoCodec) {
+    after_crashes_in(VA_CRASHED_CODECS.load(Ordering::Relaxed), backend, codec)
+}
+
+/// [`after_encoder_crashes`] for a given crash mask (pure, for tests).
+fn after_crashes_in(crashed: u8, backend: EncoderBackend, codec: VideoCodec) -> (EncoderBackend, VideoCodec) {
+    if backend != EncoderBackend::Vaapi {
+        return (backend, codec);
+    }
+    let codec = if codec != VideoCodec::H264 && crashed & codec_bit(codec) != 0 { VideoCodec::H264 } else { codec };
+    if codec == VideoCodec::H264 && crashed & codec_bit(VideoCodec::H264) != 0 {
+        return (EncoderBackend::Software, VideoCodec::H264);
+    }
+    (backend, codec)
+}
+
+/// Things the user should hear about from the encoders, as short plain sentences (row 228: "switched to
+/// H.264"). Pushed by the destination pumps, drained once per frame by the UI ([`take_encoder_notices`]),
+/// which shows each as a toast.
+static ENCODER_NOTICES: std::sync::Mutex<Vec<EncoderNotice>> = std::sync::Mutex::new(Vec::new());
+
+/// One entry of [`ENCODER_NOTICES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderNotice {
+    /// A hardware encoder crashed and the stream went on in `to` (H.264, by the GPU or in software).
+    CrashFallback { from: VideoCodec, to: VideoCodec, software: bool },
+}
+
+fn push_encoder_notice(notice: EncoderNotice) {
+    ENCODER_NOTICES.lock().unwrap().push(notice);
+}
+
+/// Takes the pending [`EncoderNotice`]s (the UI calls this once per frame).
+pub fn take_encoder_notices() -> Vec<EncoderNotice> {
+    std::mem::take(&mut *ENCODER_NOTICES.lock().unwrap())
 }
 
 /// Every [`VideoCodec`] variant, in the stable order [`supported_codecs`]
@@ -3379,6 +3451,18 @@ async fn spawn_destination(
     params: destination::VideoParams,
     label: &'static str,
 ) -> Result<DestinationHandle> {
+    // A codec whose hardware encoder crashed earlier in this session is not tried again (row 228).
+    let params = {
+        let (backend, codec) = after_encoder_crashes(params.backend, params.codec);
+        if (backend, codec) != (params.backend, params.codec) {
+            tracing::warn!(
+                "{label}: {:?} via {:?} crashed earlier in this session; starting with {codec:?} via {backend:?}",
+                params.codec,
+                params.backend
+            );
+        }
+        destination::VideoParams { backend, codec, ..params }
+    };
     // The destination's wire clock is anchored *before* its branch exists, so
     // `on_pipeline_start` below only ever re-anchors the offset onto a
     // pipeline this destination's epoch already predates. See
@@ -3402,7 +3486,13 @@ async fn spawn_destination(
         .await
         .map_err(|e| blame_the_source(e.context(format!("failed to bring up the encode branch for stream {stream_id}")), capture_errors))?;
 
-    runtime.lock().unwrap().set_actual_backend(encode_branch.backend());
+    {
+        let mut runtime = runtime.lock().unwrap();
+        runtime.set_actual_backend(encode_branch.backend());
+        if encode_branch.codec() != params.codec {
+            runtime.set_params(destination::VideoParams { codec: encode_branch.codec(), ..params });
+        }
+    }
 
     // Feed the branch's proving IDR through the normal accounting so it is
     // cached for the stall protocol and drives `Starting` → `Live` exactly
@@ -4965,7 +5055,25 @@ async fn destination_pump(
                     // share alive on another codec instead of cycling until the capture is declared lost.
                     let va_branch = branch.as_ref().is_some_and(|b| b.backend() == EncoderBackend::Vaapi);
                     let av1_branch = va_branch && params.codec == VideoCodec::Av1;
-                    if av1_branch && AV1_QP_FLOOR.load(Ordering::Relaxed) == 0 && branch_failures.len() >= AV1_FLOOR_FAILURES {
+                    // The encoder process crashed (row 228): a driver abort after a GPU video-engine hang. Not a
+                    // setting a rebuild can fix and not worth a second try: H.264 now, for the rest of the session
+                    // (`after_encoder_crashes`), and the user is told.
+                    let crash = branch.as_ref().and_then(|b| b.encoder_crash().map(|c| (c, b.codec())));
+                    if let Some((crash, crashed_codec)) = crash {
+                        note_encoder_crash(crashed_codec);
+                        let (backend, codec) = after_encoder_crashes(EncoderBackend::Vaapi, crashed_codec);
+                        tracing::error!(
+                            "stream {stream_id}: the {crashed_codec:?} hardware encoder crashed ({crash}); the share goes on with {codec:?} via {backend:?}, and {crashed_codec:?} stays off for the rest of this session"
+                        );
+                        push_encoder_notice(EncoderNotice::CrashFallback {
+                            from: crashed_codec,
+                            to: codec,
+                            software: backend == EncoderBackend::Software,
+                        });
+                        params.codec = codec;
+                        params.backend = backend;
+                        branch_failures.clear();
+                    } else if av1_branch && AV1_QP_FLOOR.load(Ordering::Relaxed) == 0 && branch_failures.len() >= AV1_FLOOR_FAILURES {
                         // The smallest change that keeps AV1: a quality floor (`min-qp`) caps what the rate control
                         // may spend on a keyframe. Measured at 1080p 60 fps, 25.7 Mbit/s, photographic detail:
                         // keyframes 935 kB -> 414 kB (min-qp 70), 305 (90), 162 (110).
@@ -7957,11 +8065,11 @@ pub mod branch {
         pub appsink: gst_app::AppSink,
         bin: gst::Bin,
         tee_pad: gst::Pad,
-        /// This branch's own encoder element, kept so its `bitrate` property
-        /// can be written live — the plan doc's tier-1 change (see
+        /// This branch's own encoder (the element, or the helper process running it), kept so its
+        /// `bitrate` can be written live — the plan doc's tier-1 change (see
         /// [`super::destination::ChangeTier::Bitrate`]) and what the
         /// Absolute-Maximum bandwidth allocator drives once per second.
-        encoder: gst::Element,
+        encoder: BranchEncoder,
         /// This branch's own `valve`, gating everything downstream of the
         /// tee's `queue`. Per-branch rather than one shared valve on the
         /// capture: subscriber counts are per *stream*, so one destination
@@ -7980,6 +8088,15 @@ pub mod branch {
         /// [`add_branch_with_fallback`] / [`add_branch_live_waiting`] fell back
         /// from VA to x264 for this branch.
         backend: EncoderBackend,
+        /// The codec this branch was built with (after [`after_encoder_crashes`]).
+        codec: VideoCodec,
+    }
+
+    /// Where a branch's encoder runs: an element in its bin, or a helper process (row 228, `enc_helper.rs`).
+    enum BranchEncoder {
+        Element(gst::Element),
+        #[cfg(target_os = "linux")]
+        Helper(crate::enc_helper::HelperGuard),
     }
 
     impl EncodeBranch {
@@ -7994,7 +8111,35 @@ pub mod branch {
         /// `x264enc` and `vah264enc` take `bitrate` in kbit/s and accept the
         /// write while `Playing` (see [`super::EncoderBackend::launch_fragment`]).
         pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
-            self.encoder.set_property("bitrate", bitrate_kbps);
+            match &self.encoder {
+                BranchEncoder::Element(e) => e.set_property("bitrate", bitrate_kbps),
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => h.set_bitrate_kbps(bitrate_kbps),
+            }
+        }
+
+        /// The codec this branch encodes (what was built, after [`after_encoder_crashes`]).
+        pub fn codec(&self) -> VideoCodec {
+            self.codec
+        }
+
+        /// Why this branch's encoder process crashed, once it did (row 228): the destination pump moves
+        /// the destination to H.264 on it. `None` for an in-process encoder and for an ordinary failure.
+        pub fn encoder_crash(&self) -> Option<String> {
+            match &self.encoder {
+                BranchEncoder::Element(_) => None,
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => h.crash(),
+            }
+        }
+
+        /// The encoder helper's process id, if this branch's encoder runs in one.
+        pub fn encoder_pid(&self) -> Option<u32> {
+            match &self.encoder {
+                BranchEncoder::Element(_) => None,
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => Some(h.pid()),
+            }
         }
 
         /// Why this branch's encoder chain died, once it did (see [`BranchFailure`]).
@@ -8017,7 +8162,11 @@ pub mod branch {
         /// against (used by this module's tests, and useful for diagnosing a
         /// write that silently didn't take).
         pub fn bitrate_kbps(&self) -> u32 {
-            self.encoder.property::<u32>("bitrate")
+            match &self.encoder {
+                BranchEncoder::Element(e) => e.property::<u32>("bitrate"),
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => h.bitrate_kbps(),
+            }
         }
 
         /// Pause (`true`) or resume (`false`) this branch's encoder by
@@ -8221,6 +8370,40 @@ pub mod branch {
         id: BranchId,
         settings: EncodeSettings,
     ) -> Result<EncodeBranch> {
+        // This session's encoder crashes first (row 228): a codec whose VA encoder crashed is not built again.
+        let (backend, codec) = after_encoder_crashes(settings.backend, settings.codec);
+        if (backend, codec) != (settings.backend, settings.codec) {
+            tracing::warn!(
+                "encode branch {id:?}: {:?} via {:?} crashed earlier in this session; building {codec:?} via {backend:?} instead",
+                settings.codec,
+                settings.backend
+            );
+        }
+        let settings = EncodeSettings { backend, codec, ..settings };
+        // A VA encoder runs in a helper process (`enc_helper.rs`) when this machine's encoder imports DMA-BUF
+        // NV12; if starting the helper fails, the encoder runs in this process as before.
+        #[cfg(target_os = "linux")]
+        if settings.backend == EncoderBackend::Vaapi
+            && crate::enc_helper::enabled()
+            && let Some(drm_format) = crate::enc_helper::dmabuf_nv12_format(vaapi_encoder_element(settings.codec))
+        {
+            match build_branch(pipeline, tee, id, settings, Some(&drm_format)) {
+                Ok(branch) => return Ok(branch),
+                Err(e) => tracing::warn!("encode branch {id:?}: the encoder helper could not be set up ({e:#}); encoding in this process"),
+            }
+        }
+        build_branch(pipeline, tee, id, settings, None)
+    }
+
+    /// [`add_branch`]'s body: `helper_drm_format` set = the encoder runs in a helper process fed DMA-BUF
+    /// frames of that `drm-format` (see `enc_helper.rs`); `None` = the encoder element sits in the bin.
+    fn build_branch(
+        pipeline: &gst::Pipeline,
+        tee: &gst::Element,
+        id: BranchId,
+        settings: EncodeSettings,
+        helper_drm_format: Option<&str>,
+    ) -> Result<EncodeBranch> {
         let index = next_branch_index();
         // Defensive clamp, mirroring `build_pipeline`'s own — see
         // `MAX_FRAMERATE`'s doc comment for why this can never be skipped.
@@ -8241,9 +8424,10 @@ pub mod branch {
             settings.codec,
         );
         tracing::info!(
-            "encode branch {id:?} (bin {index}) building: {:?} via the {:?} encoder, {}x{} at {framerate} fps, {} kbps, quality {:?}",
+            "encode branch {id:?} (bin {index}) building: {:?} via the {:?} encoder{}, {}x{} at {framerate} fps, {} kbps, quality {:?}",
             settings.codec,
             settings.backend,
+            if helper_drm_format.is_some() { " in a helper process" } else { "" },
             settings.width,
             settings.height,
             settings.bitrate_kbps,
@@ -8289,6 +8473,8 @@ pub mod branch {
         let bin_name = format!("branch_{index}");
         let encoder_name = format!("branch_encoder_{index}");
         let valve_name = format!("branch_valve_{index}");
+        let helper_in_name = format!("branch_helper_in_{index}");
+        let helper_out_name = format!("branch_helper_out_{index}");
 
         // `valve ... drop-mode=forward-sticky-events` right after the queue,
         // for exactly the reasons the pipeline's original fixed encoder branch
@@ -8327,6 +8513,17 @@ pub mod branch {
         // a software encoder branch on that tee downloads to I420 instead.
         // On the system domain it is the CPU `videoconvert ! videoscale`.
         let domain = CaptureDomain::of(pipeline);
+        // With a helper the frame leaves this process as DMA-BUF NV12 in exactly the layout the helper's
+        // encoder imports; `vapostproc` (the GPU's video post-processor, not its video engine) produces it.
+        let helper_convert = helper_drm_format.map(|drm| {
+            let dmabuf = format!("video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string)\"{drm}\"");
+            match domain {
+                CaptureDomain::Gpu => format!("! vapostproc ! {dmabuf}{scale_caps}"),
+                CaptureDomain::System => {
+                    format!("! videoconvert ! videoscale ! video/x-raw,format=NV12{scale_caps} ! vapostproc ! {dmabuf}")
+                }
+            }
+        });
         let convert = match (domain, settings.backend) {
             (CaptureDomain::Gpu, EncoderBackend::Vaapi) => {
                 format!("! vapostproc ! video/x-raw(memory:VAMemory),format=NV12{scale_caps}")
@@ -8345,15 +8542,28 @@ pub mod branch {
         // `queue leaky=downstream` above (which drops the oldest *raw* frame);
         // if the consumer ever stalls, the encoder blocks and that queue
         // absorbs it.
-        let description = format!(
-            "queue leaky=downstream max-size-buffers={ENCODER_QUEUE_MAX_BUFFERS} \
-             ! valve name={valve_name} drop=false drop-mode=forward-sticky-events \
-             {convert} \
-             ! capssetter caps=video/x-raw,framerate={framerate}/1 join=true replace=false \
-             ! {encoder} name={encoder_name} \
-             ! {output_caps} \
-             ! appsink name={appsink_name} emit-signals=false sync=false async=false max-buffers=8 drop=false"
-        );
+        let description = match &helper_convert {
+            None => format!(
+                "queue leaky=downstream max-size-buffers={ENCODER_QUEUE_MAX_BUFFERS} \
+                 ! valve name={valve_name} drop=false drop-mode=forward-sticky-events \
+                 {convert} \
+                 ! capssetter caps=video/x-raw,framerate={framerate}/1 join=true replace=false \
+                 ! {encoder} name={encoder_name} \
+                 ! {output_caps} \
+                 ! appsink name={appsink_name} emit-signals=false sync=false async=false max-buffers=8 drop=false"
+            ),
+            // Two chains in one bin: frames into the helper's appsink, access units out of its appsrc. The
+            // framerate the encoder needs is stamped by the helper ([`crate::enc_helper::Config::framerate`]).
+            Some(helper_convert) => format!(
+                "queue leaky=downstream max-size-buffers={ENCODER_QUEUE_MAX_BUFFERS} \
+                 ! valve name={valve_name} drop=false drop-mode=forward-sticky-events \
+                 {helper_convert} \
+                 ! appsink name={helper_in_name} emit-signals=false sync=false async=false max-buffers=1 drop=false \
+                 appsrc name={helper_out_name} is-live=true format=time do-timestamp=false block=true max-buffers=2 \
+                 ! {output_caps} \
+                 ! appsink name={appsink_name} emit-signals=false sync=false async=false max-buffers=8 drop=false"
+            ),
+        };
 
         // `ghost_unlinked_pads=true` auto-creates a ghost pad on the bin for
         // the one pad left unconnected inside it (the `queue`'s sink pad),
@@ -8367,9 +8577,6 @@ pub mod branch {
             .ok_or_else(|| anyhow!("branch bin has no element named '{appsink_name}'"))?
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("'{appsink_name}' element is not an AppSink"))?;
-        let encoder_element = bin
-            .by_name(&encoder_name)
-            .ok_or_else(|| anyhow!("branch bin has no element named '{encoder_name}'"))?;
         let valve = bin
             .by_name(&valve_name)
             .ok_or_else(|| anyhow!("branch bin has no element named '{valve_name}'"))?;
@@ -8396,6 +8603,37 @@ pub mod branch {
 
         let offered = Arc::new(AtomicU64::new(0));
         let failure = Arc::new(BranchFailure::default());
+        let encoder_element = match helper_drm_format {
+            None => BranchEncoder::Element(
+                bin.by_name(&encoder_name).ok_or_else(|| anyhow!("branch bin has no element named '{encoder_name}'"))?,
+            ),
+            #[cfg(target_os = "linux")]
+            Some(_) => {
+                let input = bin
+                    .by_name(&helper_in_name)
+                    .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+                    .ok_or_else(|| anyhow!("branch bin has no appsink '{helper_in_name}'"))?;
+                let output = bin
+                    .by_name(&helper_out_name)
+                    .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+                    .ok_or_else(|| anyhow!("branch bin has no appsrc '{helper_out_name}'"))?;
+                let config = crate::enc_helper::Config {
+                    encoder: encoder.clone(),
+                    output_caps: output_caps.to_string(),
+                    framerate,
+                    label: format!("branch {id:?} {:?}", settings.codec),
+                };
+                let failure = failure.clone();
+                let died = crate::enc_helper::Callbacks {
+                    died: Box::new(move |reason| {
+                        failure.record(reason);
+                    }),
+                };
+                BranchEncoder::Helper(crate::enc_helper::spawn(config, &input, &output, settings.bitrate_kbps, died)?)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => return Err(anyhow!("encoder helper processes exist only on Linux")),
+        };
         // The entry queue's src pad: its last flow return is where a failure downstream shows first.
         let queue_src = branch_sink_pad
             .downcast_ref::<gst::GhostPad>()
@@ -8431,7 +8669,19 @@ pub mod branch {
             return Err(anyhow!("failed to link tee's new request pad to the encode branch: {e:?}"));
         }
 
-        Ok(EncodeBranch { id, appsink, bin, tee_pad, encoder: encoder_element, valve, stream: None, offered, failure, backend: settings.backend })
+        Ok(EncodeBranch {
+            id,
+            appsink,
+            bin,
+            tee_pad,
+            encoder: encoder_element,
+            valve,
+            stream: None,
+            offered,
+            failure,
+            backend: settings.backend,
+            codec: settings.codec,
+        })
     }
 
     /// [`add_branch`] with the same per-branch VAAPI→software fallback
@@ -8582,7 +8832,15 @@ pub mod branch {
     /// [`EncodeBranch::wait_for_first_idr`] with its outcome and wait written to the log.
     async fn first_idr_logged(branch: &mut EncodeBranch, id: BranchId, backend: EncoderBackend) -> Result<gst::Sample> {
         let began = Instant::now();
-        let result = branch.wait_for_first_idr(FIRST_IDR_TIMEOUT).await;
+        // A branch that fails first (an encoder process that crashed, a flow error) ends the wait at once.
+        let failure = branch.failure();
+        let result = tokio::select! {
+            r = branch.wait_for_first_idr(FIRST_IDR_TIMEOUT) => r,
+            _ = failure.failed() => Err(anyhow!(
+                "encode branch failed before its first keyframe ({})",
+                failure.reason.lock().unwrap().clone().unwrap_or_default()
+            )),
+        };
         tracing::info!(
             "encode branch {id:?} ({backend:?} encoder): {} after {} ms",
             if result.is_ok() { "first keyframe arrived" } else { "no first keyframe" },
@@ -8742,7 +9000,24 @@ pub mod branch {
         match first_idr_logged(&mut branch, id, settings.backend).await {
             Ok(sample) => Ok((branch, sample)),
             Err(e) if settings.backend == EncoderBackend::Vaapi => {
-                tracing::warn!("VAAPI encode branch {id:?} produced no IDR ({e:#}); retrying on software");
+                // An encoder process that crashed (row 228) retries on the session's fallback (VA H.264 for
+                // H.265/AV1), anything else on software as before.
+                let retry = match branch.encoder_crash() {
+                    Some(crash) => {
+                        let crashed = branch.codec();
+                        note_encoder_crash(crashed);
+                        let (backend, codec) = after_encoder_crashes(EncoderBackend::Vaapi, crashed);
+                        tracing::error!(
+                            "encode branch {id:?}: the {crashed:?} hardware encoder crashed before its first keyframe ({crash}); retrying with {codec:?} via {backend:?}, and {crashed:?} stays off for the rest of this session"
+                        );
+                        push_encoder_notice(EncoderNotice::CrashFallback { from: crashed, to: codec, software: backend == EncoderBackend::Software });
+                        EncodeSettings { backend, codec, ..settings }
+                    }
+                    None => {
+                        tracing::warn!("VAAPI encode branch {id:?} produced no IDR ({e:#}); retrying on software");
+                        EncodeSettings { backend: EncoderBackend::Software, ..settings }
+                    }
+                };
                 // Remove the dud so a failed attempt never leaves an orphan
                 // branch on the tee, but do not wait for it: a dud whose encoder
                 // is stuck in the driver takes the whole drain (5 s) plus the
@@ -8756,10 +9031,9 @@ pub mod branch {
                         let _ = remove_branch(&pipeline, &tee, branch).await;
                     });
                 }
-                let mut fallback =
-                    construct_branch_bounded(pipeline, tee, id, EncodeSettings { backend: EncoderBackend::Software, ..settings })
-                        .await
-                        .context("software fallback encode branch failed to build")?;
+                let mut fallback = construct_branch_bounded(pipeline, tee, id, retry)
+                    .await
+                    .with_context(|| format!("{:?} fallback encode branch failed to build", retry.backend))?;
                 // Same cleanup contract as the two sibling failure paths: a
                 // branch that was built and linked but is being abandoned
                 // must be removed, never left orphaned on the tee.
@@ -8773,11 +9047,11 @@ pub mod branch {
                 // parallel encoders on one capture. Mirrors the `let _ =
                 // remove_branch(...)` in the VAAPI-dud arm above and the
                 // generic `Err(e)` arm below.
-                match first_idr_logged(&mut fallback, id, EncoderBackend::Software).await {
+                match first_idr_logged(&mut fallback, id, retry.backend).await {
                     Ok(sample) => Ok((fallback, sample)),
                     Err(e) => {
                         let _ = remove_branch(pipeline, tee, fallback).await;
-                        Err(e).context("software fallback encode branch produced no IDR either")
+                        Err(e).with_context(|| format!("{:?} fallback encode branch produced no IDR either", retry.backend))
                     }
                 }
             }
@@ -8870,7 +9144,9 @@ pub mod branch {
         // value is what makes this safe by construction: the production reader
         // cannot still be holding it.
         let _ = branch.sample_stream();
-        let EncodeBranch { id: _, appsink: _, bin, tee_pad, encoder: _, valve: _, stream, offered: _, failure: _, backend: _ } = branch;
+        // The encoder (a helper process, if any) is kept until the drain below is over: dropping it stops the helper.
+        let EncodeBranch { id: _, appsink: _, bin, tee_pad, encoder: _encoder, valve: _, stream, offered: _, failure: _, backend: _, codec: _ } =
+            branch;
         let mut appsink_stream = stream.expect("sample_stream() populated it immediately above");
 
         let branch_sink_pad = bin
@@ -9182,7 +9458,8 @@ pub mod branch {
             // still anchored on the old one's.
             let first_pts_us = first_idr.buffer().and_then(|b| b.pts()).map(|t| t.useconds()).unwrap_or(0);
             let mut runtime = runtime.lock().unwrap();
-            runtime.set_params(new_params);
+            // The codec the branch really has: differs from the request after an encoder crash (row 228).
+            runtime.set_params(destination::VideoParams { codec: new_branch.codec(), ..new_params });
             runtime.set_actual_backend(new_branch.backend());
             runtime.on_branch_swapped(first_pts_us);
             runtime.finish_rebuild();
@@ -11893,6 +12170,21 @@ pub mod webcam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row 228: a crashed VA AV1/H.265 encoder is replaced by VA H.264, a crashed VA H.264 one by x264; nothing
+    /// else changes, and software requests are never touched.
+    #[test]
+    fn encoder_crash_memory_picks_h264_then_software() {
+        use EncoderBackend::{Software, Vaapi};
+        use VideoCodec::{Av1, H264, H265};
+        assert_eq!(after_crashes_in(0, Vaapi, Av1), (Vaapi, Av1));
+        let av1 = codec_bit(Av1);
+        assert_eq!(after_crashes_in(av1, Vaapi, Av1), (Vaapi, H264));
+        assert_eq!(after_crashes_in(av1, Vaapi, H265), (Vaapi, H265));
+        assert_eq!(after_crashes_in(av1 | codec_bit(H264), Vaapi, Av1), (Software, H264));
+        assert_eq!(after_crashes_in(codec_bit(H264), Vaapi, H264), (Software, H264));
+        assert_eq!(after_crashes_in(0xff, Software, H264), (Software, H264));
+    }
 
     /// Row 225: the guard's decision, a short buffer or a file smaller than the memory claims is dropped.
     #[test]

@@ -1475,6 +1475,19 @@ impl App {
         self.state.poll_capture_recovery();
         self.state.poll_pending_destinations();
         self.state.poll_destination_edits();
+        // A hardware encoder crashed and a stream moved to H.264 (row 228): say so.
+        for notice in simple_screensharing_client::capture::take_encoder_notices() {
+            match notice {
+                simple_screensharing_client::capture::EncoderNotice::CrashFallback { from, to, software } => {
+                    self.now = ctx.input(|i| i.time);
+                    let to = if software { format!("{} (software)", simple_screensharing_client::presets::codec_label(to)) } else { simple_screensharing_client::presets::codec_label(to).to_string() };
+                    self.toast(
+                        tr_with("ui.toast.encoder_crashed", "The graphics driver's %{from} encoder crashed. Your stream goes on in %{to}.", &[("from", simple_screensharing_client::presets::codec_label(from)), ("to", &to)]),
+                        "warning",
+                    );
+                }
+            }
+        }
         self.state.poll_audio_sources();
         self.state.poll_webcams();
         // Rate-limited + hysteresis-filtered internally; cheap most frames.
@@ -1693,7 +1706,7 @@ impl App {
     }
 
     pub(crate) fn toast(&mut self, text: String, icon: &'static str) {
-        let secs = if icon == "error" { ERROR_TOAST_SECS } else { TOAST_SECS };
+        let secs = if icon == "error" || icon == "warning" { ERROR_TOAST_SECS } else { TOAST_SECS };
         self.shell.toasts.push(Toast { text, icon, until: self.now + secs, host: toast_origin(self.shell.input_vp.get(), self.shell.input_at.get(), self.now) });
     }
 
