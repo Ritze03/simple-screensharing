@@ -90,8 +90,10 @@ after N decoded frames: in the helper with the helper on, in the app with `SSS_D
 
 ## Not covered
 
-- Windows (`d3d11*dec`) decodes in process as before; the helper is Linux-only.
+- Windows (`d3d11*dec`) decodes in process as before; the helper is Linux-only. Why that is left open:
+  `features/windows.md` "Driver crashes and process isolation (row 231)".
 - One helper per watched hardware-decoded stream: each costs ~25 MB PSS.
 - No natural VCN hang was reproduced (see `testing/gpu-safety-incidents.md`); every crash proof is injected.
-- The capture side's `vapostproc` still runs in the app process (it is VA video processing; on AMD it is done with
-  shaders, not on the VCN ring, so a VCN reset should not make it guilty: unproven).
+- ~~The capture side's `vapostproc` still runs in the app process (unproven that it is safe).~~ Proven safe for a
+  VCN per-ring reset (row 231, Mesa/kernel source + CS logging in the rig): `features/stream/encoder-isolation.md`
+  "In-process VA users".

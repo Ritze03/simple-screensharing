@@ -404,6 +404,8 @@ impl Active {
         }
     }
 
+    // Off Linux there is no helper, so the pattern is irrefutable there.
+    #[cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns))]
     fn end_of_stream(&self) {
         if let Runner::Local { appsrc, .. } = &self.runner {
             let _ = appsrc.end_of_stream();
@@ -412,6 +414,7 @@ impl Active {
 }
 
 impl Drop for Active {
+    #[cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns))]
     fn drop(&mut self) {
         tracing::info!(
             "stream {}: {} decoder pipeline ({}, {}) being torn down",

@@ -218,7 +218,38 @@ Plugin availability in the 1.26.9 runtime (`gst-inspect-1.0`): present `d3d11scr
 `x86_64-w64-mingw32-gcc` installed) compiles the client lib, bin and tests, the server and the protocol crate: `cargo check` does not link, so the host's GStreamer `.pc`
 files are enough for the `-sys` build scripts once pkg-config is allowed to cross. It type-checks the `#[cfg(windows)]` / `#[cfg(not(target_os = "linux"))]` paths (audio and
 webcam stubs, `CaptureSource::Windows`) but proves nothing about linking, the MSVC toolchain or runtime behaviour. It found one real error on 2026-11-04: a unit test named
-`CaptureSource::Webcam`, a Linux-only variant (fixed). Remaining warnings on this target are only dead code of Linux-only constants (`PORTAL_MIN_BUFFERS`, `STATIC_KEEPALIVE_FPS`).
+`CaptureSource::Webcam`, a Linux-only variant (fixed). On 2026-12-14 (row 231) it found the Settings > Interface > "Window sharing" helpers
+(`capture::portal_source_types*`, ashpd types, row 226) and two gamescope/OBS unit tests (`CaptureSource::Gamescope`) not
+gated to Unix/Linux, and two irrefutable `if let Runner::Local` warnings from the row-229 decoder helper; all fixed (cfg
+gates, `allow` off Linux). Rows 228/229 themselves compiled (the helpers are `#[cfg(target_os = "linux")]`). Remaining warnings on this target are only dead code of Linux-only items (`PORTAL_MIN_BUFFERS`, `STATIC_KEEPALIVE_FPS`, `keepalive_ms`, `gamescope_buffer_problem`, `ctl::REQ_EXPIRED`/`QUEUE_CAP`, and test helpers).
+
+## Driver crashes and process isolation (row 231, open item)
+
+On Linux the VA encoders and decoders run in helper processes (rows 228/229, `features/stream/encoder-isolation.md`,
+`features/video/decoder-isolation.md`) because Mesa's amdgpu winsys `abort()`s the process after a VCN reset. On
+Windows nothing runs in a helper, and that is left open on purpose:
+
+- **What touches the GPU's video engines on Windows:** only the hardware decoders `d3d11h264dec` / `d3d11h265dec` /
+  `d3d11av1dec` (D3D11 video decode -> the vendor's user-mode driver), in the app process. Encoding is software
+  (`x264enc`; the VA probe finds no `vah264enc`), capture is `d3d11screencapturesrc` + `d3d11download` (DXGI Desktop
+  Duplication, a copy engine/3D job, no video engine).
+- **How likely a driver hang kills the app there:** lower than on Linux, unproven. A Windows GPU hang goes through
+  WDDM's timeout detection and recovery (TDR): the scheduler resets the engine or the adapter, and the affected D3D
+  devices report `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` from their next call. User-mode drivers return that
+  error; they do not call `abort()` the way Mesa's non-robust contexts do. A `d3d11*dec` error reaches the bus as an
+  ordinary decoder failure, and probation/demotion already moves the stream to software decode. What would still kill
+  the app: a crash (access violation) inside the vendor's driver DLL, and an adapter-wide reset also loses the wgpu
+  D3D12 device of the renderer and the capture's D3D11 device, which a decoder helper would not save.
+- **What a port would take:** `--decode-helper` on Windows with `CreateProcess` + inherited anonymous pipes instead of
+  the `SOCK_SEQPACKET` socketpair, a named or inherited `CreateFileMapping` section per slot instead of memfd +
+  `SCM_RIGHTS` (or `DuplicateHandle` of a section into the parent), the same records and slot state word, and the exit
+  status read from the process handle (an access violation is exit code `0xC0000005`, not a signal: `Failure::crashed`
+  would need that mapping). Roughly the size of `decode/helper.rs` again, plus a Windows `posix_spawn`-free spawn path.
+- **Why not done:** it cannot be tested here. The only Windows machine is the test VM, whose VirtIO display adapter has
+  no hardware video decoder (`d3d11h264dec` etc. are not even registered there) and no interactive session over SSH,
+  and the cross-compile check below does not link. Shipping untested process plumbing on a platform where the crash it
+  guards against has not been seen was judged worse than the open item. Revisit with a real Windows machine with a GPU,
+  or when Windows hardware encode (`mfh264enc`, `amfh264enc`, ...) is added.
 
 ## Known limits
 

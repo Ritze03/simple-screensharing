@@ -83,8 +83,58 @@ with the ordinary failure ladder (seen in the rig). Only the reader thread repor
 - The helper sets `RLIMIT_CORE=0`, so a driver abort leaves no multi-hundred-MB core (`coredumpctl` lists it with
   `COREFILE none`).
 
+## In-process VA users (row 231): what is left in the app and why it is safe
+
+The app process still runs VA *video processing*: the capture's `vapostproc` (GPU domain source stage, every encode
+branch's convert/scale stage in front of the helper, the live preview branch), plus construction-only uses
+(`va_driver_is_mesa_amd` builds a `vah264enc` in NULL state to read `device-path`; `dmabuf_nv12_format` reads a pad
+template). It does **not** submit VCN work any more: the last in-process VCN user, the start-up encoder probe
+(`capture::probe_vaapi_encoder`, it encodes one frame), now runs in a child, `<app> --va-probe`
+(`enc_helper::probe_in_child`, exit 10 = works, 11 = not; ~55 ms in the rig, 155 ms cold). A child that cannot be
+spawned or answers with another code (`/bin/false`) falls back to the in-process probe; one that crashes or hangs
+(15 s) means "VA unusable" (software encoder). Remaining deliberate in-process fallbacks: an unusable helper
+(`HELPER_UNUSABLE`), `SSS_ENC_HELPER=0` / `SSS_DEC_HELPER=0`, an encoder without DMA-BUF NV12 input.
+
+**Why `vapostproc` can stay in the app (Mesa 26.3.2 and upstream kernel `amdgpu`/`drm_sched` source as of 2026-12-14; the rig host runs a 7.3 kernel):**
+
+1. Mesa aborts per *context*, and only when that context's own submission fails: `amdgpu_cs_submit_ib`
+   (`winsys/amdgpu/drm/amdgpu_cs.cpp`) maps a failed CS ioctl to `amdgpu_ctx_set_sw_reset_status`, which `abort()`s a
+   context created without `PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET` (innocent `-ECANCELED` included). Nothing else reads
+   the kernel's reset counter into an abort (`amdgpu_ctx_query_reset_status` only reports `sw_status`).
+2. The kernel fails a CS per *entity* (context x IP): `amdgpu_ctx_get_entity` returns `drm_sched_entity_error` of that
+   entity's last job. A VCN job timeout with a per-ring reset (`amdgpu_job_timedout` -> `amdgpu_ring_reset`, the
+   "Ring vcn_unified_0 reset succeeded" path the users saw) errors only the hung job's fence; other contexts' jobs on the
+   ring are re-emitted, and drm_sched does not pass a dependency's error on to a job that waited for it (a shared
+   DMA-BUF does not carry the guilt across). The other case is VRAM loss (full GPU reset): the generation check
+   (`amdgpu_cs_pass1`, `amdgpu_job_run`) then cancels *every* context of every process.
+3. Each VA display is its own kernel context: `vlVaDriverInit` (`frontends/va/context.c`) creates one
+   `pipe_create_multimedia_context`, whose `si_create_context` calls `ctx_create`. Encoders and decoders created on that
+   display submit through the *same* context (`radeon_create_encoder`, `si_create_video_decoder`: `cs_create(..,
+   sctx->ctx, AMD_IP_VCN_*)`). That is why `vapostproc` + `va*enc` in one pipeline used to share one guilty context.
+4. `vapostproc` on AMD never touches VCN: `vl_create_proc` (`auxiliary/vl/vl_proc.c`) uses the VPE engine only where the
+   chip has one (`ac_video.c` `vpe_caps`, `ip[AMD_IP_VPE].num_queues`: some APUs), else `vl_compositor` shaders on the
+   compute queue (`prefer_compute_for_multimedia` in `si_gfx_screen.c`; gfx only on GFX6/Raven).
+
+Measured with an `LD_PRELOAD` CS logger (`client/scripts/amdgpu-cs-log.c`) in the rig, AV1 1080p60 share + watch: the
+sharer app submits only GFX (wgpu/RADV, its own context) and COMPUTE (`vapostproc`, a second context), the viewer app
+only GFX; VCN submissions come only from the encoder/decoder helpers and the `--va-probe` child. Before row 231 the
+probe's context submitted `VCN_ENC` from the app process. So a VCN per-ring reset can make only a helper (or the
+probe child) guilty. `Why not move vapostproc into the helper anyway:` it would not remove a crash path (its context
+has no VCN entity), and in the one case where its context does fail (VRAM loss after a full GPU reset) the app's
+wgpu/RADV context is lost as well, so a helper would not keep the app usable.
+
+**Injected through the real Mesa path (rig, real GPU):** the logger's fault mode (`CSLOG_FAIL_IP=7`
+`CSLOG_FAIL_AFTER=N` `CSLOG_FAIL_WHO=helper`) fails a helper's N-th VCN CS ioctl with `-ETIME`, exactly what the kernel
+returns for a guilty context. Each helper printed Mesa's own `amdgpu: The CS has cancelled because the context is lost.
+This context is guilty of a hard recovery.` and died of SIGABRT (`COREFILE none`); the sharer went AV1 -> VA H.264 ->
+x264, the viewer's H.264 decoder went to `avdec_h264` at 61 fps, both apps stayed up. No kernel line during any run.
+
 ## Not covered
 
+- A real VCN hang was not provoked on purpose: crafting a hanging VCN job risks the escalation to a full GPU reset
+  that once took the user's desktop down (`testing/gpu-safety-incidents.md`), and the injected `-ETIME` exercises the
+  same Mesa code path.
+- A full GPU reset with VRAM loss still kills the app (every context is cancelled, the renderer's too).
 - ~~Decoders stay in process.~~ Since row 229 they run in their own helper: `features/video/decoder-isolation.md`.
 - The natural VCN hang did not reproduce in the rig (28 AV1 encoder constructions on the old build, including 16 with
   two AV1 encoders running at once, no kernel line). So "a second encoder starting triggers it" is unproven, and

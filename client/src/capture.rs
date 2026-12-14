@@ -872,7 +872,32 @@ pub fn detect_encoder_backend() -> EncoderBackend {
 /// for it here on every `probe_vaapi_encoder` call (itself cached behind
 /// [`detect_encoder_backend`]'s `OnceLock`, so this really only runs once
 /// per process) is free.
+///
+/// `Why in a child process (row 231):` the probe encodes a frame, so it submits work to the GPU's video
+/// engine. On Linux that runs in a `--va-probe` child (`enc_helper::probe_in_child`) whenever encoders run
+/// in helpers, so the app process itself never submits VCN work; a child that cannot run falls back to
+/// probing here. `features/stream/encoder-isolation.md` "In-process VA users".
 fn probe_vaapi_encoder() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::enc_helper::enabled() {
+        if let Some(answer) = crate::enc_helper::probe_in_child() {
+            return answer;
+        }
+    }
+    probe_vaapi_encoder_here()
+}
+
+/// The `--va-probe` child's `main` (row 231): [`probe_vaapi_encoder_here`], answered as an exit code.
+#[cfg(target_os = "linux")]
+pub fn run_va_probe() -> i32 {
+    // A driver abort here is an answer ("VA unusable"), not a bug: no core file for it.
+    let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: plain syscall on a valid struct.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+    if probe_vaapi_encoder_here() { crate::enc_helper::PROBE_AVAILABLE } else { crate::enc_helper::PROBE_UNAVAILABLE }
+}
+
+fn probe_vaapi_encoder_here() -> bool {
     if let Err(e) = ensure_gstreamer_initialized() {
         tracing::info!("GStreamer failed to initialize ({e}); using software encoder");
         return false;
@@ -1382,11 +1407,13 @@ async fn open_portal_capture() -> Result<PortalCapture> {
 /// The source types the portal is asked for: monitors, plus windows when Settings > Interface > "Window sharing"
 /// (`AppSettings::offer_window_sharing`, read from disk per share, so it applies to the next share without a
 /// restart) is on, or `SSS_PORTAL_SOURCES` contains `window` (the row-148 test knob, still honoured).
+#[cfg(unix)]
 fn portal_source_types() -> ashpd::enumflags2::BitFlags<SourceType> {
     let env = std::env::var("SSS_PORTAL_SOURCES").is_ok_and(|v| v.contains("window"));
     portal_source_types_for(env || crate::rooms::AppSettings::load().offer_window_sharing)
 }
 
+#[cfg(unix)]
 fn portal_source_types_for(windows: bool) -> ashpd::enumflags2::BitFlags<SourceType> {
     let mut types = ashpd::enumflags2::BitFlags::from(SourceType::Monitor);
     if windows {
@@ -11703,6 +11730,8 @@ pub mod gamescope {
         }
 
         #[test]
+        // `CaptureSource::Gamescope` exists on Linux only (Windows `cargo check --all-targets`, row 231).
+        #[cfg(target_os = "linux")]
         fn a_gamescope_capture_restarts_on_its_node_by_name() {
             let source = CaptureSource::Gamescope(Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: Some(1), camera: None });
             assert_eq!(source.restore_token().as_deref(), Some("node:gamescope-ritz"));
@@ -11729,6 +11758,8 @@ pub mod gamescope {
         }
 
         #[test]
+        // `CaptureSource::Gamescope` exists on Linux only (Windows `cargo check --all-targets`, row 231).
+        #[cfg(target_os = "linux")]
         fn an_obs_camera_capture_restarts_by_card_name_with_its_own_label() {
             let mode = webcam::Mode { format: "YUY2".into(), width: 1280, height: 720, fps_num: 30, fps_den: 1 };
             let camera = Some(webcam::Spec { device: "/dev/video2".into(), mode });
@@ -14481,6 +14512,7 @@ mod resize_recovery_tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn portal_source_types_offers_windows_only_when_asked() {
         assert_eq!(portal_source_types_for(false), SourceType::Monitor);
         assert_eq!(portal_source_types_for(true), SourceType::Monitor | SourceType::Window);
