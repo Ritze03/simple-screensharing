@@ -130,3 +130,32 @@ room *reconnects* (`App::on_joined` runs again), so testing that a reconnect kee
 `SSS_UI_AUTO_PICKUP` counts as off. With auto-watch on, picking up the viewer starts
 every running video stream by itself, so a `watch.N` rect then never appears. *Why a hook:* the rig's scripts predate the
 call and click Share and Watch at once; the pick-up tests switch the hook off.
+
+## Testing frame generation in the rig (2026-12-15, row 243)
+
+What `hs-rig.sh up` does not do for you, and the traps met on the way (page: `features/video/frame-generation.md`).
+
+- **Give the viewer a fast output.** The rig's viewer output is 60 Hz, where frame generation has nothing to generate. After `up`:
+  `hs-rig.sh run -- swaymsg output HEADLESS-3 mode 1920x1080@120Hz` (and HEADLESS-2 for a second direction). `HS_FPS=120 hs-rig.sh up`
+  makes the captured output 120 Hz; the paint cadence then measures about 123.5 Hz (sway's headless timer). Change the captured output's
+  size only while no share runs; if it grows wider than 1920 move the other two outputs (`swaymsg output HEADLESS-2 pos ...`), or clicks
+  land on the wrong output.
+- **Drive it:** `hs-drive.sh share`, `setup 60 h264 quality`, `fgoffer` (a remembered offer is toggled OFF by the next `fgoffer`: read the
+  printed state), `golive`, `fg` (viewer). The viewer auto-watches. Logs: `framegen viewer stream N: ...` (viewer, every 5 s) and
+  `motion sender stream N: ...` (sharer).
+- **Old and new together:** build the old commit from `git archive` in a folder under your own `~/tmp` with its own `CARGO_TARGET_DIR`, copy
+  the binaries out, then `HS_CLIENT_BIN_<n>=<path>` for `restart` / `hs-extra-client.sh` and `HS_RELAY_BIN=<path> hs-drive.sh relay-restart`
+  for the relay. **Never `cargo build` over the binary a rig client runs from** (`target/release/...`): the encoder helper re-executes
+  that path, the replaced file is gone, and the share silently encodes in the app (the offer then says "needs the hardware encoder
+  path"). Copy the binary to `~/tmp` and run that.
+- **Packet loss without root:** a small user-space UDP proxy between one client and the relay (listen on a free port, one upstream socket per
+  client address, drop a fraction per direction, rates in a control file read every second), the client's join link pointing at the proxy.
+  There is none in the repo; `docs/dev/README.md` "Loss and NACK runs" names the earlier throwaway.
+- **Decoded-to-screen delay:** run the viewer with `SSS_FG_TRACE=<file>` and `WAYLAND_DEBUG=client` (the wayland lines go to the client log,
+  UTC wall clock, same clock as the trace). Pair each paint with the surface's `commit` and the `wl_callback.done` of that commit: with
+  frame generation on every paint is traced, so pair by order after finding the offset that makes commit follow paint; the normal path
+  traces only paints of new frames, so pair by time. sway headless answers a frame callback about 16 ms after a commit even at 240 Hz on
+  the normal path, so absolute "screen" times are the rig's; compare the parts (decoded -> paint, paint -> screen) and the refresh rates.
+- **A website viewer** of a native share: `docs/dev/e2e-lib.mjs` (`serveSite`, `openApp`, `addRoomByLink`, `waitJoined`, `watchFirst`,
+  `measureWatch`) with the rig's join link; it sees the video only (no Motion stream) and decodes at the stream's fps.
+- Never a bare `grim` as a fallback in a command line (the permission layer rightly refuses it); use `hs-drive.sh shot FILE OUTPUT`.

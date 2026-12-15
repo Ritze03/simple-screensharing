@@ -16,8 +16,10 @@ cd client/scripts                         # SCRATCH defaults to <target>/hs-scra
 ./hs-drive.sh shareauto                   # the Share button itself: live at once with the remembered settings, no modal (fails if one opens)
 ./hs-drive.sh restart 1                   # restart client 1 keeping its config (what the app saved: remembered stream settings)
 ./hs-drive.sh setup 240 h265 quality      # fps codec preset [kbps]; every value is read back
+./hs-drive.sh fgoffer                      # sharer: flip "Offer motion data" (frame generation) in the open modal, or open the live one; prints state and line
 ./hs-drive.sh golive                      # "Go live in <room>"
 ./hs-drive.sh watch                       # viewer: click Watch
+./hs-drive.sh fg [TILE]                   # viewer: tile's menu > "Frame generation" (flips it), prints what the item says (`VIEWER=1` for the other client)
 ./hs-drive.sh hover                       # viewer: tooltip "Decoded X fps / shown Y fps, H.265 via vah265dec"
 ./hs-drive.sh shot /path/viewer.png       # grim -o HEADLESS-3 (viewer);  `shot f.png HEADLESS-2` = sharer
 ./hs-resize.sh 1280x720                   # change the captured output's size under a live share; `hs-resize.sh burst [N] [GAP_MS] [FINAL]` = a window edge being dragged
@@ -114,7 +116,7 @@ Settings controls (`sound.volume`, `sound.test.*`, `sound_volume`) are dumped on
 | --- | --- |
 | `hs-rig.sh up\|status\|run\|down` | the rig |
 | `hs-lib.sh` | shared functions (sourced; sources `launch-lib.sh` for build/config/join-link helpers) |
-| `hs-drive.sh STEP` | share (menu path: modal), shareauto (main button: no modal), restart [N], pickup [N], setup, golive, live, discard, watch, hover, sample, stopshare, unwatch, shot, crop, click, move, key, modal, mclick (`mclick NAME L60` = 60 pt from the rect's left edge), tree; by dumped name for any client: rect, val, await, uclick, udclick, umove, uscroll, udrag; drag (window coordinates); relay-restart [DOWN_SECS] |
+| `hs-drive.sh STEP` | fgoffer, fg (frame generation, above), share (menu path: modal), shareauto (main button: no modal), restart [N], pickup [N], setup, golive, live, discard, watch, hover, sample, stopshare, unwatch, shot, crop, click, move, key, modal, mclick (`mclick NAME L60` = 60 pt from the rect's left edge), tree; by dumped name for any client: rect, val, await, uclick, udclick, umove, uscroll, udrag; drag (window coordinates); relay-restart [DOWN_SECS] (`HS_RELAY_BIN=<path>`: restart it as another build, e.g. an older relay) (`HS_RELAY_BIN=<path>` restarts it as another build, e.g. an older relay) |
 | `hs-scenario.sh` | one measured share (screenshots + per-stage rates) |
 | `hs-live-cycle.sh` | a share whose Preset / FPS / Encoding / Keyframe / Bitrate are changed over and over while live (`hs-drive.sh live`), with log counts per run |
 | `hs-pip-spots.py` | drags a webcam in picture onto all 8 spots with the real pointer, checks `pipinfo` after each release, optional screenshot per spot (needs a PIP on screen: `CLIENT_ENV_1="SSS_FAKE_CAMERA=1"`, share + webcam on client 1, Watch both on client 2, Layout > Webcam in picture) |

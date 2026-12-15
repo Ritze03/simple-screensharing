@@ -15,6 +15,7 @@ Where each side lives:
 - **Decode + display for a watcher:** `superdoc/features/video/decode-and-display.md`, `client/src/decode.rs` + `decode/`.
 - **Delay before the decoder:** `superdoc/features/video/playout-buffer.md`.
 - **A stream that stops decoding:** `superdoc/features/video/viewer-recovery.md`; lost fragments: `superdoc/features/video/selective-retransmission.md`.
+- **More pictures between real ones (Linux), motion data from the sharer:** `superdoc/features/video/frame-generation.md`.
 - **Pop-out windows:** `superdoc/features/viewer-window.md`.
 - **Wire format between peers:** `superdoc/architecture/protocol-spec.md`.
 

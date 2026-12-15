@@ -18,7 +18,9 @@ This is a monorepo.
 
 ## Dependencies
 
-Only for building and running from source; the AppImage and Flatpak bundle GStreamer.
+Only for building and running from source; the AppImage and Flatpak bundle GStreamer. The client also needs a
+C++ compiler (cargo builds the frame generation library; Arch's `base-devel`, Fedora's `gcc-c++` and Debian/Ubuntu's
+`build-essential` bring one). No meson, glslang or Vulkan SDK is needed.
 
 <details>
 <summary><b>Arch Linux</b></summary>
@@ -45,7 +47,7 @@ sudo pacman -S --needed rust base-devel pkgconf \
 <summary><b>Fedora / Nobara</b></summary>
 
 ```bash
-sudo dnf install cargo gcc pkgconf-pkg-config \
+sudo dnf install cargo gcc gcc-c++ pkgconf-pkg-config \
   gstreamer1-devel gstreamer1-plugins-base-devel \
   gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav \
   pipewire-gstreamer libva \
@@ -137,6 +139,11 @@ Linux only (normal install and AppImage; not the Flatpak, not Windows).
 
 240 fps end to end is reached: H.265 with VA-API encode and decode; AV1 and the H.264 Gaming
 presets get about 240 with the Performance setting.
+
+**Frame generation (Linux):** a streamer can offer motion data (about 2 Mbit/s on top of the stream), and a Linux
+viewer can turn on frame generation for that stream: the viewer's app adds pictures in between, so a 60 fps stream
+looks smooth on a faster display, for a little extra delay. Needs the Vsync presentation mode (the Linux default),
+a GPU encode on the sharer and 75 fps or less. Details: [`superdoc/features/video/frame-generation.md`](superdoc/features/video/frame-generation.md).
 
 ## Contributing / agents
 

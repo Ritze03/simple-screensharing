@@ -12,6 +12,17 @@ All notable user-facing changes, newest first. Categories:
 ### Added
 - **Relay admin screen**: it now shows which app and version each person joined with (Linux,
   Windows or website), or "older" for an app that is too old to say.
+- **Frame generation**: on Linux, a stream can now look smoother on a fast screen. The app of the
+  person watching adds pictures in between, so a 60 fps stream looks like more. Turn it on in the
+  stream's menu. It adds a little delay, shown next to the switch.
+- **Offer motion data**: on Linux, whoever shares can let viewers use frame generation. It is a
+  switch in the stream settings, off by default, and costs about 2 Mbit/s of extra upload while
+  someone uses it.
+
+### Info
+- **Vsync on Linux**: the display mode is set to Vsync once, because frame generation needs it.
+  You can change it back in Settings, which tells you when a mode stops frame generation.
+- **Older apps and the website**: they see no change and keep working as before.
 
 ## 2026-12-14
 
