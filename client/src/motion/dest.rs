@@ -425,8 +425,8 @@ impl MotionDest {
         c.wake.notify_one();
     }
 
-    /// The encoder's output PTS runs `shift_us` ahead of its input PTS (measured by the helper reader from the first frame in and the
-    /// first access unit out; the VA encoder adds a constant, seen ~1000 h). `note_stamped` undoes it so stamps and tapped frames
+    /// The encoder's output PTS runs `shift_us` ahead of its input PTS (the helper reports both for every access unit; the VA
+    /// encoder adds a constant of 1000 h). `note_stamped` undoes it so stamps and tapped frames
     /// share one clock. `Why not match by order:` a dropped or skipped frame would then pair the wrong frames silently.
     pub fn set_pts_shift_us(&self, shift_us: i64) {
         tracing::debug!("motion: encoder output clock is {shift_us} us ahead of its input");
