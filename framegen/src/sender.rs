@@ -102,6 +102,8 @@ pub struct Sender {
     field_words: usize,
     grid: (u16, u16),
     broken: bool,
+    /// The modifier found usable last (asked once, not per frame).
+    checked_modifier: std::cell::Cell<Option<u64>>,
 }
 
 unsafe impl Send for Sender {}
@@ -154,6 +156,7 @@ impl Sender {
             field_words: 0,
             grid: (0, 0),
             broken: false,
+            checked_modifier: Default::default(),
         })
     }
 
@@ -274,7 +277,9 @@ impl Sender {
         let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.map_err(vk_err("vkCreateBuffer"))?;
         let req = unsafe { d.get_buffer_memory_requirements(buf) };
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let Some(ty) = self.ctx.memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty()) else {
+        // The CPU reads the field from here: from write-combined memory (the first type on most drivers) that is many times slower.
+        let cached = self.ctx.memory_type(req.memory_type_bits, want | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::empty());
+        let Some(ty) = cached.or_else(|| self.ctx.memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty())) else {
             unsafe { d.destroy_buffer(buf, None) };
             return Err(Error::Unsupported("no host-visible coherent memory".into()));
         };
@@ -448,6 +453,24 @@ impl Sender {
         self.run(None, Some((y_stride, uv_stride)))
     }
 
+    /// Is the modifier usable for NV12 + TRANSFER_SRC with 2 memory planes?
+    fn check_modifier(&self, modifier: u64) -> Result<(), Error> {
+        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut fp2 = vk::FormatProperties2::default().push_next(&mut mods);
+        unsafe { self.ctx.instance.get_physical_device_format_properties2(self.ctx.phys, NV12, &mut fp2) };
+        let mut list = vec![vk::DrmFormatModifierPropertiesEXT::default(); mods.drm_format_modifier_count as usize];
+        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut list);
+        let mut fp2 = vk::FormatProperties2::default().push_next(&mut mods);
+        unsafe { self.ctx.instance.get_physical_device_format_properties2(self.ctx.phys, NV12, &mut fp2) };
+        match list.iter().find(|m| m.drm_format_modifier == modifier) {
+            Some(m) if m.drm_format_modifier_plane_count != 2 => {
+                Err(Error::InvalidFrame(format!("modifier {modifier:#x} has {} memory planes (only 2 supported)", m.drm_format_modifier_plane_count)))
+            }
+            Some(m) if m.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC) => Ok(()),
+            _ => Err(Error::InvalidFrame(format!("modifier {modifier:#x} is not usable for NV12 on this device"))),
+        }
+    }
+
     fn import(&self, f: &DmabufNv12, fd: RawFd) -> Result<Imported, Error> {
         let close = |fd: RawFd| unsafe {
             libc::close(fd);
@@ -458,26 +481,12 @@ impl Sender {
         };
         let _ = drm;
         let d = &self.ctx.device;
-        // is the modifier usable for NV12 + TRANSFER_SRC with 2 memory planes?
-        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
-        let mut fp2 = vk::FormatProperties2::default().push_next(&mut mods);
-        unsafe { self.ctx.instance.get_physical_device_format_properties2(self.ctx.phys, NV12, &mut fp2) };
-        let n = mods.drm_format_modifier_count as usize;
-        let mut list = vec![vk::DrmFormatModifierPropertiesEXT::default(); n];
-        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut list);
-        let mut fp2 = vk::FormatProperties2::default().push_next(&mut mods);
-        unsafe { self.ctx.instance.get_physical_device_format_properties2(self.ctx.phys, NV12, &mut fp2) };
-        let m = list.iter().find(|m| m.drm_format_modifier == f.modifier);
-        match m {
-            Some(m) if m.drm_format_modifier_plane_count == 2 && m.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC) => {}
-            Some(m) if m.drm_format_modifier_plane_count != 2 => {
+        if self.checked_modifier.get() != Some(f.modifier) {
+            if let Err(e) = self.check_modifier(f.modifier) {
                 close(fd);
-                return Err(Error::InvalidFrame(format!("modifier {:#x} has {} memory planes (only 2 supported)", f.modifier, m.drm_format_modifier_plane_count)));
+                return Err(e);
             }
-            _ => {
-                close(fd);
-                return Err(Error::InvalidFrame(format!("modifier {:#x} is not usable for NV12 on this device", f.modifier)));
-            }
+            self.checked_modifier.set(Some(f.modifier));
         }
         let layouts = [
             vk::SubresourceLayout { offset: f.planes[0].offset as u64, size: 0, row_pitch: f.planes[0].stride as u64, array_pitch: 0, depth_pitch: 0 },
