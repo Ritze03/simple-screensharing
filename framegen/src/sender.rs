@@ -413,9 +413,12 @@ impl Sender {
         let fd = dup_cloexec(frame.planes[0].fd).map_err(|e| Error::InvalidFrame(format!("dup: {e}")))?;
         let imp = self.import(frame, fd)?; // takes ownership of fd (closed on failure)
         let r = self.run(Some(&imp), None);
-        unsafe {
-            self.ctx.device.destroy_image(imp.img, None);
-            self.ctx.device.free_memory(imp.mem, None);
+        // (after a lost device or a wait that timed out the GPU may still be reading it: leak it, like everything else then)
+        if !self.broken {
+            unsafe {
+                self.ctx.device.destroy_image(imp.img, None);
+                self.ctx.device.free_memory(imp.mem, None);
+            }
         }
         r
     }
@@ -624,9 +627,8 @@ impl Sender {
             }
             d.end_command_buffer(cb).map_err(vk_err("vkEndCommandBuffer"))?;
             if !estimated {
-                // (nothing was recorded for the estimate; the copies are harmless) the pair is lost, the frame still becomes `prev`
-                self.slots[cur].fresh = false;
-                self.cur = 1 - cur;
+                // Nothing is submitted, so this frame's copy is not made either: start over with the next one.
+                self.have_prev = false;
                 return Err(Error::Library("the estimate was refused".into()));
             }
             d.reset_fences(&[self.fence]).map_err(vk_err("vkResetFences"))?;

@@ -1007,6 +1007,14 @@ pub struct RoomSession {
 }
 
 impl RoomSession {
+    /// The id of the next stream we announce in this room. It stays below the range of the Motion streams (`motion::wire`): after 200 shares
+    /// in one room session the counter used to run into it.
+    fn take_stream_id(&mut self) -> StreamId {
+        let id = self.next_stream_id;
+        self.next_stream_id = (id + 1) % crate::motion::wire::MOTION_ID_FIRST;
+        id
+    }
+
     /// The emoji shown as `conn_id`'s avatar in this room, "" when there is none: ours from our own
     /// setting (so it shows at once and on a relay that predates avatars), everybody else's from the
     /// relay's list. Not checked against the drawable set: the avatar widget draws the initial for an
@@ -2474,8 +2482,7 @@ impl AppState {
         let destination_id = self.alloc_destination_id();
 
         let Some(room) = self.rooms.get_mut(&room_handle) else { return };
-        let stream_id = room.next_stream_id;
-        room.next_stream_id = room.next_stream_id.wrapping_add(1);
+        let stream_id = room.take_stream_id();
         room.destinations.push(destination_id);
         let client = room.client.clone();
 
@@ -2733,8 +2740,7 @@ impl AppState {
         }
 
         let Some(room) = self.rooms.get_mut(&room_handle) else { return };
-        let stream_id = room.next_stream_id;
-        room.next_stream_id = room.next_stream_id.wrapping_add(1);
+        let stream_id = room.take_stream_id();
         room.destinations.push(destination_id);
         let client = room.client.clone();
 
@@ -3386,8 +3392,7 @@ impl AppState {
         tracing::info!("audio share starting: capture {capture_id:?}");
 
         let Some(room) = self.rooms.get_mut(&room_handle) else { return Ok(()) };
-        let stream_id = room.next_stream_id;
-        room.next_stream_id = room.next_stream_id.wrapping_add(1);
+        let stream_id = room.take_stream_id();
         room.destinations.push(destination_id);
         let client = room.client.clone();
 
@@ -4289,8 +4294,7 @@ impl AppState {
             spec.mode.framerate()
         );
         let Some(room) = self.rooms.get_mut(&room_handle) else { return };
-        let stream_id = room.next_stream_id;
-        room.next_stream_id = room.next_stream_id.wrapping_add(1);
+        let stream_id = room.take_stream_id();
         room.destinations.push(destination_id);
         let client = room.client.clone();
 
