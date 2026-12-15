@@ -141,7 +141,8 @@ pub struct FgStats {
     pub generated_fps: f32,
     /// The refresh rate the pacer works with.
     pub refresh_hz: f32,
-    /// Smoothness delay the pacer adds to the picture, ms.
+    /// Extra delay frame generation puts between decoder and screen, ms: the pacer's hold plus about 1.5 refreshes (the paint
+    /// grid and the Vsync queue the paint loop keeps full; the normal path leaves it empty). The audio is delayed by the same amount.
     pub delay_ms: f32,
     pub pairs_matched: u64,
     pub pairs_missing: u64,

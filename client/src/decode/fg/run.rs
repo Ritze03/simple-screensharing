@@ -734,7 +734,13 @@ impl FgManager {
         if now.saturating_duration_since(run.last_report) >= REPORT_EVERY && run.refresh_hz > 0.0 {
             let inputs = PacerInputs::new(ns_since_epoch(now), run.refresh_hz);
             let r = a.pacer.status(&inputs);
-            run.delay_ms = if r.generating && !a.too_slow { a.media.delay_ms() } else { 0.0 };
+            // What frame generation really adds between decoder and screen, not just the pacer's target. Measured in the rig
+            // (release, 60 fps stream, 120 and 240 Hz, wayland frame callbacks): decoded -> paint is the target plus about half
+            // a refresh (the paint grid), and the paint loop runs at every vblank, so the Vsync queue stays full: paint -> screen
+            // is about 1.9 refreshes, one more than the normal path, which paints only when a frame is new into an empty queue.
+            // So: target + 0.5 refresh + 1 refresh. A display no faster than the stream has no target, but keeps the queue.
+            let (hold, grid) = if r.generating && !a.too_slow { (a.media.delay_ms(), 0.5) } else { (0.0, 0.0) };
+            run.delay_ms = hold + ((1.0 + grid) * 1000.0 / run.refresh_hz) as f32;
             fg.set_target_delay_us((run.delay_ms * 1000.0) as i64);
             run.last_report = now;
         }

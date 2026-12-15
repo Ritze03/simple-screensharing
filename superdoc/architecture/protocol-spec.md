@@ -228,7 +228,7 @@ what to put on the control stream **before** the first `PresenceSnapshot`, and t
 **What.** A sharer that offers *motion data* for a video stream announces a second stream of kind
 `StreamKind::Motion` next to it: `label` = the video stream's label, `width` = the **video stream's
 `stream_id`** (as u16), `height` = 0. Its datagrams are ordinary media datagrams (§6.2, §6.4: encrypted, the
-payload is `PTS ‖ motion packet`, whose layout belongs to `protocol/src/motion.rs`, not to the relay). A viewer
+payload is `PTS ‖ motion packet`, whose layout is §6.8 and belongs to `protocol/src/motion.rs`, not to the relay). A viewer
 that wants frame generation subscribes to it as to any stream; the relay never decodes it.
 
 **The problem it must not cause.** `StreamKind` is a postcard enum: a client that has never heard of variant 2
@@ -786,6 +786,50 @@ directories older than 14 days are deleted** (at start, then hourly).
 | new, box on | new | acked, batches stored |
 | new, box on | new, `SSSHARE_DIAG_UPLOAD=0` | like an older relay |
 | old / browser | new | never says Hello: no ack, no stream, relay unchanged |
+
+### 6.8 Motion payload (frame generation, 2026-12-15)
+
+The plaintext of a datagram of a `StreamKind::Motion` stream (§4.1.2) is the usual §6.4 layout with a motion packet in place of the
+codec data: `pts` (u64 BE, the wire PTS of the video frame `curr` the packet belongs to) followed by the packet below. The packet
+codec is `protocol/src/motion.rs` (`encode` / `decode`; the module docs are the truth, this is the same layout in the spec). Every
+packet **stands alone**: nothing is predicted from an earlier packet, so a lost one costs exactly one generated frame. A motion
+stream has no keyframes, no fragment cache and no NACK; a viewer that misses a packet shows the real frame for that pair.
+
+A packet describes the block motion between two consecutive *streamed* frames (`prev` -> `curr` = direction 0, `curr` -> `prev` =
+direction 1) at the streamed resolution. The viewer pairs it with the two decoded frames by the exact PTS of both (`curr` from the
+payload's `pts`, `prev` = `pts - prev_delta_us`); it never guesses.
+
+```text
+ u8   ver            = 1 (anything else: refused)
+ u8   flags          bit0 camera model follows, bit1 second vectors (v0) coded, bit2 HUD bits coded,
+                     bit3 direction 1 predicted from the negated direction 0; bits 4..7 must be 0
+ u32  prev_delta_us  curr - prev, microseconds (big-endian, like every integer here)
+ u16  width, height  stream size in pixels, 16..=8192
+ u16  gw, gh         block grid, must equal the library's: fw = rint_half_even(width / 4), gw = ceil(fw / 8)
+                     (flow scale 4, 8x8 blocks, `grid_for`), gw * gh <= 65536. 1080p: 60 x 34
+ [f32 x 6]           camera model (affine, finite), only with flags bit0
+ ...                 range-coder body to the end of the packet (header is 14 bytes without the camera)
+```
+
+**Body.** One adaptive binary range coder (LZMA style: 32-bit range, carry propagation, 12-bit probabilities, integers only so
+encoder and decoder agree bit for bit on every machine; the always-zero first byte is not sent; adaptive rate 1/(n+1.5) floored
+at 1/32; fresh models for every packet). Planes in order: v1 of direction 0, v1 of direction 1, v0 of direction 0 and 1 (flags
+bit1), HUD bits of direction 0 and 1 (flags bit2). A plane that is all zero is not sent (flag cleared).
+
+- *v1* (the regularised vector per block, whole full-resolution pixels, `|v| <= 4096`) is predicted from the median of (left, up,
+  up-left) of the same plane. With flags bit3 direction 1 is coded as `v1[1] + v1[0]` per block (predicted from the negated
+  direction 0); the encoder picks per packet. A residual component is coded as a zero flag (context: the neighbours' residual
+  sizes, for y also the x residual of the block), a raw sign bit and an adaptive Exp-Golomb code.
+- *v0* (the search's own vector where it differs from v1 by more than one flow pixel): a mask bit per block (context: left, up, the
+  other direction's mask), then `v0 - v1` coded like a v1 residual.
+- *HUD bits* (`HUD_BITS` = 1 per block and direction): defined by the codec and the library, **currently not sent**: the sender
+  leaves the plane empty (flags bit2 clear) and the viewer treats every block as "HUD" before the import (a measured loss of at most
+  0.02 dB). Raising `HUD_BITS` is a format change and needs a `VERSION` bump.
+
+The decoder treats its input as untrusted: it never panics, allocates only after the grid is validated (at most 65536 blocks, about
+1.2 MB), stops at the first sign of a corrupt or short stream and requires the packet to be consumed exactly. Size: 1.1 to 2.3
+Mbit/s on average at 1080p60, 95th percentile up to about 3 (the "about 2 Mbit/s" the UI quotes); 1.8 KB per packet on the rig's
+test pattern.
 
 ---
 

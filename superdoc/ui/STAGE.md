@@ -123,7 +123,7 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
   tile** opens it (anchored to the button or the pointer). Header (avatar, who, `label · size`, or `label · room` in
   Watched); for a watched stream with audio a Volume row `[mute][slider 0-500 %][pct]` (no Level loudness switch any
   more: it is global, a bar button now), else "No audio in this stream"; Pop out,
-  Fullscreen, Stop watching (no stats row: it is the Layout menu's). An unwatched tile's menu is Watch stream / Pop out; an audio-only sender's Listen and,
+  Fullscreen, **Frame generation** (Linux, `ui/framegen.rs::viewer_item`, a `PopItem` that keeps the menu open so the state it reaches shows; dump rect `menu.framegen`, keys `framegen on|off` and `framegen_text`; `features/video/frame-generation.md`), Stop watching (no stats row: it is the Layout menu's). An unwatched tile's menu is Watch stream / Pop out; an audio-only sender's Listen and,
   while listening, the volume row; your own tile's Stream settings… / Stop sharing. **Volume acts during the drag**
   (`tile_volume_slider` pushes `SetVolume` on every change, #135; D1) and **scrolling on the slider** moves it 5 % a notch
   up to 200 %, 10 % above (`ui::volume_slider`, `wheel_step`, #113), here and in the pop-out. *Why the exception to "local

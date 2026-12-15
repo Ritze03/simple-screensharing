@@ -167,7 +167,8 @@ pub(super) fn viewer_texts(v: &FgView) -> (String, String) {
             );
         }
         return match v.status {
-            FgStatus::Running => {
+            // The numbers come once per stats window (about 5 s): until the first one is in, "0 -> 0 fps +0 ms" would be a lie.
+            FgStatus::Running if v.stats.out_fps > 0.0 => {
                 let line = stats_text(v);
                 (line.clone(), line)
             }
@@ -226,7 +227,7 @@ pub(super) fn tooltip_line(cx: &Cx, key: StreamKey) -> Option<String> {
         return None;
     }
     Some(match v.status {
-        FgStatus::Running => format!("{}: {}", tr("ui.framegen.v_label", "Frame generation"), stats_text(&v)),
+        FgStatus::Running if v.stats.out_fps > 0.0 => format!("{}: {}", tr("ui.framegen.v_label", "Frame generation"), stats_text(&v)),
         _ => format!("{}: {}", tr("ui.framegen.v_label", "Frame generation"), tr("ui.framegen.starting", "Starting…")),
     })
 }
@@ -286,6 +287,10 @@ mod tests {
         assert!(viewer_texts(&view(false, Some(FgBlock::Failed(FgReason::NotVulkan)), FgStatus::Off, false)).0.contains("driver"));
         assert_eq!(viewer_texts(&view(true, None, FgStatus::Running, false)).0, "On · 60 → 120 fps · +20 ms");
         assert!(viewer_texts(&view(true, None, FgStatus::Starting, false)).0.starts_with("Starting"));
+        // Running, but the first stats window (about 5 s) is not in yet: no "0 -> 0 fps" numbers.
+        let mut early = view(true, None, FgStatus::Running, false);
+        early.stats = FgStats::default();
+        assert!(viewer_texts(&early).0.starts_with("Starting"));
         assert!(viewer_texts(&view(true, None, FgStatus::Off, true)).0.starts_with("Waiting"));
     }
 }

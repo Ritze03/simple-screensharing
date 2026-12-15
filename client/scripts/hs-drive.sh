@@ -316,6 +316,23 @@ case "$STEP" in
     t="${1:-0}"
     wait_rect "$VIEWER" "tile.$t"; umove "$VIEWER" "tile.$t"; wait_rect "$VIEWER" "tool.$t.more"
     uclick "$VIEWER" "tool.$t.more"; wait_rect "$VIEWER" menu.Stop_watching; uclick "$VIEWER" menu.Stop_watching ;;
+  fgoffer)
+    # sharer: flip "Offer motion data" in the stream-settings modal (frame generation, row 242). `fgoffer [live|staged]`
+    # opens the live modal (the share button) unless the staged one is already open; prints the state line, closes it.
+    n="${SHARER:-1}"
+    if [[ "$(UI_DUMP="$SCRATCH/ui$n.txt" dump_get open)" != 1 ]]; then uclick "$n" ctl.share; fi
+    modal_open; sleep 0.3
+    mclick motion.offer L12; sleep 0.8
+    log "fgoffer: $(dump_get motion_offer), state '$(dump_get motion_state)', line '$(dump_get motion_line)'"
+    if [[ "$(dump_get mode)" == live ]]; then mclick footer -48; dump_wait open 0 5 || die "fgoffer: the modal did not close"; fi
+    ;;
+  fg)
+    # viewer: open tile N's ... menu and click "Frame generation"; prints what the item says afterwards
+    t="${1:-0}"
+    wait_rect "$VIEWER" "tile.$t"; umove "$VIEWER" "tile.$t"; wait_rect "$VIEWER" "tool.$t.more"
+    uclick "$VIEWER" "tool.$t.more"; wait_rect "$VIEWER" menu.framegen; uclick "$VIEWER" menu.framegen; sleep 1.5
+    log "fg: $(UI_DUMP="$SCRATCH/ui$VIEWER.txt" dump_get framegen) / $(UI_DUMP="$SCRATCH/ui$VIEWER.txt" dump_get framegen_text)"
+    "$SELF_DIR/hs-drive.sh" key "$VIEWER" -k Escape ;;
   shot)      grim -o "${2:-$HS_OUT_VIEWER}" "${1:?FILE}" ;;
   crop)      # crop FILE OUTPUT X Y W H
     o="${2:?OUTPUT}"; read -r ox oy < <(swaymsg -t get_outputs | jq -r --arg o "$o" '.[] | select(.name==$o) | "\(.rect.x) \(.rect.y)"')
@@ -338,7 +355,7 @@ case "$STEP" in
   move)      wmove "$1" "$2" "$3" ;;
   key)       n="${1:?N}"; shift; swaymsg "[pid=$(hs_pid_of "client$n")] focus" >/dev/null; hs_type "$@" ;;
   relay-restart)
-    tmux respawn-pane -k -t "=$TMUX_SESSION:" -c "$SCRATCH/relay" "sleep ${1:-0}; exec '$RELAY_BIN' $PORT 2>>'$SCRATCH/relay.err'" ;;
+    tmux respawn-pane -k -t "=$TMUX_SESSION:" -c "$SCRATCH/relay" "sleep ${1:-0}; exec env ${HS_RELAY_ENV:-} '${HS_RELAY_BIN:-$RELAY_BIN}' $PORT 2>>'$SCRATCH/relay.err'" ;;
   tree)      swaymsg -t get_tree | jq -r '.nodes[] | select(.type=="output") | .name as $o | [.. | objects | select(.type? == "con" and .pid? != null)] | .[] | "\($o)\t\(.name)\tpid \(.pid)\t\(.rect)"' ;;
   *) die "unknown step $STEP" ;;
 esac

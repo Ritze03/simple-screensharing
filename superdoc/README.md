@@ -44,6 +44,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
   - [Viewer recovery](features/video/viewer-recovery.md): L1 / L2 / L3 escalation.
   - [Selective retransmission](features/video/selective-retransmission.md): NACK from the viewer's side.
   - [Decoder isolation](features/video/decoder-isolation.md): VA decoders in a helper process, the software fallback when the driver aborts (row 229).
+  - [Frame generation](features/video/frame-generation.md): motion data from the sharer, extra pictures on the Linux viewer; decisions, data flow, pacing and delay, limits, env switches, measurements, what is untested.
 - [Website](features/website.md): hub of the browser client. Pages in `features/website/`:
   - [The stage](features/website/stage.md): tiles, control bar, layouts, chrome, tile fullscreen, stage tests.
   - [Website on a phone](features/website/phone.md): dropouts, decoder failures, supported phones, wake lock.
