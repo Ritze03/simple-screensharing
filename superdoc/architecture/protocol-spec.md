@@ -285,6 +285,12 @@ announces ignored, exactly a relay from before):
 | new viewer (`CAP_MOTION`) | relay from before Motion | never sees Motion streams (an old relay never has one) |
 | new sharer + new viewer | with Motion | stream listed for the viewer only, subscribable, no keyframe request, forwarded unchanged |
 
+Verified against real peers (2026-12-15): a client built from the commit before the trailer and the website in
+headless Chromium each stayed joined and showed "N people, 1 sharing" in a room whose sharer also announced a
+Motion stream, both watching its video stream; a client with `CAP_MOTION` against a relay built from the commit
+before this change got no Ack and announced no Motion stream. The lab sharer is `motion_tests.rs:lab_motion_client`
+(`--ignored`, `MOTION_LAB_JOIN=<join link>`).
+
 ### 4.2 `RelayToClient`
 
 ```

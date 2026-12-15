@@ -393,3 +393,101 @@ async fn motion_streams_end_with_their_video_stream_and_with_their_owner() {
     let old_msgs = old.drain_msgs().await;
     assert!(old_msgs.iter().all(|m| !matches!(m, RelayToClient::PresenceDelta { event: PresenceEvent::StreamStopped { .. } })), "{old_msgs:?}");
 }
+
+/// Lab client for the mixed-version checks (`cargo test -p simple-screensharing-server lab_motion_client -- --ignored
+/// --nocapture`, with `MOTION_LAB_JOIN=<join link of a running room>`). It is a plain sharer that announces a Video
+/// stream, and a Motion stream when the relay acks `MOTION_TAG_HELLO`, and sends datagrams on both for
+/// `MOTION_LAB_SECS` (default 20). Prints what the relay told it. The datagram bodies are opaque filler: this
+/// checks the relay and the peers' tolerance, not decoding. Not run by default (needs a relay from outside).
+#[tokio::test]
+#[ignore = "lab: needs MOTION_LAB_JOIN (a running room)"]
+async fn lab_motion_client() {
+    let link = std::env::var("MOTION_LAB_JOIN").expect("MOTION_LAB_JOIN");
+    let secs: u64 = std::env::var("MOTION_LAB_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let caps = if std::env::var("MOTION_LAB_CAPS").is_ok_and(|v| v == "0") { Join::Caps0 } else { Join::Motion };
+    let mut parts = link.split('|');
+    let addr: std::net::SocketAddr = parts.next().unwrap().parse().expect("server addr");
+    let room_hex = parts.next().expect("room id");
+    let mut room_id: RoomId = [0; 16];
+    for (i, b) in room_id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&room_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let me: ConnId = rand_id();
+    let client = insecure_client_endpoint();
+    let p = connect(&client, addr, me, room_id, caps).await;
+    println!("LAB joined as {me:016x}, caps {}", if caps == Join::Motion { "CAP_MOTION" } else { "none" });
+    // control frames the relay sends are printed as they arrive
+    let Peer { conn, mut send, mut recv } = Peer { conn: p.conn.clone(), send: p.send, recv: p.recv };
+    let printer = tokio::spawn(async move {
+        loop {
+            let mut len = [0u8; 4];
+            if recv.read_exact(&mut len).await.is_err() {
+                println!("LAB control stream ended");
+                return;
+            }
+            let mut payload = vec![0u8; u32::from_be_bytes(len) as usize];
+            if recv.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            match decode_control_payload::<RelayToClient>(&payload) {
+                Ok(m) => println!("LAB relay says: {m:?}"),
+                Err(e) => println!("LAB undecodable frame ({} bytes): {e}", payload.len()),
+            }
+        }
+    });
+    // hello, up to 3 s
+    let mut acked = false;
+    if caps == Join::Motion {
+        for _ in 0..10 {
+            conn.send_datagram(Bytes::from_static(&[MOTION_TAG_HELLO])).unwrap();
+            if let Ok(Ok(d)) = tokio::time::timeout(Duration::from_millis(300), conn.read_datagram()).await
+                && d.as_ref() == [MOTION_TAG_ACK]
+            {
+                acked = true;
+                break;
+            }
+        }
+    }
+    println!("LAB motion ack: {acked}{}", if acked { "" } else { " (no ack: announcing the video stream only)" });
+    send_ctrl(&mut send, &ClientToRelay::AnnounceStream { stream_id: VIDEO, kind: StreamKind::Video, label: "Screen".into(), width: 1280, height: 720 }).await;
+    if acked {
+        send_ctrl(&mut send, &ClientToRelay::AnnounceStream { stream_id: MOTION, kind: StreamKind::Motion, label: "Screen".into(), width: u16::from(VIDEO), height: 0 }).await;
+    }
+    let (mut video_in, mut other_in) = (0u32, 0u32);
+    let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let mut frame = 0u32;
+    while tokio::time::Instant::now() < end {
+        let mk = |stream: u8, n: usize| {
+            let h = MediaHeader { version: WIRE_VERSION, flags: 0, conn_id: me, stream_id: stream, frame_id: frame, fragment_index: 0, fragment_count: 1 };
+            let mut b = h.pack().to_vec();
+            b.extend(std::iter::repeat_n(0x5a, n));
+            Bytes::from(b)
+        };
+        let _ = conn.send_datagram(mk(VIDEO, 600));
+        if acked {
+            let _ = conn.send_datagram(mk(MOTION, 300));
+        }
+        frame += 1;
+        let tick = tokio::time::sleep(Duration::from_millis(33));
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                _ = &mut tick => break,
+                d = conn.read_datagram() => match d {
+                    Ok(d) if d.len() > MEDIA_HEADER_LEN => video_in += 1,
+                    Ok(_) => other_in += 1,
+                    Err(e) => { println!("LAB connection lost: {e}"); return; }
+                }
+            }
+        }
+    }
+    println!("LAB sent {frame} frames on each announced stream; received {video_in} media-sized and {other_in} short datagrams");
+    send_ctrl(&mut send, &ClientToRelay::StopStream { stream_id: VIDEO }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    printer.abort();
+}
+
+fn rand_id() -> ConnId {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    t ^ (u64::from(std::process::id()) << 40) | 1 << 63
+}
