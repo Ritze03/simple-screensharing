@@ -825,6 +825,8 @@ pub struct WantedStream {
     /// The viewer's frame-generation switch for this stream, carried over so a reconnect or a restarted share switches it
     /// on again by itself (`session/frame_generation.rs`).
     pub frame_generation: bool,
+    /// The viewer switched frame generation off for this stream by hand: it stays off across the reconnect.
+    pub fg_manual_off: bool,
 }
 
 /// Find the stream that `wanted` now refers to: an announced stream of the
@@ -1004,6 +1006,9 @@ pub struct RoomSession {
 
     /// The viewer's frame-generation state of the watched video streams that have a wish or a leftover (`session/frame_generation.rs`).
     pub(crate) fg: HashMap<(ConnId, StreamId), frame_generation::FgWatch>,
+    /// The viewer's remembered frame-generation choice (`AppState::frame_generation_saved`), copied in every pass: a video watch that
+    /// begins while it is on becomes a candidate for the one slot.
+    pub(crate) fg_saved: bool,
 }
 
 impl RoomSession {
@@ -1046,6 +1051,7 @@ impl RoomSession {
                     label: info.label.clone(),
                     volume_percent: self.audio_volume_by_owner.get(&key.0).copied(),
                     frame_generation: self.frame_generation_wish(key.0, key.1),
+                    fg_manual_off: self.frame_generation_manual_off(key.0, key.1),
                 });
             }
         }
@@ -1060,6 +1066,7 @@ impl RoomSession {
                     label: info.label.clone(),
                     volume_percent: self.audio_volume_by_owner.get(&key.0).copied(),
                     frame_generation: false,
+                    fg_manual_off: false,
                 });
             }
         }
@@ -1117,9 +1124,7 @@ impl RoomSession {
                 if let Some(entry) = self.watches.lock().unwrap().get_mut(&(owner, stream_id)) {
                     entry.resumed = true;
                 }
-                if wanted.frame_generation {
-                    self.set_frame_generation_wish(owner, stream_id, true);
-                }
+                self.restore_frame_generation(owner, stream_id, wanted.frame_generation, wanted.fg_manual_off);
             }
             // Audio rides along with its owner's video watch
             // (`sync_audio_watches`); only a sender with no video needs an
@@ -1157,6 +1162,7 @@ impl RoomSession {
                 label: info.label.clone(),
                 volume_percent: self.audio_volume_by_owner.get(&owner).copied(),
                 frame_generation: self.frame_generation_wish(owner, stream_id),
+                fg_manual_off: self.frame_generation_manual_off(owner, stream_id),
             })
         };
         if self.watches.lock().unwrap().remove(&key).is_none() {
@@ -1485,7 +1491,7 @@ impl RoomSession {
         if let Some(entry) = &removed {
             // Frame generation of this stream ends with the watch (the pipeline's one-at-a-time claim is released, the
             // motion subscription is dropped with the entry).
-            if self.fg.remove(&key).is_some() {
+            if self.fg.remove(&key).is_some_and(|f| f.wish || f.applied) {
                 entry.decoder.lock().unwrap().frames().set_frame_generation(false);
             }
         }
@@ -1516,6 +1522,7 @@ impl RoomSession {
                         },
                     );
                     self.watch_error = None;
+                    self.note_new_video_watch(owner, stream_id);
 
                     let client = self.client.clone();
                     tokio::spawn(async move {
@@ -1778,6 +1785,9 @@ pub struct AppState {
     /// levelling of every watched audio stream (`leveller.rs`). On by default. Applied live through
     /// the process-wide `leveller::ENABLED` switch. See `rooms::AppSettings::level_loudness`.
     pub level_loudness: bool,
+    /// The viewer's remembered frame-generation choice (persisted, default off): the last time the user switched it on or off
+    /// by hand. Streams watched from then on start with it. See `session/frame_generation.rs`, `rooms::AppSettings::frame_generation`.
+    pub frame_generation_saved: bool,
     /// Settings > Sounds > Volume (persisted, task I9): the volume of the notification sounds, percent,
     /// separate from every stream's volume. 0 = silent. Applied live through `sounds::set_volume`.
     /// See `rooms::AppSettings::sound_volume`, `sounds.rs`.
@@ -2050,6 +2060,7 @@ impl Default for AppState {
             send_diagnostics: settings.send_diagnostics,
             audio_gain: settings.audio_gain(),
             level_loudness: settings.level_loudness,
+            frame_generation_saved: settings.frame_generation,
             sound_volume: settings.sound_volume.min(crate::sounds::MAX_VOLUME),
             emoji: settings.emoji,
             webcam: settings.webcam,
@@ -4683,6 +4694,7 @@ impl AppState {
                 resume_after_stop: Vec::new(),
                 in_call: false,
                 fg: HashMap::new(),
+                fg_saved: false,
             },
         );
     }
@@ -4906,10 +4918,12 @@ impl AppState {
     pub fn drain_events(&mut self, ctx: &egui::Context) {
         let mut closed: Vec<(RoomHandle, String)> = Vec::new();
         let mut sounds: Vec<crate::sounds::Sound> = Vec::new();
+        let fg_saved = self.frame_generation_saved;
         let AppState { rooms, captures, .. } = self;
 
         for (handle, room) in rooms.iter_mut() {
             let handle = *handle;
+            room.fg_saved = fg_saved;
             while let Ok(event) = room.event_rx.try_recv() {
                 match event {
                     ClientEvent::PresenceDelta(PresenceEvent::MemberJoined(member)) => {
@@ -5065,6 +5079,9 @@ impl AppState {
             // Frame generation of watched streams follows its switch and the sharer's motion data (a no-op when nothing is wished).
             room.sync_frame_generation();
         }
+
+        // The one frame-generation slot goes to the first candidate that can use it (across rooms).
+        self.assign_auto_frame_generation();
 
         crate::sounds::play_all(&sounds);
         for (handle, reason) in closed {
@@ -7376,7 +7393,7 @@ mod reconnect_tests {
     }
 
     fn wanted(name: &str, kind: StreamKind, label: &str) -> WantedStream {
-        WantedStream { owner_name: name.to_string(), kind, label: label.to_string(), volume_percent: None, frame_generation: false }
+        WantedStream { owner_name: name.to_string(), kind, label: label.to_string(), volume_percent: None, frame_generation: false, fg_manual_off: false }
     }
 
     // ---- policy ----------------------------------------------------------

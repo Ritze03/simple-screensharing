@@ -466,6 +466,11 @@ pub struct AppSettings {
     /// key gets it on.
     #[serde(default = "AppSettings::default_level_loudness")]
     pub level_loudness: bool,
+    /// The viewer's remembered frame-generation choice: switched on by hand = streams watched later start with it; switched off by
+    /// hand = they do not. Off by default; an old file without the key gets off. Linux only, ignored elsewhere
+    /// (`session/frame_generation.rs`).
+    #[serde(default)]
+    pub frame_generation: bool,
     /// Settings > Sounds > Volume (task I9): how loud the notification sounds are, percent 0-100 (0 = silent),
     /// separate from every stream's volume. A file from before the setting gets 50; a larger value is read as 100.
     #[serde(default = "AppSettings::default_sound_volume")]
@@ -672,6 +677,7 @@ impl Default for AppSettings {
             send_diagnostics: false,
             audio_gain: Self::default_audio_gain(),
             level_loudness: true,
+            frame_generation: false,
             sound_volume: Self::default_sound_volume(),
             emoji: String::new(),
             audio_exclusions: Self::default_audio_exclusions(),
@@ -1142,6 +1148,7 @@ mod tests {
             send_diagnostics: true,
             audio_gain: 1.5,
             level_loudness: false,
+            frame_generation: true,
             sound_volume: 35,
             emoji: "🦊".to_string(),
             audio_exclusions: vec!["Teams".to_string()],
@@ -1227,6 +1234,18 @@ mod tests {
         assert!(old.auto_watch, "a file from before the option keeps the default, on");
         let off: AppSettings = toml::from_str("auto_watch = false\n").unwrap();
         assert!(!off.auto_watch);
+    }
+
+    #[test]
+    fn frame_generation_choice_defaults_to_off_and_old_files_load_unchanged() {
+        assert!(!AppSettings::default().frame_generation);
+        let old: AppSettings = toml::from_str("language = \"de\"\nlevel_loudness = false\n").unwrap();
+        assert!(!old.frame_generation, "a file from before the setting gets off");
+        assert_eq!(old.language, "de");
+        let on: AppSettings = toml::from_str("frame_generation = true\n").unwrap();
+        assert!(on.frame_generation);
+        // A file with a key from a later version still loads (no deny_unknown_fields).
+        assert!(toml::from_str::<AppSettings>("frame_generation = true\nsome_future_key = 3\n").is_ok());
     }
 
     #[test]
