@@ -34,7 +34,7 @@
 //! live session's join string against a key across such a change.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -274,7 +274,7 @@ impl RoomStore {
 /// configure), so the binary checks the surface's capabilities before eframe
 /// configures it and relaunches with `AutoVsync` when the mode is missing
 /// (see `main.rs`'s `wgpu_configuration`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresentationMode {
     /// Vsync-locked to the display refresh rate (Fifo), no tearing —
     /// egui-wgpu's own default. Was this app's default until 2026-10-14.
@@ -284,7 +284,8 @@ pub enum PresentationMode {
     /// No vsync ceiling, no tearing: swaps into a single-slot buffer instead
     /// of waiting for the next vblank rather than queuing several frames.
     ///
-    /// The default. `Why:` eframe presents its viewports serially on one
+    /// The default on Windows (on Linux Vsync is, since frame generation needs it, see [`PresentationMode::default`]).
+    /// `Why:` eframe presents its viewports serially on one
     /// thread, and with Fifo every present blocks until that window's own
     /// vblank. With a pop-out window open and a stream faster than the
     /// monitor refresh, the windows starve each other: measured on a 120 Hz
@@ -294,8 +295,15 @@ pub enum PresentationMode {
     /// apply, see `superdoc/features/presentation-modes.md`). Only affects
     /// settings files without a stored mode: every save writes the whole
     /// `AppSettings`, so an existing user's stored `AutoVsync` is kept.
-    #[default]
     Mailbox,
+}
+
+impl Default for PresentationMode {
+    /// Linux: Vsync, because frame generation (Linux only) needs a vsync-locked paint loop. Elsewhere: Mailbox.
+    /// See `superdoc/features/presentation-modes.md` "Vsync again on Linux".
+    fn default() -> Self {
+        if cfg!(target_os = "linux") { Self::AutoVsync } else { Self::Mailbox }
+    }
 }
 
 impl PresentationMode {
@@ -306,7 +314,7 @@ impl PresentationMode {
         match self {
             Self::AutoVsync => "Vsync",
             Self::Immediate => "Immediate (no vsync)",
-            Self::Mailbox => "Mailbox (default, no vsync, no tearing)",
+            Self::Mailbox => "Mailbox (no vsync, no tearing)",
         }
     }
 
@@ -364,6 +372,11 @@ pub struct AppSettings {
     /// See `superdoc/features/presentation-modes.md`.
     #[serde(default)]
     pub presentation_mode: PresentationMode,
+    /// The one-time switch to Vsync (Linux, frame generation) has been done: set by [`AppSettings::migrate_presentation`]
+    /// (or from the start on a fresh install, [`AppSettings::default`]). A file without the key is an older one that
+    /// has not had it yet. Never cleared, so the user's later choice is never touched again.
+    #[serde(default)]
+    pub presentation_default_applied: bool,
     /// Which bandwidth mode the Stream Control tab is in.
     #[serde(default)]
     pub bandwidth_mode: BandwidthMode,
@@ -592,6 +605,10 @@ pub struct StartStreamDefaults {
     /// "720p", and 720p means the same on every screen (`capture::destination::size_for_tier`).
     #[serde(default)]
     pub resolution_height: u32,
+    /// "Offer motion data" (frame generation for viewers on Linux), saved like the other stream settings so the next
+    /// share starts with it as it was left. A file that predates it gets off. It is not part of a preset.
+    #[serde(default)]
+    pub offer_motion: bool,
 }
 
 impl StartStreamDefaults {
@@ -631,6 +648,7 @@ impl Default for StartStreamDefaults {
             gop_millis: t.gop_millis,
             codec: VideoCodec::default(),
             resolution_height: 0,
+            offer_motion: false,
         }
     }
 }
@@ -640,6 +658,8 @@ impl Default for AppSettings {
         Self {
             language: Self::default_language(),
             presentation_mode: PresentationMode::default(),
+            // A fresh install starts on the new default: nothing to migrate.
+            presentation_default_applied: true,
             bandwidth_mode: BandwidthMode::default(),
             absolute_total_kbps: Self::default_absolute_total_kbps(),
             destination_floor_kbps: Self::default_destination_floor_kbps(),
@@ -764,6 +784,67 @@ impl AppSettings {
         }
         let contents = toml::to_string_pretty(self).context("failed to serialize app settings")?;
         fs::write(&path, contents).with_context(|| format!("failed to write app settings to {}", path.display()))
+    }
+}
+
+/// What [`AppSettings::migrate_presentation_at`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresentationMigration {
+    /// Nothing to do: not Linux, a fresh install (no file: the defaults are already Vsync with the marker set) or already done.
+    NotNeeded,
+    /// The file now says Vsync with the marker set.
+    Applied,
+    /// The file could not be read, parsed or written (the reason). It was left exactly as it was, and the marker stays unset,
+    /// so a later start tries again; no choice of the user is overridden because nothing was changed.
+    Skipped(String),
+}
+
+impl AppSettings {
+    /// The one-time switch to Vsync (Linux only, because frame generation needs it), run at start-up before the presentation
+    /// mode is read. See [`Self::migrate_presentation_at`] and `superdoc/features/presentation-modes.md`.
+    pub fn migrate_presentation() -> PresentationMigration {
+        Self::migrate_presentation_at(&Self::config_path(), cfg!(target_os = "linux"))
+    }
+
+    /// [`Self::migrate_presentation`] on an explicit file (what the tests drive).
+    ///
+    /// A settings file that has no `presentation_default_applied = true` is from before the switch: its presentation mode
+    /// becomes Vsync and the marker is written, in the same file write, so the next start finds the marker and never
+    /// touches the mode again (whatever the user picked after is theirs). The file is edited as a TOML table, so every
+    /// other key survives as it is, and written through a temporary file and a rename, so a failed write leaves the old
+    /// file whole. A missing file is a fresh install (nothing to do: the defaults are Vsync with the marker set); a file
+    /// that cannot be read or parsed is left alone (`Skipped`): rewriting it could lose what is in it.
+    pub fn migrate_presentation_at(path: &Path, linux: bool) -> PresentationMigration {
+        if !linux {
+            return PresentationMigration::NotNeeded;
+        }
+        let contents = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PresentationMigration::NotNeeded,
+            Err(e) => return PresentationMigration::Skipped(format!("cannot read {}: {e}", path.display())),
+        };
+        let mut table: toml::Table = match toml::from_str(&contents) {
+            Ok(t) => t,
+            Err(e) => return PresentationMigration::Skipped(format!("cannot parse {}: {e}", path.display())),
+        };
+        if table.get("presentation_default_applied").and_then(toml::Value::as_bool) == Some(true) {
+            return PresentationMigration::NotNeeded;
+        }
+        table.insert("presentation_mode".into(), toml::Value::String("AutoVsync".into()));
+        table.insert("presentation_default_applied".into(), toml::Value::Boolean(true));
+        let out = match toml::to_string_pretty(&table) {
+            Ok(o) => o,
+            Err(e) => return PresentationMigration::Skipped(format!("cannot serialize settings: {e}")),
+        };
+        let tmp = path.with_extension("toml.tmp");
+        let written = fs::write(&tmp, out).and_then(|()| fs::rename(&tmp, path));
+        match written {
+            Ok(()) => PresentationMigration::Applied,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                PresentationMigration::Skipped(format!("cannot write {}: {e}", path.display()))
+            }
+        }
     }
 }
 
@@ -1025,11 +1106,13 @@ mod tests {
         assert_eq!(AppSettings::default().language, "en");
     }
 
-    /// Mailbox is the default since 2026-10-14 (see `PresentationMode::Mailbox`'s
-    /// `Why:`: Fifo starves the main window while a pop-out shows a fast stream).
+    /// Mailbox was the default from 2026-10-14 (see `PresentationMode::Mailbox`'s `Why:`: Fifo starves the main
+    /// window while a pop-out shows a fast stream); on Linux Vsync is again, for frame generation.
     #[test]
-    fn app_settings_defaults_to_mailbox() {
-        assert_eq!(AppSettings::default().presentation_mode, PresentationMode::Mailbox);
+    fn app_settings_default_presentation_mode_per_platform() {
+        let want = if cfg!(target_os = "linux") { PresentationMode::AutoVsync } else { PresentationMode::Mailbox };
+        assert_eq!(AppSettings::default().presentation_mode, want);
+        assert!(AppSettings::default().presentation_default_applied, "a fresh install has nothing to migrate");
     }
 
     #[test]
@@ -1037,6 +1120,7 @@ mod tests {
         let settings = AppSettings {
             language: "de".to_string(),
             presentation_mode: PresentationMode::Mailbox,
+            presentation_default_applied: true,
             bandwidth_mode: BandwidthMode::Absolute,
             absolute_total_kbps: 12_345,
             destination_floor_kbps: 750,
@@ -1225,7 +1309,145 @@ mod tests {
     #[test]
     fn app_settings_missing_presentation_mode_defaults() {
         let parsed: AppSettings = toml::from_str("language = \"de\"\n").unwrap();
-        assert_eq!(parsed.presentation_mode, PresentationMode::Mailbox);
+        assert_eq!(parsed.presentation_mode, PresentationMode::default());
+        assert!(!parsed.presentation_default_applied, "an older file has not been migrated");
+    }
+
+    // ----- the one-time switch to Vsync (frame generation needs it) -----
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sss-presentation-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn migrate(name: &str, file: Option<&str>) -> (PresentationMigration, Option<String>, PathBuf) {
+        let dir = scratch_dir(name);
+        let path = dir.join("settings.toml");
+        if let Some(f) = file {
+            fs::write(&path, f).unwrap();
+        }
+        let r = AppSettings::migrate_presentation_at(&path, true);
+        let after = fs::read_to_string(&path).ok();
+        (r, after, dir)
+    }
+
+    fn mode_in(file: &str) -> PresentationMode {
+        toml::from_str::<AppSettings>(file).unwrap().presentation_mode
+    }
+
+    #[test]
+    fn migration_moves_an_old_mailbox_file_to_vsync_and_keeps_everything_else() {
+        let old = "language = \"de\"\npresentation_mode = \"Mailbox\"\ndisplay_name = \"mo\"\nsome_future_key = 7\n\n[start_stream_defaults]\nframerate = 144\nbitrate_kbps = 9000\n";
+        let (r, after, dir) = migrate("mailbox", Some(old));
+        assert_eq!(r, PresentationMigration::Applied);
+        let after = after.unwrap();
+        assert_eq!(mode_in(&after), PresentationMode::AutoVsync);
+        let parsed: AppSettings = toml::from_str(&after).unwrap();
+        assert!(parsed.presentation_default_applied);
+        assert_eq!((parsed.language.as_str(), parsed.display_name.as_str()), ("de", "mo"));
+        assert_eq!(parsed.start_stream_defaults.framerate, 144);
+        assert!(after.contains("some_future_key"), "keys this version does not know survive the rewrite");
+        assert!(!dir.join("settings.toml.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_moves_an_old_immediate_file_to_vsync() {
+        let (r, after, dir) = migrate("immediate", Some("presentation_mode = \"Immediate\"\n"));
+        assert_eq!(r, PresentationMigration::Applied);
+        assert_eq!(mode_in(&after.unwrap()), PresentationMode::AutoVsync);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_gives_a_file_without_the_field_vsync_explicitly() {
+        let (r, after, dir) = migrate("nofield", Some("language = \"en\"\n"));
+        assert_eq!(r, PresentationMigration::Applied);
+        let after = after.unwrap();
+        assert!(after.contains("AutoVsync"), "written out, not left to a default that could change");
+        assert_eq!(mode_in(&after), PresentationMode::AutoVsync);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The marker is the whole point: a choice made after the switch is never touched again, on any later start.
+    #[test]
+    fn migration_with_the_marker_present_never_touches_a_later_choice() {
+        let file = "presentation_mode = \"Mailbox\"\npresentation_default_applied = true\n";
+        let (r, after, dir) = migrate("marker", Some(file));
+        assert_eq!(r, PresentationMigration::NotNeeded);
+        assert_eq!(after.as_deref(), Some(file), "not even rewritten");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_then_a_manual_choice_survives_the_next_start() {
+        let dir = scratch_dir("manual");
+        let path = dir.join("settings.toml");
+        fs::write(&path, "presentation_mode = \"Mailbox\"\n").unwrap();
+        assert_eq!(AppSettings::migrate_presentation_at(&path, true), PresentationMigration::Applied);
+        // The user picks Immediate in Settings: the whole struct is saved (load, change, write).
+        let mut s: AppSettings = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(s.presentation_mode, PresentationMode::AutoVsync);
+        s.presentation_mode = PresentationMode::Immediate;
+        fs::write(&path, toml::to_string_pretty(&s).unwrap()).unwrap();
+        // Next start.
+        assert_eq!(AppSettings::migrate_presentation_at(&path, true), PresentationMigration::NotNeeded);
+        assert_eq!(mode_in(&fs::read_to_string(&path).unwrap()), PresentationMode::Immediate);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_leaves_a_corrupt_file_alone_and_does_not_mark_it() {
+        let junk = "this is [not toml = = =\n";
+        let (r, after, dir) = migrate("corrupt", Some(junk));
+        assert!(matches!(r, PresentationMigration::Skipped(_)), "{r:?}");
+        assert_eq!(after.as_deref(), Some(junk));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_with_no_file_is_a_fresh_install_that_needs_nothing() {
+        let (r, after, dir) = migrate("fresh", None);
+        assert_eq!(r, PresentationMigration::NotNeeded);
+        assert!(after.is_none(), "nothing is written for a fresh install");
+        let fresh = AppSettings::default();
+        assert!(fresh.presentation_default_applied);
+        assert_eq!(fresh.presentation_mode, PresentationMode::AutoVsync);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A file that cannot be written (the directory is read-only, so the temporary file fails) stays exactly as it was and
+    /// is not marked, so the choice is neither lost nor decided for the user.
+    #[test]
+    #[cfg(unix)]
+    fn migration_with_an_unwritable_directory_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("readonly");
+        let path = dir.join("settings.toml");
+        let old = "presentation_mode = \"Mailbox\"\n";
+        fs::write(&path, old).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let r = AppSettings::migrate_presentation_at(&path, true);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // (a process that may write anyway, such as root, would have applied it)
+        if r != PresentationMigration::Applied {
+            assert!(matches!(r, PresentationMigration::Skipped(_)), "{r:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert!(!dir.join("settings.toml.tmp").exists());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_is_for_linux_only() {
+        let dir = scratch_dir("windows");
+        let path = dir.join("settings.toml");
+        fs::write(&path, "presentation_mode = \"Mailbox\"\n").unwrap();
+        assert_eq!(AppSettings::migrate_presentation_at(&path, false), PresentationMigration::NotNeeded);
+        assert_eq!(mode_in(&fs::read_to_string(&path).unwrap()), PresentationMode::Mailbox);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// Same missing-field tolerance as above, for `max_jitter_buffer_ms`
@@ -1285,6 +1507,7 @@ mod tests {
                 gop_millis: 250,
                 codec: crate::capture::VideoCodec::H265,
                 resolution_height: 720,
+                offer_motion: true,
             },
             ..AppSettings::default()
         };

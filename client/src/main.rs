@@ -250,6 +250,18 @@ fn run() -> anyhow::Result<()> {
     // reconfiguration once the window exists, so a change made in the
     // settings modal is picked up on the *next* launch, not live. See
     // `superdoc/features/presentation-modes.md`.
+    //
+    // On Linux the mode is switched to Vsync once (frame generation needs it), BEFORE it is read, so that very start
+    // already runs on it; the file records that it happened and the user's later choice is never touched again.
+    match simple_screensharing_client::rooms::AppSettings::migrate_presentation() {
+        simple_screensharing_client::rooms::PresentationMigration::Applied => {
+            tracing::info!("presentation mode switched to Vsync once (frame generation needs it)");
+        }
+        simple_screensharing_client::rooms::PresentationMigration::Skipped(why) => {
+            tracing::warn!("presentation mode left as it is, the settings file could not be updated: {why}");
+        }
+        simple_screensharing_client::rooms::PresentationMigration::NotNeeded => {}
+    }
     let presentation_mode = if std::env::var_os(PRESENT_FALLBACK_ENV).is_some() {
         PresentationMode::AutoVsync
     } else {

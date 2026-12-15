@@ -213,7 +213,8 @@ fn stream_nums(cx: &Cx, key: StreamKey) -> (Nums, String) {
             ("dropped", &stats.access_units_dropped.to_string()),
         ],
     );
-    (nums, format!("{res} · {}\n{tip}", fmt_kbps(kbps)))
+    let fg = crate::ui::framegen::tooltip_line(cx, key).map(|l| format!("\n{l}")).unwrap_or_default();
+    (nums, format!("{res} · {}\n{tip}{fg}", fmt_kbps(kbps)))
 }
 
 /// Room the three round buttons and their gaps take at the top right (3 x 29 + 2 x 4 + the tile's own gap).

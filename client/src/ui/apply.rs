@@ -277,6 +277,10 @@ impl App {
             UiAction::SetVolume { stream: (room, owner, stream), volume_percent, muted } => {
                 self.state.set_volume(room, owner, stream, volume_percent, muted);
             }
+            UiAction::SetFrameGeneration { stream: (room, owner, stream), on } => {
+                self.state.set_frame_generation(room, owner, stream, on);
+            }
+            UiAction::SetOfferMotion { capture, on } => self.state.set_offer_motion(capture, on),
 
             // --- sharing -------------------------------------------------
             UiAction::StageShare(room) => self.stage_share(room, false),
