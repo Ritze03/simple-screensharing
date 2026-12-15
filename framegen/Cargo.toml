@@ -1,0 +1,15 @@
+[package]
+name = "simple-screensharing-framegen"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+description = "Frame generation (vendored V3.5 library): viewer synthesis, pacing, and the sender-side motion estimator"
+# The C++ sources, shaders and compiled SPIR-V live in ../third_party/frame-gen-ritz (see its README).
+
+[build-dependencies]
+cc = "1"
+
+# Everything is Linux-only: on other targets the crate is an empty library.
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "=0.38.0"
+libc = "0.2"

@@ -1,0 +1,132 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// MotionVersion::V3, build step Y1 (gpu/V3.md section 3.14): the two flows projected to sample time t by fixed-point gather, once per flow px.
+// Dispatch ceil(fw / 8) x ceil(fh / 8) x nInt (z = the interior sample slot; sample k = pc.iter + z has t_k = t0 + (t1 - t0)(k + 0.5)/n, as
+// v3_synth), workgroup 8x8, one output position m (flow px) per thread. Reads FF[0..1], MAP[0..1], G; writes TF[z].
+//   hypothesis A (prev's side): p = m - t F01'(m), then twice p = m - t F01'(p) (bilinear FF[0]); gA = F01'(p); residual rA = |p + t gA - m|;
+//     holeA = smoothstep(0.75, 2.0, rA) (nothing of prev lands at m); the maps at the flow px nearest to p give oA, uA (3.11, the runtime knobs);
+//   hypothesis B (curr's side): q = m - (1 - t) F10'(q) likewise with FF[1], gB = F10'(q), rB = |q + (1 - t) gB - m|, holeB, oB, uB.
+//   oA / oB are the garbage-corrected occlusion o_eff = o (1 - g) (a broad inconsistent region is bad flow, smeared by u, not an occlusion strip).
+// The record (4 words per flow px, float bits): w0 = packHalf2x16(gA), w1 = packHalf2x16(gB), w2 = packUnorm4x8(oA, holeA, uA, 0),
+// w3 = packUnorm4x8(oB, holeB, uB, 0).
+// G.failMix f (v3_decide, Y2; 0 until then): the vectors become mix(estimated, camera model, f), u = max(u, f), o and hole x (1 - f). G.mode == 1
+// (scene cut, Y2): nothing is written (the synth copies a real frame). Thread (0,0,0) of the dispatch writes u[0] = G.unsureCopy (f = 1: W H).
+#include "common.glsl"
+#include "v3_common.glsl"
+#include "v3_maps.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// the filled field FF[dir] at a flow-px position q (index coordinates), bilinear, clamped to the frame
+vec2 ffBil(int dir, vec2 q) {
+    const int N = pc.fw * pc.fh;
+    q = clamp(q, vec2(0.0), vec2(float(pc.fw - 1), float(pc.fh - 1)));
+    const ivec2 i0 = ivec2(floor(q));
+    const vec2 a = q - vec2(i0);
+    const ivec2 i1 = min(i0 + 1, ivec2(pc.fw - 1, pc.fh - 1));
+    const int base = pc.fdOff + 4 * N + dir * 2 * N;
+    const int a00 = base + 2 * (i0.y * pc.fw + i0.x), a10 = base + 2 * (i0.y * pc.fw + i1.x), a01 = base + 2 * (i1.y * pc.fw + i0.x), a11 = base + 2 * (i1.y * pc.fw + i1.x);
+    const vec2 v00 = vec2(fl[a00], fl[a00 + 1]), v10 = vec2(fl[a10], fl[a10 + 1]), v01 = vec2(fl[a01], fl[a01 + 1]), v11 = vec2(fl[a11], fl[a11 + 1]);
+    return mix(mix(v00, v10, a.x), mix(v01, v11, a.x), a.y);
+}
+
+// (tuning D3) a garbage region's vector is taken for the camera model's where it is far from it: a ramp over the vector difference (flow px)
+const float V3_GARB0 = 20.0, V3_GARB1 = 50.0;
+const float SM = 8.0;
+const float V3_XF0 = 1.5, V3_XF1 = 4.0;   // (task 103) the histogram distance D over which a failed pair becomes a cross-fade (fast pans: D <= 0.8; unrelated frames 2..14)
+const float V3_SM0 = 0.3, V3_SM1 = 0.7;   // (tuning 3) the unsure value over which the vector low-pass ramps in
+const float V3_INC0 = 8.0, V3_INC1 = 32.0, V3_INCU = 0.9, V3_INCP = 0.9;   // (tuning 3) incoherence ramp (mean vector distance, flow px), its unsure value and its pull toward the camera model
+
+// one hypothesis: dir 0 = A (prev's side, time weight tt = t), dir 1 = B (curr's side, tt = 1 - t); returns g, and the hole / occlusion / unsure values
+void hyp(int dir, float tt, vec2 m, float f, out vec2 gv, out vec3 ohu) {
+    vec2 p = m - tt * ffBil(dir, m);
+    p = m - tt * ffBil(dir, p);
+    p = m - tt * ffBil(dir, p);
+    gv = ffBil(dir, p);
+    const float r = length(p + tt * gv - m);
+    const ivec2 pi = clamp(ivec2(floor(p + 0.5)), ivec2(0), ivec2(pc.fw - 1, pc.fh - 1));
+    const V3Map mp = v3MapUnpack(ax[mapOff(dir) + pi.y * pc.fw + pi.x]);
+    float o = v3OccEff(v3Occ(mp.e, length(gv), pc.occlSoft), mp.g);
+    float un = v3UnsureOf(mp.cost, o, mp.amb, mp.g, pc.unsure);
+    vec2 gc = camModel(m);
+    if (dir == 1) gc = -camModel(m - gc);   // F10: the content at curr position m came from m - d(m)
+    {   // (tuning 3) incoherence: the 8 taps on a ring of +-SM flow px (a box wider than a block, 8): the mean distance of their vectors from this one. Where the neighbouring
+        // blocks carry unrelated vectors (garbage, or an edge between motions) the field the synth smears along is low-passed (the box mean) and pulled softly toward the camera
+        // model, and the pixel is unsure (smear). The ramps are over the mean distance in flow px.
+        vec2 a = vec2(0.0);
+        float dev = 0.0, agree = 0.0;
+        for (int k = 0; k < 9; k++)
+            if (k != 4) {
+                const vec2 v = ffBil(dir, p + SM * vec2(float(k % 3 - 1), float(k / 3 - 1)));
+                a += v;
+                dev += length(v - gv);
+                agree += 1.0 - smoothstep(2.0, 6.0, length(v - gv));
+            }
+        const float inc = smoothstep(V3_INC0, V3_INC1, dev * 0.125);
+        un = max(un, V3_INCU * inc);
+        // (tuning 2) the fill's guess may differ pixel to pixel: low-pass it; (tuning 3) likewise where the pixel is unsure or incoherent
+        const float sm = smoothstep(0.2, 0.8, v3Occ(mp.e, length(gv), pc.occlSoft));
+        gv = mix(gv, (gv + a) * (1.0 / 9.0), sm);
+        // a vector that few of its 8 neighbours agree with (an isolated block of garbage, not one side of an edge between two coherent motions) is pulled toward the camera model
+        gv = mix(gv, gc, inc * max(1.0 - smoothstep(0.1, 0.4, agree * 0.125), 0.0) * smoothstep(40.0, 90.0, length(gv - gc)) * V3_INCP);
+    }
+    float hole = smoothstep(0.75, 2.0, r);
+    // the estimate failed: toward the camera model, softly. (tuning D1/D3) per pixel: where the pixel is itself unsure (f, the pair's share of failed pixels, x u), and
+    // wherever the garbage measure g says the vectors around are incoherent (content entering at the edge, a region without a partner): there the camera model is the
+    // best neighbouring motion there is, and the garbage vector would drag content in from far away
+    if (f > 0.0 || mp.g > 0.0) {
+        const float fu = f * un;   // (tuning D1) the pair fallback acts where the pixel is itself unsure, not on the whole frame
+        // (tuning D3) a garbage region's vector is replaced by the camera model's where it is far from it (it would drag content in from far away); o and hole stay as the
+        // estimate flagged them: the hypothesis is still doubtful, only the direction its smear runs along is now a plausible one
+        const vec2 src = vec2(m) + (dir == 1 ? gc : -gc);   // where the content came from in the other frame, had it moved with the camera: outside the frame = content entering (A: prev side, B: curr side)
+        const float ent = smoothstep(-8.0, 24.0, max(max(-src.x, src.x - float(pc.fw - 1)), max(-src.y, src.y - float(pc.fh - 1))));
+        const float fg = ent * max(smoothstep(0.7, 1.0, mp.g), v3Occ(mp.e, length(gv), pc.occlSoft)) * smoothstep(V3_GARB0, V3_GARB1, length(gv - gc));
+        gv = mix(gv, gc, fg);
+        o *= 1.0 - max(fu, 0.5 * fg);
+        hole *= 1.0 - max(fu, 0.5 * fg);
+    }
+    ohu = vec3(o, hole, un);
+}
+
+void main() {
+    const ivec2 m = ivec2(gl_GlobalInvocationID.xy);
+    const uint gz = gl_GlobalInvocationID.z;
+    const int g = gOff();
+    if (m.x == 0 && m.y == 0 && gz == 0u) {
+        const float f0 = uintBitsToFloat(ax[g + G_FAIL_MIX]);
+        u[0] = f0 >= 1.0 ? uint(pc.W) * uint(pc.H) : ax[g + G_UNSURE_COPY];
+    }
+    if (m.x >= pc.fw || m.y >= pc.fh) return;
+    if (ax[g + G_MODE] == 1u) return;   // scene cut (Y2): the synth copies a real frame
+    const int k = pc.iter + int(gz);
+    const float t = uintBitsToFloat(ax[g + G_TK + k]);   // the host's t_k (double arithmetic, so that a blur sample equals recordSynth(t_k) exactly)
+    const float f = clamp(uintBitsToFloat(ax[g + G_FAIL_MIX]), 0.0, 1.0);
+    vec2 gA, gB;
+    vec3 a, b;
+    hyp(0, t, vec2(m), f, gA, a);
+    hyp(1, 1.0 - t, vec2(m), f, gB, b);
+    {   // (task 103) a true scene cut with the cut decision off (v3SceneCut = 0, the default): a failed estimate (f) between two frames whose histograms are
+        // unrelated (D far above anything motion gives: fast real pans reach 0.8) becomes a plain time blend of the two frames (zero vectors, no occlusion,
+        // hole or smear): one cross-faded frame instead of a mosaic of garbage vectors, and never a held real frame. A ramp in D and f, uniform per pair.
+        const float xf = f * smoothstep(V3_XF0, V3_XF1, uintBitsToFloat(ax[g + G_HIST_D]));
+        if (xf > 0.0) {
+            gA *= 1.0 - xf; gB *= 1.0 - xf;
+            a *= 1.0 - xf; b *= 1.0 - xf;
+        }
+    }
+    // (task 109) a vector that is not finite or lies beyond the half-float range of the record (NaN, inf; |v| >= 60000 flow px) is no motion at all: it
+    // would reach the synth as NaN / inf tap positions (the frame's corner texel, or black). It becomes the zero vector with that hypothesis a hole, so
+    // the other hypothesis or the plain blend takes over. Nothing finite and sane passes this test (NaN fails every comparison).
+    if (!all(lessThan(abs(gA), vec2(60000.0)))) { gA = vec2(0.0); a = vec3(0.0, 1.0, 0.0); }
+    if (!all(lessThan(abs(gB), vec2(60000.0)))) { gB = vec2(0.0); b = vec3(0.0, 1.0, 0.0); }
+    {   // (task 109, behaviour) a vector longer than the frame's diagonal moves nothing that the pair shows: the same (a hole with the zero vector)
+        const float diag = length(vec2(float(pc.fw), float(pc.fh)));
+        if (length(gA) > diag) { gA = vec2(0.0); a = vec3(0.0, 1.0, 0.0); }
+        if (length(gB) > diag) { gB = vec2(0.0); b = vec3(0.0, 1.0, 0.0); }
+    }
+    const int N = pc.fw * pc.fh;
+    const int o = pc.fdOff + 8 * N + int(gz) * 4 * N + 4 * (m.y * pc.fw + m.x);
+    fl[o] = uintBitsToFloat(packHalf2x16(gA));
+    fl[o + 1] = uintBitsToFloat(packHalf2x16(gB));
+    fl[o + 2] = uintBitsToFloat(packUnorm4x8(vec4(a, 0.0)));
+    fl[o + 3] = uintBitsToFloat(packUnorm4x8(vec4(b, 0.0)));
+}

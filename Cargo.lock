@@ -4510,6 +4510,7 @@ version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "ash",
  "ashpd",
  "base64 0.23.0",
  "bytes",
@@ -4531,6 +4532,7 @@ dependencies = [
  "rustybuzz",
  "serde",
  "serde_json",
+ "simple-screensharing-framegen",
  "simple-screensharing-protocol",
  "tokio",
  "toml 1.1.3+spec-1.1.0",
@@ -4540,6 +4542,15 @@ dependencies = [
  "uuid",
  "wgpu",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "simple-screensharing-framegen"
+version = "0.1.1"
+dependencies = [
+ "ash",
+ "cc",
+ "libc",
 ]
 
 [[package]]

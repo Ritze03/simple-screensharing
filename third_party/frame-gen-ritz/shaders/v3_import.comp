@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// framegen addition (not in the upstream library): the motion-field import (framegen.h recordEstimateImport). The packed field of v3_export.comp was copied by
+// the host into V3B_AUX words [2N, 4N); this replaces V3.5's whole block search and regularisation (every level) by it, for a viewer that runs only
+// the passes after the search on its own frames.
+//   mode 0: dispatch ceil(gw * gh / 64) x 1 x 2 (z = direction), one thread per block: writes the level-0 block records and the camera model of the state G.
+//           BLK slot 1 = (v1 / flowScale, hud evidence 1 or 0, 0); slot 0 = (v0 or v1, / flowScale, cost 0, amb 0). A field whose header does not match this
+//           grid (gw, gh, flowScale) is taken as all zero vectors with no camera. The vectors are clamped to the flow frame's size; a camera model that is not
+//           finite or moves a part of the frame by more than the frame's size is no model (the test of v35_stats.comp), as are NaN / infinity.
+//   mode 1: dispatch gw x gh x 2, 64 threads per block (after v3_planes / v3_hist / the level-0 pyramid pass have made this viewer's own features): the block
+//           cost of slot 0's vector on THIS pair's frames: the mean matching term (v3Term, the search's own measure) over the block's pixels, 255 where fewer
+//           than half of them have their target inside the frame. Written to slot 0 .z (what the dense pass reads as the block cost).
+#include "common.glsl"
+#include "v3_common.glsl"
+#include "v3_est.glsl"
+layout(local_size_x = 64) in;
+
+shared float sSum[64];
+shared float sCnt[64];
+
+void main() {
+    const V3Lv L = v3Lv(0);
+    const int nb = L.gw * L.gh;
+    const int dir = int(gl_WorkGroupID.z);
+    const int s0 = 2 * pc.fw * pc.fh;
+    if (pc.mode == 0) {
+        const int g = gOff();
+        const bool match = ax[s0] == uint(L.gw) && ax[s0 + 1] == uint(L.gh) && ax[s0 + 2] == uint(pc.fscale);
+        const int b = int(gl_GlobalInvocationID.x);
+        if (b == 0 && dir == 0) {
+            const float lim = 2.0 * max(pc.cx, pc.cy);
+            bool ok = match && ax[s0 + 3] == 1u;
+            float a[6];
+            for (int k = 0; k < 6; k++) a[k] = uintBitsToFloat(ax[s0 + 4 + k]);
+            ok = ok && abs(a[0]) + abs(a[1]) + abs(a[2]) < lim && abs(a[3]) + abs(a[4]) + abs(a[5]) < lim;   // (false for NaN / infinity)
+            for (int k = 0; k < 6; k++) ax[g + G_AFF + k] = floatBitsToUint(ok ? a[k] : 0.0);
+            ax[g + G_VALID] = ok ? 256u : 0u;
+        }
+        if (b >= nb) return;
+        const ivec2 bc = ivec2(b % L.gw, b / L.gw);
+        const int o0 = v3BlkIdx(L, dir, 0, bc), o1 = v3BlkIdx(L, dir, 1, bc);
+        vec2 v1 = vec2(0.0), v0 = vec2(0.0);
+        float hud = 0.0;
+        if (match) {
+            const int w = s0 + 16 + (dir * nb + b) * 3;
+            const uint w0 = ax[w], w1 = ax[w + 1], w2 = ax[w + 2];
+            v1 = vec2(float(bitfieldExtract(int(w0), 0, 16)), float(bitfieldExtract(int(w0), 16, 16))) / float(pc.fscale);
+            v0 = (w2 & 1u) != 0u ? vec2(float(bitfieldExtract(int(w1), 0, 16)), float(bitfieldExtract(int(w1), 16, 16))) / float(pc.fscale) : v1;
+            hud = (w2 & 2u) != 0u ? 1.0 : 0.0;
+        }
+        fl[o1] = v1.x; fl[o1 + 1] = v1.y; fl[o1 + 2] = hud; fl[o1 + 3] = 0.0;
+        fl[o0] = v0.x; fl[o0 + 1] = v0.y; fl[o0 + 2] = 0.0; fl[o0 + 3] = 0.0;
+        return;
+    }
+    // mode 1: the block cost
+    const int tid = int(gl_LocalInvocationID.x);
+    const ivec2 bc = ivec2(gl_WorkGroupID.xy);
+    const int o0 = v3BlkIdx(L, dir, 0, bc);
+    const vec2 v = vec2(fl[o0], fl[o0 + 1]);
+    const vec2 dMu = v3DMu(dir);
+    int Pt, Bw, nLev;
+    v3Totals(Pt, Bw, nLev);
+    const int fOff = 2 * Pt;
+    const ivec2 p = bc * 8 + ivec2(tid & 7, tid >> 3);
+    float s = 0.0, n = 0.0;
+    if (p.x < L.w && p.y < L.h) {
+        const vec2 tq = vec2(p) + v;
+        if (tq.x >= 0.0 && tq.y >= 0.0 && tq.x <= float(L.w - 1) && tq.y <= float(L.h - 1)) {
+            s = v3Term(v3FeatAt(L, fOff, dir, p), v3FeatBil(L, fOff, 1 - dir, tq), dMu);
+            n = 1.0;
+        }
+    }
+    sSum[tid] = s; sCnt[tid] = n;
+    barrier();
+    if (tid == 0) {
+        float S = 0.0, N = 0.0;
+        for (int i = 0; i < 64; i++) { S += sSum[i]; N += sCnt[i]; }
+        const int nx = min(8, L.w - bc.x * 8), ny = min(8, L.h - bc.y * 8);
+        const float inFrame = float(nx * ny);
+        fl[o0 + 2] = (N >= 0.5 * inFrame && N > 0.0) ? min(S / N, 255.0) : 255.0;
+    }
+}
