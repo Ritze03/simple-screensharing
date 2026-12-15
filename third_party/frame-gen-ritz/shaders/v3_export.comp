@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// framegen addition (not in the upstream library): the motion-field export of V3.5's level-0 block field, for a sender that offers its search result
+// to viewers (framegen.h recordEstimateExport; the layout is documented there). One thread per block, z = direction, 64 threads per workgroup; dispatch
+// ceil(gw * gh / 64) x 1 x 2 (gw, gh = the level-0 block grid). Runs after the level-0 regularisation (v35_reg), before the dense pass, and stages the
+// packed field in V3B_AUX words [2N, 4N) (free until v3_occl), from where the host copies it out. Words (uint): a header of 16, then per direction
+// (dir 0 = prev -> curr, dir 1 = curr -> prev) per block (row-major) 3 words:
+//   w0 = v1: the regularised vector (BLK slot 1 xy) in whole FULL-resolution pixels, int16 x | int16 y << 16 (flow px x flowScale, rounded, clamped);
+//   w1 = v0: the search's own vector (slot 0 xy), same packing; meaningful only where bit 0 of w2 is set;
+//   w2 = flags: bit 0 = v0 present (it differs from v1 by more than 1 flow px: the dense pass offers both), bit 1 = HUD evidence (slot 1 z above
+//        V3H_BLKE: the still-part evidence of the zero-vector bonus; the dense pass compares it to that threshold only).
+// Header: 0 = gw, 1 = gh, 2 = flowScale, 3 = camera valid (0 / 1), 4..9 = the camera model G_AFF as float bits (the affine model: x' = a0 + a1 X + a2 Y,
+// y' = b0 + b1 X + b2 Y, X, Y in [-1, 1] around the flow frame's centre, in flow px; when no affine model is valid but a dominant motion is, that first
+// valid dominant motion as a constant model), 10..15 = 0.
+#include "common.glsl"
+#include "v3_common.glsl"
+#include "v3_est.glsl"
+layout(local_size_x = 64) in;
+
+int toFull(float v) { return int(clamp(round(v * float(pc.fscale)), -32768.0, 32767.0)); }
+uint pack2(int x, int y) { return uint(x & 0xFFFF) | (uint(y & 0xFFFF) << 16); }
+
+void main() {
+    const V3Lv L = v3Lv(0);
+    const int nb = L.gw * L.gh;
+    const int dir = int(gl_WorkGroupID.z);
+    const int b = int(gl_GlobalInvocationID.x);
+    const int s0 = 2 * pc.fw * pc.fh;
+    if (b == 0 && dir == 0) {
+        const int g = gOff();
+        const uint valid = ax[g + G_VALID];
+        uint cv = 0u;
+        float a[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        if ((valid & 256u) != 0u) {
+            cv = 1u;
+            for (int k = 0; k < 6; k++) a[k] = uintBitsToFloat(ax[g + G_AFF + k]);
+        } else {
+            for (int k = 3; k >= 0; k--)
+                if ((valid & (1u << k)) != 0u) {
+                    cv = 1u;
+                    a[0] = uintBitsToFloat(ax[g + G_DOM + 2 * k]);
+                    a[3] = uintBitsToFloat(ax[g + G_DOM + 2 * k + 1]);
+                }
+        }
+        ax[s0 + 0] = uint(L.gw); ax[s0 + 1] = uint(L.gh); ax[s0 + 2] = uint(pc.fscale); ax[s0 + 3] = cv;
+        for (int k = 0; k < 6; k++) ax[s0 + 4 + k] = floatBitsToUint(a[k]);
+        for (int k = 10; k < 16; k++) ax[s0 + k] = 0u;
+    }
+    if (b >= nb) return;
+    const ivec2 bc = ivec2(b % L.gw, b / L.gw);
+    const int o0 = v3BlkIdx(L, dir, 0, bc), o1 = v3BlkIdx(L, dir, 1, bc);
+    const vec2 own = vec2(fl[o0], fl[o0 + 1]), reg = vec2(fl[o1], fl[o1 + 1]);
+    const bool has0 = length(own - reg) > 1.0;
+    const bool hud = fl[o1 + 2] > V3H_BLKE;
+    const int w = s0 + 16 + (dir * nb + b) * 3;
+    ax[w] = pack2(toFull(reg.x), toFull(reg.y));
+    ax[w + 1] = has0 ? pack2(toFull(own.x), toFull(own.y)) : 0u;
+    ax[w + 2] = (has0 ? 1u : 0u) | (hud ? 2u : 0u);
+}

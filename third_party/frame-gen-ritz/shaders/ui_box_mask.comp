@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Observe, box: the mask of the box. 255 within 1 px of a pixel whose count >= still, 128 within 2 px (a
+// one-pixel feather), else 0. The 2 px dilation catches the anti-aliased rim of a crosshair whose own pixels are
+// stable but whose blended edge pixels are not quite. One thread per 4 pixels (one mask word).
+// The mask rectangle (pc.mask*) is the box grown by the dilation (2 px, clamped to the frame): what counts as still is
+// looked for ONLY inside the box (the counters exist only there), but the rim of an element that touches the box edge
+// reaches past it, so the mask covers the ring around the box too. With a margin of 0 the two rectangles are the same.
+#include "ui_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+bool stillAt(ivec2 q) {   // q: frame pixel
+    ivec2 p = q - ivec2(pc.boxX, pc.boxY);
+    if (p.x < 0 || p.y < 0 || p.x >= pc.boxW || p.y >= pc.boxH) return false;
+    return (st[p.y * pc.boxW + p.x] >> 24) >= uint(pc.still);
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.maskStride || g.y >= pc.maskH) return;
+    uint word = 0u;
+    for (int k = 0; k < 4; k++) {
+        ivec2 rel = ivec2(g.x * 4 + k, g.y);
+        if (rel.x >= pc.maskW) break;
+        ivec2 p = ivec2(pc.maskX, pc.maskY) + rel;
+        uint a = 0u;
+        for (int y = -2; y <= 2; y++)
+            for (int x = -2; x <= 2; x++)
+                if (stillAt(p + ivec2(x, y)))
+                    a = max(a, (abs(x) <= 1 && abs(y) <= 1) ? 255u : 128u);
+        word |= a << uint(8 * k);
+    }
+    mk[pc.maskOff + g.y * pc.maskStride + g.x] = word;
+}

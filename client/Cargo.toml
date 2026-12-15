@@ -95,6 +95,12 @@ libc = "0.2"
 # DMA-BUF memory for the VA encoder helper process (src/enc_helper.rs): frames cross the process boundary as
 # DMA-BUF file descriptors. Same gstreamer-rs release as the other gstreamer crates.
 gstreamer-allocators = "0.24.5"
+# Frame generation (vendored C++/Vulkan library, third_party/frame-gen-ritz): the viewer records it on wgpu's own Vulkan device, the
+# streamer's motion estimator runs on a Vulkan device of its own. Linux only; `ash` is pinned to the version wgpu-hal 27 builds against, so the
+# raw handles wgpu hands out (`wgpu::hal::api::Vulkan`, `as_hal`) are the very same types. Builds with a plain C++17 compiler; the relay does
+# not depend on this.
+simple-screensharing-framegen = { path = "../framegen" }
+ash = "=0.38.0"
 
 # `test-util` (paused/advanceable virtual time) lets `session.rs`'s connect
 # timeout test simulate the 15s-class wait without a real 15s sleep — see

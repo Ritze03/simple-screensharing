@@ -1,0 +1,87 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Passes 10+11: 7x7 box of e (replicate border), trust t = ramp(e, TRUST0..TRUST1), count untrusted pixels,
+// out = mix((1-t) wa + t wc, near, u) with near = a (t <= 0.5) or c; at t = 0.5 the blend is
+// 0.5 * (wa + wc) exactly as in the 2x path. The global decisions (scene cut, > GLOBAL_FRAC untrusted) are applied by
+// fallback.comp once every workgroup has added to the counter.
+#include "common.glsl"
+#include "motion_v1.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const int TS = 16, AP = 3, TT = TS + 2 * AP;
+shared float te[TT * TT];
+shared float hs[TT * TS];
+shared uint cnt;
+
+uint eAt(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(pc.W - 1, pc.H - 1));
+    return (u[E_OFF + p.y * E_STRIDE + (p.x >> 2)] >> (8 * (p.x & 3))) & 255u;
+}
+
+void main() {
+    int lid = int(gl_LocalInvocationIndex);
+    ivec2 t0 = ivec2(gl_WorkGroupID.xy) * TS - AP;
+    if (lid == 0) cnt = 0u;
+    for (int i = lid; i < TT * TT; i += TS * TS)
+        te[i] = float(eAt(t0 + ivec2(i % TT, i / TT)));
+    barrier();
+    for (int i = lid; i < TT * TS; i += TS * TS) {   // horizontal 7-sums: TT rows x TS cols
+        int r = i / TS, c = i % TS;
+        float s = 0.0;
+        for (int k = 0; k < 7; k++) s += te[r * TT + c + k];
+        hs[i] = s;
+    }
+    barrier();
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool inside = p.x < pc.W && p.y < pc.H;
+    float t = 0.0;
+    if (inside) {
+        float s = 0.0;
+        for (int k = 0; k < 7; k++) s += hs[(l.y + k) * TS + l.x];
+        float e = s * (1.0 / 49.0);
+        t = clamp((e - TRUST0) * TRUST_SCALE, 0.0, 1.0);   // TRUST_SCALE = 1 / (TRUST1 - TRUST0), rounded on the CPU
+        if (t > 0.5) atomicAdd(cnt, 1u);
+        vec3 wa, wc;
+        mismatch(p, wa, wc);
+        vec4 a = NEAR_C ? texelFetch(texCurr, p, 0) : texelFetch(texPrev, p, 0);
+#ifdef FG_YUV
+        // luma at p; chroma (half resolution) by the even-even pixel of each 2x2 block, with that pixel's trust
+        float ny = a.r * YU_SCALE;
+        float my;
+        if (MID) {
+            my = 0.5 * (wa.x + wc.x);
+        } else {
+            precise float mty = pc.wA * wa.x + pc.wC * wc.x;
+            my = mty;
+        }
+        imageStore(outImg, p, vec4(fgOut(my * (1.0 - t) + ny * t), 0.0, 0.0, 1.0));
+        if (((p.x | p.y) & 1) == 0) {
+            vec2 ca, cc;
+            warpChroma(p, ca, cc);
+            vec2 nc = (NEAR_C ? texelFetch(texCurrC, p >> 1, 0) : texelFetch(texPrevC, p >> 1, 0)).rg * YU_SCALE;
+            vec2 mc;
+            if (MID) {
+                mc = 0.5 * (ca + cc);
+            } else {
+                precise vec2 mtc = pc.wA * ca + pc.wC * cc;
+                mc = mtc;
+            }
+            imageStore(outImgC, p >> 1, vec4(fgOut2(mc * (1.0 - t) + nc * t), 0.0, 1.0));
+        }
+#else
+        vec3 a8 = FG_FETCH(a.rgb);
+        vec3 m;
+        if (MID) {
+            m = 0.5 * (wa + wc);
+        } else {
+            precise vec3 mt = pc.wA * wa + pc.wC * wc;
+            m = mt;
+        }
+        vec3 o = m * (1.0 - t) + a8 * t;
+        imageStore(outImg, p, FG_STORE(o, a.a));
+#endif
+    }
+    barrier();
+    if (lid == 0 && cnt > 0u) atomicAdd(u[U_UNTRUSTED], cnt);
+}

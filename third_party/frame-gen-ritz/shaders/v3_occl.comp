@@ -1,0 +1,142 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// MotionVersion::V3, build step Y1 (gpu/V3.md section 3.9): consistency of the two flows and the garbage measure. Dispatch ceil(fw / 16) x ceil(fh / 16) x 2
+// (z = direction), workgroup 16x16, one flow px per thread, a shared tile with a 4 px apron for the 9x9 box mean. Per pixel p of direction d (F01 shown):
+//   e = |F01(p) + F10(p + F01(p))| (the other direction's FD, bilinear; flow px), 31.9 where p + F01(p) is outside the frame;
+//   o = the occlusion ramp with the estimate's defaults (v3Occ, soft = 1); oBox = the mean of o over the 9x9 window (in-frame pixels);
+//   g = smoothstep(0.35, 0.70, oBox);
+//   MAP word = cost8 (kept) | e8 = min(255, round(8 e)) << 8 | amb8 << 16 (the level-0 block field's amb, bilinear over block centres) | g8 << 24;
+//   o_eff = o (1 - g) (the estimate's defaults) as a float into V3B_AUX words [2N + dir N + pix] for v3_fill;
+//   workgroup-local counts into G.unsureCount (u >= 0.5 with the defaults) and G.costSum (fixed point x16 of the matching cost).
+// The raw e is stored, the ramp is applied by v3_fill and v3_project with the runtime knobs. mode bit 2 = inject (tests): BLK holds an old estimate's
+// records (the flows were injected), so amb = 0.
+#include "common.glsl"
+#include "v3_common.glsl"
+#include "v3_maps.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const int APR = 4, TW = 16 + 2 * APR;   // 24 x 24 tile
+shared vec4 sQ[TW * TW];   // per tile pixel: (o, o vx, o vy, o |v|^2), 0 outside the frame: the box sums are 81 reads of one vec4
+shared vec4 sH[TW * 16];   // the horizontal 9-sums of sQ (24 rows x 16 columns): the box is separable
+shared uint cntU, sumC, cntE, cntUE;
+
+// the field of direction dir at a flow-px position q (index coordinates, pixel k at k): bilinear, clamped
+vec2 fdBil(int dir, vec2 q) {
+    const int N = pc.fw * pc.fh;
+    q = clamp(q, vec2(0.0), vec2(float(pc.fw - 1), float(pc.fh - 1)));
+    const ivec2 i0 = ivec2(floor(q));
+    const vec2 a = q - vec2(i0);
+    const ivec2 i1 = min(i0 + 1, ivec2(pc.fw - 1, pc.fh - 1));
+    const int base = pc.fdOff + dir * 2 * N;
+    const int a00 = base + 2 * (i0.y * pc.fw + i0.x), a10 = base + 2 * (i0.y * pc.fw + i1.x), a01 = base + 2 * (i1.y * pc.fw + i0.x), a11 = base + 2 * (i1.y * pc.fw + i1.x);
+    const vec2 v00 = vec2(fl[a00], fl[a00 + 1]), v10 = vec2(fl[a10], fl[a10 + 1]), v01 = vec2(fl[a01], fl[a01 + 1]), v11 = vec2(fl[a11], fl[a11 + 1]);
+    return mix(mix(v00, v10, a.x), mix(v01, v11, a.x), a.y);
+}
+
+// e and F of the pixel p of direction dir
+void consist(int dir, ivec2 p, out float e, out float F, out vec2 v) {
+    const int N = pc.fw * pc.fh;
+    const int i = pc.fdOff + dir * 2 * N + 2 * (p.y * pc.fw + p.x);
+    v = vec2(fl[i], fl[i + 1]);
+    const vec2 q = vec2(p) + v;
+    F = length(v);
+    if (q.x < -0.5 || q.y < -0.5 || q.x > float(pc.fw) - 0.5 || q.y > float(pc.fh) - 0.5) { e = 31.9; return; }
+    e = length(v + fdBil(1 - dir, q));
+}
+
+void main() {
+    const int dir = int(gl_WorkGroupID.z);
+    const int lid = int(gl_LocalInvocationIndex);
+    const ivec2 org = ivec2(gl_WorkGroupID.xy) * 16;
+    if (lid == 0) { cntU = 0u; sumC = 0u; cntE = 0u; cntUE = 0u; }
+    // the occlusion value of every pixel of the tile (-1 = outside the frame); the centre's e is kept for the store
+    for (int r = 0; r < 3; r++) {
+        const int i = lid + 256 * r;
+        if (i >= TW * TW) break;
+        const ivec2 p = org + ivec2(i % TW, i / TW) - APR;
+        vec4 q = vec4(0.0);
+        if (p.x >= 0 && p.y >= 0 && p.x < pc.fw && p.y < pc.fh) {
+            float e, F;
+            vec2 vv;
+            consist(dir, p, e, F, vv);
+            const float o = v3Occ(e, F, 1.0);
+            q = vec4(o, o * vv, o * dot(vv, vv));
+        }
+        sQ[i] = q;
+    }
+    barrier();
+    for (int i = lid; i < TW * 16; i += 256) {
+        const int row = i >> 4, col = i & 15;
+        vec4 h = vec4(0.0);
+        for (int k = 0; k < 9; k++) h += sQ[row * TW + col + k];
+        sH[i] = h;
+    }
+    barrier();
+    const ivec2 lp = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 p = org + lp;
+    if (p.x < pc.fw && p.y < pc.fh) {
+        vec4 q = vec4(0.0);
+        for (int j = 0; j < 9; j++) q += sH[(lp.y + j) * 16 + lp.x];
+        const float s = q.x, sv2 = q.w;
+        const vec2 sv = q.yz;
+        const float n = float((min(p.x + 4, pc.fw - 1) - max(p.x - 4, 0) + 1) * (min(p.y + 4, pc.fh - 1) - max(p.y - 4, 0) + 1));   // in-frame pixels of the window
+        // garbage: a broad inconsistent region whose vectors are also incoherent (an occlusion strip, however wide, has the coherent vectors of the surface
+        // that is revealed or covered; random vectors have none). The spread is taken over the occluded pixels only (weighted by o).
+        const float so = max(s, 1e-3);
+        const float spread = sqrt(max(sv2 / so - dot(sv / so, sv / so), 0.0));
+        const float g = smoothstep(0.35, 0.70, s / n) * smoothstep(1.0, 3.0, spread);
+        float e, F;
+        vec2 vv;
+        consist(dir, p, e, F, vv);
+        const int pix = p.y * pc.fw + p.x;
+        const int N = pc.fw * pc.fh;
+        // amb: the level-0 block records (slot 0 of this direction), bilinear over the block centres (8 i + 3.5)
+        float amb = 0.0;
+        if ((pc.mode & 4) == 0) {
+            const int gw = (pc.fw + 7) >> 3, gh = (pc.fh + 7) >> 3;
+            const vec2 u = (vec2(p) - 3.5) * 0.125;
+            const ivec2 b0 = ivec2(floor(u));
+            const vec2 a = u - vec2(b0);
+            const int base = dir * 2 * gw * gh * 4;   // BLK level 0 starts at word 0: [dir][slot 0]
+            float av[4];
+            for (int k = 0; k < 4; k++) {
+                const ivec2 b = clamp(b0 + ivec2(k & 1, k >> 1), ivec2(0), ivec2(gw - 1, gh - 1));
+                av[k] = fl[base + (b.y * gw + b.x) * 4 + 3];
+            }
+            amb = mix(mix(av[0], av[1], a.x), mix(av[2], av[3], a.x), a.y);
+        }
+        const uint w0 = ax[mapOff(dir) + pix];
+        const uint cost8 = w0 & 255u;
+        const uint e8 = uint(min(255.0, floor(8.0 * e + 0.5)));
+        const uint g8 = uint(floor(255.0 * g + 0.5));
+        const uint a8 = uint(floor(255.0 * clamp(amb, 0.0, 1.0) + 0.5));
+        const uint w1 = cost8 | (e8 << 8) | (a8 << 16) | (g8 << 24);
+        ax[mapOff(dir) + pix] = w1;
+        // the unsure count with the estimate's defaults (the stored, quantised values: what v3_project will see)
+        const V3Map m = v3MapUnpack(w1);
+        const float o = v3Occ(m.e, F, 1.0);
+        ax[2 * N + dir * N + pix] = floatBitsToUint(o);   // (tuning D5: the raw o, so that v3_fill also acts in garbage regions)   // o_eff for v3_fill's walks: V3B_AUX words [2N, 4N) (free: v2_static's layout leaves them)
+        const float uv = v3UnsureOf(m.cost, v3OccEff(o, m.g), m.amb, m.g, 1.0);
+        const bool uns = uv >= 0.5, unsF = uv >= 0.9;   // unsF: the failed-estimate share counts the clearly unsure ones
+        if (uns) atomicAdd(cntU, 1u);
+        // the failed-estimate share counts only the pixels that could have found a partner: not those whose own vector or the camera model's leaves the frame
+        // (content that enters or leaves the view is unmatched in the best of estimates; a 500 px pan is not a failed estimate)
+        {
+            const vec2 cm = dir == 0 ? camModel(vec2(p)) : -camModel(vec2(p));
+            const vec2 tc = vec2(p) + cm, tv = vec2(p) + vv;
+            const vec2 hi = vec2(float(pc.fw) - 0.5, float(pc.fh) - 0.5);
+            if (all(greaterThanEqual(tc, vec2(-0.5))) && all(lessThanEqual(tc, hi)) && all(greaterThanEqual(tv, vec2(-0.5))) && all(lessThanEqual(tv, hi))) {
+                atomicAdd(cntE, 1u);
+                if (unsF) atomicAdd(cntUE, 1u);
+            }
+        }
+        atomicAdd(sumC, cost8 * 2u);   // x16 fixed point of the cost: 16 * cost8 / 8
+    }
+    barrier();
+    if (lid == 0) {
+        atomicAdd(ax[gOff() + G_UNSURE_COUNT], cntU);
+        atomicAdd(ax[gOff() + G_COST_SUM], sumC);
+        atomicAdd(ax[gOff() + G_ELIG], cntE);
+        atomicAdd(ax[gOff() + G_UNSURE_ELIG], cntUE);
+    }
+}
