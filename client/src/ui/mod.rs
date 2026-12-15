@@ -100,6 +100,7 @@ mod apply;
 mod ctl_apply;
 pub mod audio_settings;
 pub mod drive_dump;
+pub mod framegen;
 pub mod menu;
 pub mod modals;
 pub mod popout;
@@ -355,6 +356,8 @@ pub enum UiAction {
     ToggleListen(StreamKey),
     /// Viewer volume 0-500 % + mute for a stream (video or audio stream id).
     SetVolume { stream: StreamKey, volume_percent: u32, muted: bool },
+    /// The viewer's "Frame generation" switch for a watched stream (Linux; row 242). One stream at a time.
+    SetFrameGeneration { stream: StreamKey, on: bool },
 
     // --- sharing ----------------------------------------------------------
     /// "Share screen": stage a capture for `room` (opens the OS picker).
@@ -434,6 +437,8 @@ pub enum UiAction {
     SetAutoWatch(bool),
     /// Settings > Interface: "Offer windows in the share picker" (row 226).
     SetOfferWindowSharing(bool),
+    /// Stream settings > "Offer motion data" for a share (Linux; row 242): live or staged, remembered for the next share.
+    SetOfferMotion { capture: simple_screensharing_client::session::CaptureSourceId, on: bool },
     /// Settings > Audio boost: the sender-side multiplier (slider; persisted, pushed to running
     /// audio shares). Task #114.
     SetAudioGain(f64),
@@ -1472,6 +1477,7 @@ impl App {
         self.state.drain_events(ctx);
         self.auto_watch_new_streams();
         self.state.poll_capture_states();
+        self.state.apply_motion_offers();
         self.state.poll_capture_recovery();
         self.state.poll_pending_destinations();
         self.state.poll_destination_edits();

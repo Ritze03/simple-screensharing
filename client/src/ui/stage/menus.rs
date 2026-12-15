@@ -309,6 +309,10 @@ fn tile_menu_body(
                 share::pop_note(ui, &tr("ui.stage.no_audio_stream", "No audio in this stream"));
             }
             share::pop_sep(ui);
+            if crate::ui::framegen::SUPPORTED {
+                crate::ui::framegen::viewer_item(ui, cx, *key, out);
+                share::pop_sep(ui);
+            }
             if widgets::pop_item(ui, &PopItem::new("open_in_new", &tr("ui.room.pop_out", "Pop out"))).clicked() {
                 out.push(UiAction::PopOut(*key));
                 *close = true;

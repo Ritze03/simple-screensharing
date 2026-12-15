@@ -193,6 +193,28 @@ The app's own code is MIT (see `LICENSE`); bundled third-party libraries keep th
 is not linked against GPL code, x264 is loaded as a GStreamer plugin. linuxdeploy copies the
 Debian copyright files of the bundled libraries into `usr/share/doc/` inside the AppImage.
 
+The client also compiles in the vendored frame-generation library (`third_party/frame-gen-ritz`,
+MIT) built against the Khronos Vulkan headers (`third_party/vulkan-headers`, MIT option):
+`build-in-container.sh` copies `LICENSE`, `LICENSE-frame-gen` and `LICENSE-vulkan-headers` into
+`usr/share/licenses/simple-screensharing/` of the AppDir, and the Flatpak manifest installs the
+same three into `/app/share/licenses/<app id>/`. The relay tarball has none of this code.
+
+**Frame generation and packaging** (framegen, Linux only): `framegen/build.rs` compiles C++17 with the
+`cc` crate, so builds of the *client* need a C++ compiler (the Debian builder image has it through
+`build-essential`; the Freedesktop SDK has it; `install.sh` checks for `c++`). The relay never needs
+one for framegen (`framegen` is a dependency of the client only). `libvulkan` is not linked: the
+estimator loads it at run time (`ash::Entry::load`) and reports "no Vulkan loader" when it is
+missing, so it is a soft runtime dependency (wgpu needs it anyway). The AppImage keeps excluding
+`libvulkan` and `libstdc++` (host's); the C++ library adds `libstdc++.so.6` to the client's needs,
+which was already on the expected-host list of the self-check. The SPIR-V headers are committed, so
+no glslang/meson is needed to build.
+
+*LTO:* a makepkg build with `lto` puts `-flto=auto` into `CXXFLAGS`; `framegen/build.rs` adds
+`-ffat-lto-objects` so the C++ objects stay linkable by rustc's lld (without it every `fgc_*` symbol
+was undefined at link time; checked 2026-12-15). Not fixed by us: the same `-flto` in `CFLAGS` breaks
+`ring` (C, built by its own build script) the same way, so a package should use `options=(!lto)` or
+keep `-flto` out of `CFLAGS` (there is no PKGBUILD in this repo; Arch users build with `install.sh`).
+
 ## Debugging a user's report
 
 - `SSS_NO_HOST_CHECK=1` silences the startup warnings.

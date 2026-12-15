@@ -29,6 +29,7 @@ CRATE=simple-screensharing-client    # the native client crate of the Cargo work
 check_tools() {
 	need cargo pacman:rust dnf:cargo apt:cargo
 	need cc pacman:gcc dnf:gcc apt:gcc
+	need c++ pacman:gcc dnf:gcc-c++ apt:g++    # the frame-generation library (framegen/build.rs) is C++17
 	need_pc gstreamer-1.0 pacman:gstreamer dnf:gstreamer1-devel apt:libgstreamer1.0-dev
 	need_pc gstreamer-base-1.0 pacman:gstreamer dnf:gstreamer1-devel apt:libgstreamer1.0-dev
 	need_pc gstreamer-app-1.0 pacman:gst-plugins-base dnf:gstreamer1-plugins-base-devel apt:libgstreamer-plugins-base1.0-dev

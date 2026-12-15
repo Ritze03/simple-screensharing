@@ -503,11 +503,32 @@ fn masked_link(join_string: &str) -> String {
 // Settings
 // ---------------------------------------------------------------------------
 
+/// The order of the Settings select. Vsync leads on Linux, where it is the default (frame generation needs it); Mailbox leads elsewhere.
+#[cfg(target_os = "linux")]
+const PRESENTATION_MODES: [PresentationMode; 3] = [
+    PresentationMode::AutoVsync,
+    PresentationMode::Mailbox,
+    PresentationMode::Immediate,
+];
+#[cfg(not(target_os = "linux"))]
 const PRESENTATION_MODES: [PresentationMode; 3] = [
     PresentationMode::Mailbox,
     PresentationMode::AutoVsync,
     PresentationMode::Immediate,
 ];
+
+/// The select's label of a mode: the default one says so, and which one that is depends on the platform
+/// (`rooms::PresentationMode::default`).
+fn presentation_label(mode: PresentationMode) -> String {
+    let default = PresentationMode::default();
+    match mode {
+        PresentationMode::AutoVsync if default == mode => tr("ui.settings.mode_vsync_default", "Vsync (default)"),
+        PresentationMode::AutoVsync => tr("ui.settings.mode_vsync", "Vsync"),
+        PresentationMode::Mailbox if default == mode => tr("ui.settings.mode_mailbox_default", "Mailbox (default)"),
+        PresentationMode::Mailbox => tr("ui.settings.mode_mailbox", "Mailbox"),
+        PresentationMode::Immediate => tr("ui.settings.mode_immediate", "Immediate"),
+    }
+}
 
 /// `main.rs`'s `PRESENT_FALLBACK_ENV`: set for the run that relaunched itself on Vsync
 /// because the surface lacks the stored presentation mode.
@@ -529,6 +550,11 @@ fn presentation_choices(stored: PresentationMode, launch: PresentationMode, fall
     (shown, sel)
 }
 
+/// Whether Settings warns that frame generation needs Vsync: on Linux (where frame generation exists), for any other mode.
+fn presentation_needs_vsync_warning(selected: PresentationMode) -> bool {
+    cfg!(target_os = "linux") && selected != PresentationMode::AutoVsync
+}
+
 fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
     let title = tr("ui.sidebar.settings", "Settings");
     let spec = ModalSpec {
@@ -546,11 +572,7 @@ fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
     };
     let mut lang = lang_now;
     let restart = cx.state.presentation_mode != cx.state.launch_presentation_mode;
-    let mode_labels = [
-        tr("ui.settings.mode_mailbox", "Mailbox (default)"),
-        tr("ui.settings.mode_vsync", "Vsync"),
-        tr("ui.settings.mode_immediate", "Immediate"),
-    ];
+    let mode_labels: Vec<String> = PRESENTATION_MODES.iter().map(|m| presentation_label(*m)).collect();
     // The modes drawn (indices into PRESENTATION_MODES) and which one is shown as selected.
     let (shown, shown_i) = presentation_choices(
         cx.state.presentation_mode,
@@ -610,19 +632,47 @@ fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
                     },
                 );
                 widgets::card(ui, &tr("ui.settings.display", "Display"), None, |ui| {
-                    widgets::ctrl_row(
-                        ui,
-                        &tr("ui.settings.presentation", "Presentation"),
-                        Some(&tr(
+                    let tip = if cfg!(target_os = "linux") {
+                        tr(
                             "ui.settings.presentation_tip",
+                            "How frames reach the monitor.\n\
+                             Vsync (default): locked to the monitor's refresh rate, no tearing. Frame generation needs it. A pop-out window showing a very fast stream can slow the main window down.\n\
+                             Mailbox: no frame-rate cap and no tearing; best for high-refresh viewing and pop-out windows. No frame generation.\n\
+                             Immediate: no cap, lowest latency, may tear. No frame generation.\n\
+                             Takes effect after a restart.",
+                        )
+                    } else {
+                        tr(
+                            "ui.settings.presentation_tip_other",
                             "How frames reach the monitor.\n\
                              Mailbox (default): no frame-rate cap and no tearing; best for high-refresh viewing and pop-out windows.\n\
                              Vsync: locked to the monitor's refresh rate, no tearing; a pop-out window can slow the main window down.\n\
                              Immediate: no cap, lowest latency, may tear.\n\
                              Takes effect after a restart.",
-                        )),
+                        )
+                    };
+                    let r = widgets::ctrl_row(
+                        ui,
+                        &tr("ui.settings.presentation", "Presentation"),
+                        Some(&tip),
                         |ui| menu::select(ui, "presentation_mode", &mut mode_i, &mode_refs),
                     );
+                    drive_dump::rect(|| "settings.presentation".into(), r.rect);
+                    // Frame generation (Linux only) needs Vsync: say so whenever another mode is the one selected.
+                    let selected = PRESENTATION_MODES[shown[mode_i]];
+                    drive_dump::line(|| format!("presentation {selected:?}\npresentation_warning {}", u8::from(presentation_needs_vsync_warning(selected))));
+                    if presentation_needs_vsync_warning(selected) {
+                        widgets::banner(
+                            ui,
+                            BannerKind::Warn,
+                            "warning",
+                            &tr(
+                                "ui.settings.vsync_warning",
+                                "Frame generation needs Vsync. With this mode it stays unavailable. Choose Vsync and restart the app to use it.",
+                            ),
+                            None,
+                        );
+                    }
                     if restart {
                         widgets::banner(
                             ui,
@@ -1234,15 +1284,29 @@ mod tests {
         use PresentationMode::*;
         let names = |shown: &[usize]| shown.iter().map(|i| PRESENTATION_MODES[*i]).collect::<Vec<_>>();
         let (shown, sel) = presentation_choices(Mailbox, Mailbox, false);
-        assert_eq!((names(&shown), PRESENTATION_MODES[shown[sel]]), (vec![Mailbox, AutoVsync, Immediate], Mailbox));
+        assert_eq!((names(&shown), PRESENTATION_MODES[shown[sel]]), (PRESENTATION_MODES.to_vec(), Mailbox));
         let (shown, sel) = presentation_choices(Mailbox, Mailbox, true);
-        assert_eq!((names(&shown), PRESENTATION_MODES[shown[sel]]), (vec![AutoVsync, Immediate], AutoVsync));
+        assert_eq!((names(&shown), PRESENTATION_MODES[shown[sel]]), (PRESENTATION_MODES.iter().copied().filter(|m| *m != Mailbox).collect::<Vec<_>>(), AutoVsync));
         // A stored Vsync never fell back: nothing hidden.
         let (shown, _) = presentation_choices(AutoVsync, AutoVsync, true);
         assert_eq!(shown.len(), 3);
         // The user picked Immediate during the fallback run: it shows as selected.
         let (shown, sel) = presentation_choices(Immediate, Mailbox, true);
         assert_eq!(PRESENTATION_MODES[shown[sel]], Immediate);
+    }
+
+    /// The Vsync warning shows for the other modes on Linux and never elsewhere (frame generation is Linux only), and the
+    /// default mode is the one labelled "(default)" (Mailbox no longer is, on Linux).
+    #[test]
+    fn vsync_warning_and_default_label_follow_the_platform() {
+        use PresentationMode::*;
+        assert!(!presentation_needs_vsync_warning(AutoVsync));
+        assert_eq!(presentation_needs_vsync_warning(Mailbox), cfg!(target_os = "linux"));
+        assert_eq!(presentation_needs_vsync_warning(Immediate), cfg!(target_os = "linux"));
+        assert!(presentation_label(PresentationMode::default()).contains("(default)"));
+        let other = if PresentationMode::default() == Mailbox { AutoVsync } else { Mailbox };
+        assert!(!presentation_label(other).contains("default"));
+        assert!(!presentation_label(Immediate).contains("default"));
     }
 
     #[test]

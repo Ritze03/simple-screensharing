@@ -915,6 +915,24 @@ impl ScreenshareClient {
         Ok(rx)
     }
 
+    /// [`Self::subscribe_motion`] for a Motion stream whose id is already known: exactly that stream, never a lookup by video
+    /// stream (which could name a newer Motion stream by then).
+    pub async fn subscribe_motion_stream(&self, owner: ConnId, motion_id: StreamId) -> Result<std::sync::mpsc::Receiver<MotionFrame>> {
+        let rx = self.motion.register_rx(owner, motion_id, crate::motion::wire::RX_CAPACITY);
+        if let Err(e) = self.subscribe(owner, motion_id).await {
+            self.motion.unregister_rx(owner, motion_id);
+            return Err(e);
+        }
+        Ok(rx)
+    }
+
+    /// Ends exactly the subscription [`Self::subscribe_motion_stream`] made: the receiver is unregistered first, whether or
+    /// not the stream is still known (so its receiving thread always ends), then the relay is told.
+    pub async fn unsubscribe_motion_stream(&self, owner: ConnId, motion_id: StreamId) -> Result<()> {
+        self.motion.unregister_rx(owner, motion_id);
+        self.unsubscribe(owner, motion_id).await
+    }
+
     /// Ends [`Self::subscribe_motion`] (a no-op when there is no such subscription).
     pub async fn unsubscribe_motion(&self, owner: ConnId, video_stream_id: StreamId) -> Result<()> {
         let Some(info) = self.motion.stream_for(owner, video_stream_id) else { return Ok(()) };

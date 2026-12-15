@@ -67,6 +67,14 @@ cmp -s /opt/pipewire-gst/lib/gstreamer-1.0/libgstpipewire.so "$APPDIR/usr/lib/gs
     || die "bundled libgstpipewire.so is not the patched /opt/pipewire-gst build"
 install -m755 "$SCANNER_DIR/gst-plugin-scanner" "$APPDIR/usr/libexec/gstreamer-1.0/"
 
+# Licence texts of what is compiled into the client: our own code, the vendored frame-generation
+# library (third_party/frame-gen-ritz) and the Khronos Vulkan headers it is built against.
+LIC="$APPDIR/usr/share/licenses/simple-screensharing"
+mkdir -p "$LIC"
+install -m644 "$REPO_ROOT/LICENSE" "$LIC/LICENSE"
+install -m644 "$REPO_ROOT/third_party/frame-gen-ritz/LICENSE" "$LIC/LICENSE-frame-gen"
+install -m644 "$REPO_ROOT/third_party/vulkan-headers/LICENSE-MIT.txt" "$LIC/LICENSE-vulkan-headers"
+
 # Icon: the brand mark (docs/assets/icon.svg), rendered to PNG for the AppDir root.
 rsvg-convert -w 256 -h 256 "$REPO_ROOT/docs/assets/icon.svg" -o "$BUILD_DIR/simple-screensharing.png"
 
