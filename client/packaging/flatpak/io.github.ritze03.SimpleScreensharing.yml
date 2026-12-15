@@ -35,6 +35,9 @@ modules:
       - install -Dm755 target/release/simple-screensharing-client /app/bin/simple-screensharing-client
       - install -Dm644 client/packaging/flatpak/io.github.ritze03.SimpleScreensharing.desktop /app/share/applications/io.github.ritze03.SimpleScreensharing.desktop
       - install -Dm644 client/packaging/flatpak/io.github.ritze03.SimpleScreensharing.metainfo.xml /app/share/metainfo/io.github.ritze03.SimpleScreensharing.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.ritze03.SimpleScreensharing/LICENSE
+      - install -Dm644 third_party/frame-gen-ritz/LICENSE /app/share/licenses/io.github.ritze03.SimpleScreensharing/LICENSE-frame-gen
+      - install -Dm644 third_party/vulkan-headers/LICENSE-MIT.txt /app/share/licenses/io.github.ritze03.SimpleScreensharing/LICENSE-vulkan-headers
       - install -Dm644 client/packaging/flatpak/io.github.ritze03.SimpleScreensharing.svg /app/share/icons/hicolor/scalable/apps/io.github.ritze03.SimpleScreensharing.svg
     sources:
       - type: dir
