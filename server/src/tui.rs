@@ -83,6 +83,8 @@ struct RoomSnapshot {
 struct MemberSnapshot {
     display_name: String,
     transport: TransportKind,
+    /// "linux 0.1.0+abc1234", or "older" for a client that sent no info (spec §4.1.1).
+    client: String,
     stream_count: u8,
     /// Number of *other* members' streams this member currently subscribes
     /// to as a viewer. Mirrors `stream_count` (sharing) but for watching —
@@ -110,6 +112,7 @@ fn take_snapshot(registry: &Registry) -> Snapshot {
             .map(|c| MemberSnapshot {
                 display_name: c.display_name.clone(),
                 transport: c.transport,
+                client: crate::protocol::ClientInfo::display(c.client.as_ref()),
                 stream_count: c.stream_count,
                 watching_count: c.subscriptions.len() as u8,
             })
@@ -732,6 +735,7 @@ fn draw_room_tree(frame: &mut Frame, area: Rect, snap: &Snapshot) {
                         ));
                     }
                 }
+                spans.push(Span::styled(format!("  {}", m.client.split(' ').next().unwrap_or_default()), Style::default().fg(Color::DarkGray)));
                 items.push(ListItem::new(Line::from(spans)));
             }
         }
@@ -825,7 +829,7 @@ fn draw_network_graph(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_rooms(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
     let header = Row::new(vec![
@@ -847,9 +851,9 @@ fn draw_rooms(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
         })
         .collect();
     let widths = [
-        Constraint::Length(18),
-        Constraint::Length(20),
-        Constraint::Length(10),
+        Constraint::Length(16),
+        Constraint::Length(17),
+        Constraint::Length(8),
     ];
     let table = Table::new(rows, widths)
         .header(header)
@@ -896,6 +900,7 @@ fn draw_rooms(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
                 if m.transport == TransportKind::Browser {
                     spans.push(Span::styled("  [browser]", Style::default().fg(Color::Magenta)));
                 }
+                spans.push(Span::styled(format!("  {}", m.client), Style::default().fg(Color::DarkGray)));
                 ListItem::new(Line::from(spans))
             })
             .collect(),
