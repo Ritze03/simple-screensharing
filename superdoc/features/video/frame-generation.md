@@ -95,6 +95,12 @@ capture tee -> encoder (VA, helper process)  --video-->        forwards  --video
 - **The stream's clock** (`media.rs`): `PTS + offset` is the moment a frame is shown; the offset moves slowly (a 98th-percentile late end
   plus a margin) so content runs at the sender's pace whatever the network does to single frames. *Why not the library's own arrival
   timing:* it recomputes its delay from the spread at every frame and stepped the content 10 ms then 6 ms where every step should be 8.
+- **The delay is bounded** (`media.rs` `MAX_DELAY`, 90 ms behind the normal decode time) and a late frame is not taken for a new timeline.
+  *Why:* a nearly still AV1 share sends 15 to 33 frames per second and one keyframe of 0.5 to 1 MB per second, which arrives 100 to
+  480 ms late with everything queued behind it. The clock followed that (live logs: 250 to 1151 ms, for minutes, the audio with it) and
+  the content time lay before every frame still held, so nothing was generated. Now a late keyframe is shown late or skipped, the
+  clock keeps its place, and an excess is taken back at a tenth of real time. The test replays such a link. After a pause the waiting
+  frames are kept: a share with less than one frame per 300 ms lost every one of them.
 - **No driver calls during `exit()`** (`framegen::DriverWork`): the library is dropped only after the device went idle for everything
   submitted while it was alive; a size change re-creates it.
 - A capture `GstBuffer` is never given to a second VA element in the same process; our own stream ids stay below 200 (Motion ids are

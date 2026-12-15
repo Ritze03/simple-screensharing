@@ -506,7 +506,11 @@ impl FgManager {
             a.taken_pts = None;
             a.missed = None;
             run.show = None;
-            fg.clear_fifo();
+            // After a pause the queue holds the newest frames, the one that woke us among them. `Why not cleared too:` a share that sends less than
+            // one frame per RESUME_GAP would lose every frame here.
+            if !resumed {
+                fg.clear_fifo();
+            }
             tracing::debug!("frame generation: pacer restarted ({})", if resumed { "after a pause" } else { "decoder reset" });
         }
         run.last_drive = Some(now);
