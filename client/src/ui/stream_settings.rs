@@ -303,6 +303,7 @@ fn body(
             bandwidth_card(l, cx, st, c, target, out);
             compression_card(r, cx, st, c, target, out);
             video_card(r, cx, target, out);
+            super::framegen::offer_card(r, cx, capture, target, out);
         });
     } else {
         // Narrow window: one column in reading order (the body scrolls).
@@ -313,6 +314,7 @@ fn body(
             bandwidth_card(ui, cx, st, c, target, out);
             compression_card(ui, cx, st, c, target, out);
             video_card(ui, cx, target, out);
+            super::framegen::offer_card(ui, cx, capture, target, out);
         });
     }
 }

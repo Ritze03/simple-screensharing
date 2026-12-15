@@ -57,6 +57,9 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use tokio::sync::{mpsc, oneshot};
 
+mod frame_generation;
+pub use frame_generation::{FgBlock, FgTarget, FgView, fg_block, fg_target};
+
 use crate::audio::{self, AudioCaptureHandle, AudioChoice, AudioSource, Exclusions};
 use crate::bandwidth::{self, AllocInput, Allocation, DestId, DestSpec};
 use crate::capture::{self, CaptureHandle, DestKey};
@@ -819,6 +822,9 @@ pub struct WantedStream {
     /// The viewer's volume for this owner, carried over so a re-watch does not
     /// reset a slider the user had moved.
     pub volume_percent: Option<u32>,
+    /// The viewer's frame-generation switch for this stream, carried over so a reconnect or a restarted share switches it
+    /// on again by itself (`session/frame_generation.rs`).
+    pub frame_generation: bool,
 }
 
 /// Find the stream that `wanted` now refers to: an announced stream of the
@@ -995,6 +1001,9 @@ pub struct RoomSession {
     /// `Why` a client-only flag: "the running relay stays untouched"; a call on the wire would need a
     /// relay change for what is only a choice of this client to start watching.
     pub in_call: bool,
+
+    /// The viewer's frame-generation state of the watched video streams that have a wish or a leftover (`session/frame_generation.rs`).
+    pub(crate) fg: HashMap<(ConnId, StreamId), frame_generation::FgWatch>,
 }
 
 impl RoomSession {
@@ -1028,6 +1037,7 @@ impl RoomSession {
                     kind: info.kind,
                     label: info.label.clone(),
                     volume_percent: self.audio_volume_by_owner.get(&key.0).copied(),
+                    frame_generation: self.frame_generation_wish(key.0, key.1),
                 });
             }
         }
@@ -1041,6 +1051,7 @@ impl RoomSession {
                     kind: info.kind,
                     label: info.label.clone(),
                     volume_percent: self.audio_volume_by_owner.get(&key.0).copied(),
+                    frame_generation: false,
                 });
             }
         }
@@ -1098,6 +1109,9 @@ impl RoomSession {
                 if let Some(entry) = self.watches.lock().unwrap().get_mut(&(owner, stream_id)) {
                     entry.resumed = true;
                 }
+                if wanted.frame_generation {
+                    self.set_frame_generation_wish(owner, stream_id, true);
+                }
             }
             // Audio rides along with its owner's video watch
             // (`sync_audio_watches`); only a sender with no video needs an
@@ -1134,6 +1148,7 @@ impl RoomSession {
                 kind: info.kind,
                 label: info.label.clone(),
                 volume_percent: self.audio_volume_by_owner.get(&owner).copied(),
+                frame_generation: self.frame_generation_wish(owner, stream_id),
             })
         };
         if self.watches.lock().unwrap().remove(&key).is_none() {
@@ -1459,6 +1474,13 @@ impl RoomSession {
     pub fn toggle_watch(&mut self, owner: ConnId, stream_id: StreamId) {
         let key = (owner, stream_id);
         let removed = self.watches.lock().unwrap().remove(&key);
+        if let Some(entry) = &removed {
+            // Frame generation of this stream ends with the watch (the pipeline's one-at-a-time claim is released, the
+            // motion subscription is dropped with the entry).
+            if self.fg.remove(&key).is_some() {
+                entry.decoder.lock().unwrap().frames().set_frame_generation(false);
+            }
+        }
         if removed.is_some() {
             let client = self.client.clone();
             tokio::spawn(async move {
@@ -1714,6 +1736,12 @@ pub struct AppState {
     /// (`StartStreamDefaults::resolution_height`); resolved against the source at go-live
     /// (`capture::destination::size_for_tier`).
     pub resolution_height: u32,
+    /// The "Offer motion data" switch the next share starts with (and the last one changed): lets viewers on Linux use frame
+    /// generation. Saved like the other stream settings (`StartStreamDefaults::offer_motion`). A share's own switch is in
+    /// [`Self::capture_offers`]; see `session/frame_generation.rs`.
+    pub offer_motion: bool,
+    /// The switch of the shares that have had it changed (live, or staged): the share's own value, the rest use [`Self::offer_motion`].
+    pub capture_offers: HashMap<CaptureSourceId, bool>,
     /// Which room the "Start a stream" card will start the next capture in.
     /// `None` until a room is joined; re-pointed by the picker.
     pub new_stream_room: Option<RoomHandle>,
@@ -2003,6 +2031,8 @@ impl Default for AppState {
             gop_millis: start_defaults.gop_millis,
             codec: start_defaults.codec,
             resolution_height: start_defaults.resolution_height,
+            offer_motion: start_defaults.offer_motion,
+            capture_offers: HashMap::new(),
             new_stream_room: None,
             bandwidth_mode: settings.bandwidth_mode,
             absolute_total_kbps: settings.absolute_total_kbps,
@@ -3114,6 +3144,7 @@ impl AppState {
             gop_millis: e.gop_millis,
             codec: e.codec,
             resolution_height: e.resolution_height,
+            offer_motion: self.offer_motion,
         });
         let Some(capture) = self.captures.get_mut(&capture_id) else { return };
         let ShareStatus::Active(ShareHandle::Video(handle)) = &capture.status else { return };
@@ -4647,6 +4678,7 @@ impl AppState {
                 rewatch_deadline: None,
                 resume_after_stop: Vec::new(),
                 in_call: false,
+                fg: HashMap::new(),
             },
         );
     }
@@ -5026,6 +5058,8 @@ impl AppState {
             // Watches carried over a reconnect: pick up their streams as the
             // re-announces arrive (a no-op when there are none).
             room.apply_rewatch(Instant::now());
+            // Frame generation of watched streams follows its switch and the sharer's motion data (a no-op when nothing is wished).
+            room.sync_frame_generation();
         }
 
         crate::sounds::play_all(&sounds);
@@ -5965,6 +5999,7 @@ impl AppState {
             gop_millis: self.gop_millis,
             codec: self.codec,
             resolution_height: self.resolution_height,
+            offer_motion: self.offer_motion,
         }
     }
 
@@ -5998,6 +6033,7 @@ impl AppState {
         self.gop_millis = d.gop_millis;
         self.codec = d.codec;
         self.resolution_height = d.resolution_height;
+        self.offer_motion = d.offer_motion;
     }
 
     /// "Share Screen" clicked: [`Self::apply_start_stream_defaults`], then
@@ -6586,6 +6622,7 @@ mod ui_ops_tests {
             gop_millis: 250,
             codec: capture::VideoCodec::Av1,
             resolution_height: 1080,
+            offer_motion: true,
         }
     }
 
@@ -7335,7 +7372,7 @@ mod reconnect_tests {
     }
 
     fn wanted(name: &str, kind: StreamKind, label: &str) -> WantedStream {
-        WantedStream { owner_name: name.to_string(), kind, label: label.to_string(), volume_percent: None }
+        WantedStream { owner_name: name.to_string(), kind, label: label.to_string(), volume_percent: None, frame_generation: false }
     }
 
     // ---- policy ----------------------------------------------------------

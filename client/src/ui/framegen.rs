@@ -1,0 +1,291 @@
+//! Frame generation in the UI (row 242): the streamer's "Offer motion data" card in the stream-settings modal, the viewer's
+//! "Frame generation" item in a watched stream's `⋯` menu, and the numbers line in the stream's stats tooltip.
+//!
+//! Linux only, both ends (frame generation exists on Linux only): [`SUPPORTED`] is false elsewhere and none of it is drawn.
+//! The rules (what blocks, what is on) live in `session::frame_generation`; this file only words them. Every text is plain
+//! language (no "motion field", "DMA-BUF", "Vulkan" in front of the user) and comes from the locales.
+//!
+//! *Why the streamer's switch can be flipped while something blocks it:* the blocker may go away by itself (the relay answers
+//! a moment after the share starts, the FPS is lowered) and the offer then starts without a second click; the reason is shown
+//! under the switch. *Why the viewer's reasons are one short line:* the stream menu is 280 px wide; the full sentence (where
+//! to change it, that a restart is needed) is the item's tooltip.
+
+use egui::Ui;
+use simple_screensharing_client::decode::{FgReason, FgStatus};
+use simple_screensharing_client::motion::{Blocker, OfferState};
+use simple_screensharing_client::session::{CaptureSourceId, FgBlock, FgView};
+
+use super::stream_settings::Target;
+use super::{Cx, StreamKey, UiAction, drive_dump, tr, tr_with};
+use crate::widgets::{self, BannerKind, PopItem};
+
+/// Frame generation exists on Linux only.
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
+
+// ---------------------------------------------------------------------------------------------------------------- streamer
+
+/// A banner line under the switch: (is it a warning, text).
+pub(super) type Line = (bool, String);
+
+/// The plain-language reason a share cannot offer motion data right now.
+pub(super) fn blocker_text(b: &Blocker) -> String {
+    match b {
+        Blocker::NotLinux => tr("ui.framegen.blk_not_linux", "Only available on Linux."),
+        Blocker::FpsTooHigh { fps } => tr_with(
+            "ui.framegen.blk_fps",
+            "Not possible at %{fps} fps. Choose 75 fps or less.",
+            &[("fps", &fps.to_string()), ("max", &simple_screensharing_client::motion::MAX_FPS.to_string())],
+        ),
+        Blocker::NoDmabufPath(_) => tr(
+            "ui.framegen.blk_encoder",
+            "Not possible with the current video setup: it needs your graphics card to encode the video.",
+        ),
+        Blocker::RelayUnknown => tr("ui.framegen.blk_relay_unknown", "Checking whether this room's server supports it…"),
+        Blocker::RelayUnsupported => tr("ui.framegen.blk_relay_old", "This room's server is too old for it."),
+        Blocker::EstimatorFailed(_) => tr("ui.framegen.blk_failed", "It stopped working on this share. Switch it off and on to try again."),
+    }
+}
+
+/// The line under the switch for the share's state. `None` = nothing to say.
+pub(super) fn offer_line(on: bool, live: bool, state: Option<&OfferState>, blocker: Option<&Blocker>) -> Option<Line> {
+    if !live {
+        return Some((
+            false,
+            if on {
+                tr("ui.framegen.staged_on", "On. It starts when you go live.")
+            } else {
+                tr("ui.framegen.off", "Off. Viewers cannot use frame generation on this share.")
+            },
+        ));
+    }
+    match (state, blocker) {
+        (Some(OfferState::NotPossible(b)), _) => Some((true, blocker_text(b))),
+        (Some(OfferState::Starting), _) => Some((false, tr("ui.framegen.starting", "Starting…"))),
+        (Some(OfferState::Offered), _) => Some((false, tr("ui.framegen.offered", "On. Nobody uses it right now, so nothing extra is sent."))),
+        (Some(OfferState::Active { viewers }), _) => Some((
+            false,
+            if *viewers == 1 {
+                tr("ui.framegen.active_one", "1 viewer uses it. About 2 Mbit/s of extra upload.")
+            } else {
+                tr_with("ui.framegen.active_many", "%{n} viewers use it. About 2 Mbit/s of extra upload.", &[("n", &viewers.to_string())])
+            },
+        )),
+        // Off: say it, and what would stop it, so the reason is known before the switch is flipped.
+        (_, Some(b)) if !matches!(b, Blocker::NotLinux) => Some((false, format!("{} {}", tr("ui.framegen.off_short", "Off."), blocker_text(b)))),
+        _ => Some((false, tr("ui.framegen.off", "Off. Viewers cannot use frame generation on this share."))),
+    }
+}
+
+/// The stream-settings modal's "Frame generation" card (Linux): the "Offer motion data" switch of this share and its state.
+pub(super) fn offer_card(ui: &mut Ui, cx: &Cx, capture: CaptureSourceId, target: Target, out: &mut Vec<UiAction>) {
+    if !SUPPORTED {
+        return;
+    }
+    let on = cx.state.offer_motion_of(capture);
+    let (state, blocker, live) = match target {
+        Target::Live(d, _) => (cx.state.motion_offer_state(d), cx.state.motion_offer_blocker(d), true),
+        Target::Staged => (None, None, false),
+    };
+    widgets::card(ui, &tr("ui.framegen.card", "Frame generation"), None, |ui| {
+        let mut v = on;
+        let tip = tr(
+            "ui.framegen.offer_tip",
+            "Lets viewers on Linux turn on frame generation: their app makes the picture smoother. While at least one viewer uses it, you upload about 2 Mbit/s extra, once however many viewers use it, on top of your bitrate limit. Works up to 75 fps and needs your graphics card to encode the video.",
+        );
+        let label = tr("ui.framegen.offer_check", "Offer motion data");
+        let r = widgets::ctrl_row(ui, &tr("ui.framegen.offer_label", "Motion data"), Some(&tip), |ui| widgets::checkbox(ui, &mut v, &label));
+        drive_dump::rect(|| "motion.offer".into(), r.rect);
+        if r.changed() {
+            out.push(UiAction::SetOfferMotion { capture, on: v });
+        }
+        let line = offer_line(on, live, state.as_ref(), blocker.as_ref());
+        drive_dump::line(|| {
+            format!(
+                "motion_offer {}\nmotion_state {}\nmotion_line {}",
+                if on { "on" } else { "off" },
+                state.as_ref().map_or("-".into(), OfferState::describe),
+                line.as_ref().map_or("-", |l| l.1.as_str())
+            )
+        });
+        if let Some((warn, text)) = line {
+            widgets::banner(ui, if warn { BannerKind::Warn } else { BannerKind::Info }, if warn { "warning" } else { "info" }, &text, None);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------- viewer
+
+/// `(short line, full sentence)` for why a stream's switch cannot be turned on.
+pub(super) fn block_texts(b: FgBlock) -> (String, String) {
+    match b {
+        FgBlock::NoMotionData => (
+            tr("ui.framegen.v_no_motion", "The sharer does not offer it"),
+            tr("ui.framegen.v_no_motion_tip", "Frame generation needs motion data from the person sharing. They can turn it on in their stream settings."),
+        ),
+        FgBlock::NeedsVsync => (
+            tr("ui.framegen.v_vsync", "Needs Vsync (Settings), then restart"),
+            tr(
+                "ui.framegen.v_vsync_tip",
+                "Frame generation needs the Vsync presentation mode. Choose it in Settings > Interface > Display, then restart the app.",
+            ),
+        ),
+        FgBlock::InUse => (
+            tr("ui.framegen.v_in_use", "Already on for another stream"),
+            tr("ui.framegen.v_in_use_tip", "Frame generation works for one stream at a time. Turn it off on the other stream first."),
+        ),
+        FgBlock::Failed(r) => failure_texts(r),
+    }
+}
+
+fn failure_texts(r: FgReason) -> (String, String) {
+    match r {
+        FgReason::NotVulkan | FgReason::CreateFailed | FgReason::Unsupported => (
+            tr("ui.framegen.v_driver", "Your graphics driver is not supported"),
+            tr("ui.framegen.v_driver_tip", "Frame generation could not start with your graphics driver or card."),
+        ),
+        FgReason::TooSmall => (
+            tr("ui.framegen.v_small", "The picture is too small"),
+            tr("ui.framegen.v_small_tip", "The picture of this stream is too small for frame generation."),
+        ),
+        FgReason::GpuError => (
+            tr("ui.framegen.v_gpu", "Stopped after graphics errors"),
+            tr("ui.framegen.v_gpu_tip", "Frame generation stopped because of repeated graphics errors. Turn it on again to retry."),
+        ),
+        // Reported before a try, never as a failure.
+        FgReason::NeedsVsync => block_texts(FgBlock::NeedsVsync),
+        FgReason::InUse => block_texts(FgBlock::InUse),
+    }
+}
+
+/// `(short line, full sentence)` for the viewer's menu item in this state.
+pub(super) fn viewer_texts(v: &FgView) -> (String, String) {
+    if v.wish {
+        if v.waiting_for_motion {
+            return (
+                tr("ui.framegen.v_waiting", "Waiting for the sharer's motion data"),
+                tr("ui.framegen.v_waiting_tip", "The sharer turned motion data off. Frame generation starts again by itself when they turn it back on."),
+            );
+        }
+        return match v.status {
+            FgStatus::Running => {
+                let line = stats_text(v);
+                (line.clone(), line)
+            }
+            _ => (tr("ui.framegen.starting", "Starting…"), tr("ui.framegen.v_starting_tip", "Frame generation is starting.")),
+        };
+    }
+    match v.block {
+        Some(b) => block_texts(b),
+        None => (
+            tr("ui.framegen.v_off", "Makes the picture smoother"),
+            tr("ui.framegen.v_off_tip", "Makes this stream look smoother by adding pictures in between. Adds a little delay."),
+        ),
+    }
+}
+
+/// "On · 60 → 120 fps · +20 ms" (the numbers of a running stream).
+pub(super) fn stats_text(v: &FgView) -> String {
+    tr_with(
+        "ui.framegen.v_running",
+        "On · %{in} → %{out} fps · +%{ms} ms",
+        &[
+            ("in", &format!("{:.0}", v.stats.real_in_fps)),
+            ("out", &format!("{:.0}", v.stats.out_fps)),
+            ("ms", &format!("{:.0}", v.stats.delay_ms)),
+        ],
+    )
+}
+
+/// The "Frame generation" item of a watched stream's `⋯` menu (Linux). The menu stays open on a click so the state it
+/// reaches (starting, running with its numbers, or the reason it went off) is seen.
+pub(super) fn viewer_item(ui: &mut Ui, cx: &Cx, key: StreamKey, out: &mut Vec<UiAction>) {
+    if !SUPPORTED {
+        return;
+    }
+    let Some(view) = cx.state.frame_generation_view(key.0, key.1, key.2) else { return };
+    let (sub, tip) = viewer_texts(&view);
+    let label = tr("ui.framegen.v_label", "Frame generation");
+    let item = PopItem::new("bolt", &label).sub(&sub).selected(view.wish).enabled(view.can_toggle());
+    let r = widgets::pop_item(ui, &item);
+    drive_dump::rect(|| "menu.framegen".into(), r.rect);
+    drive_dump::line(|| format!("framegen {}\nframegen_text {sub}", if view.wish { "on" } else { "off" }));
+    let clicked = r.clicked();
+    r.on_hover_text(tip);
+    if clicked {
+        out.push(UiAction::SetFrameGeneration { stream: key, on: !view.wish });
+    }
+}
+
+/// The line the stats tooltip adds for a stream with frame generation on (`None` when it is off or not supported).
+pub(super) fn tooltip_line(cx: &Cx, key: StreamKey) -> Option<String> {
+    if !SUPPORTED {
+        return None;
+    }
+    let v = cx.state.frame_generation_view(key.0, key.1, key.2)?;
+    if !v.wish || v.waiting_for_motion {
+        return None;
+    }
+    Some(match v.status {
+        FgStatus::Running => format!("{}: {}", tr("ui.framegen.v_label", "Frame generation"), stats_text(&v)),
+        _ => format!("{}: {}", tr("ui.framegen.v_label", "Frame generation"), tr("ui.framegen.starting", "Starting…")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simple_screensharing_client::decode::FgStats;
+
+    fn view(wish: bool, block: Option<FgBlock>, status: FgStatus, waiting: bool) -> FgView {
+        FgView { wish, block, status, waiting_for_motion: waiting, stats: FgStats { real_in_fps: 60.0, out_fps: 119.6, delay_ms: 19.8, ..FgStats::default() } }
+    }
+
+    #[test]
+    fn every_blocker_has_a_plain_sentence_without_internals() {
+        let all = [
+            Blocker::NotLinux,
+            Blocker::FpsTooHigh { fps: 144 },
+            Blocker::NoDmabufPath("software encoder".into()),
+            Blocker::RelayUnknown,
+            Blocker::RelayUnsupported,
+            Blocker::EstimatorFailed("vkQueueSubmit failed".into()),
+        ];
+        for b in all {
+            let t = blocker_text(&b);
+            assert!(!t.is_empty());
+            for word in ["DMA", "Vulkan", "estimator", "vkQueue", "software encoder"] {
+                assert!(!t.contains(word), "{t:?} shows an internal term");
+            }
+        }
+        assert!(blocker_text(&Blocker::FpsTooHigh { fps: 144 }).contains("144"));
+    }
+
+    #[test]
+    fn the_streamer_line_follows_the_state() {
+        let line = |on, live, st: Option<OfferState>, b: Option<Blocker>| offer_line(on, live, st.as_ref(), b.as_ref()).unwrap();
+        assert!(line(true, false, None, None).1.contains("go live"));
+        assert!(line(false, false, None, None).1.starts_with("Off"));
+        assert!(!line(true, true, Some(OfferState::Offered), None).0);
+        assert!(line(true, true, Some(OfferState::Active { viewers: 1 }), None).1.starts_with("1 viewer uses"));
+        assert!(line(true, true, Some(OfferState::Active { viewers: 3 }), None).1.starts_with("3 viewers use"));
+        let (warn, t) = line(true, true, Some(OfferState::NotPossible(Blocker::RelayUnsupported)), Some(Blocker::RelayUnsupported));
+        assert!(warn && t.contains("too old"));
+        // Off with a blocker says why it would not work, without alarm.
+        let (warn, t) = line(false, true, Some(OfferState::Off), Some(Blocker::FpsTooHigh { fps: 120 }));
+        assert!(!warn && t.starts_with("Off.") && t.contains("120"));
+    }
+
+    #[test]
+    fn the_viewer_item_says_why_it_is_off_and_what_runs() {
+        let (s, t) = viewer_texts(&view(false, Some(FgBlock::NoMotionData), FgStatus::Off, false));
+        assert!(s.contains("sharer") && t.contains("stream settings"));
+        let (s, t) = viewer_texts(&view(false, Some(FgBlock::NeedsVsync), FgStatus::Off, false));
+        assert!(s.contains("Vsync") && s.contains("restart"), "{s}");
+        assert!(t.contains("Settings") && t.contains("restart"), "where to change it and that a restart is needed: {t}");
+        assert!(viewer_texts(&view(false, Some(FgBlock::InUse), FgStatus::Off, false)).0.contains("another stream"));
+        assert!(viewer_texts(&view(false, Some(FgBlock::Failed(FgReason::NotVulkan)), FgStatus::Off, false)).0.contains("driver"));
+        assert_eq!(viewer_texts(&view(true, None, FgStatus::Running, false)).0, "On · 60 → 120 fps · +20 ms");
+        assert!(viewer_texts(&view(true, None, FgStatus::Starting, false)).0.starts_with("Starting"));
+        assert!(viewer_texts(&view(true, None, FgStatus::Off, true)).0.starts_with("Waiting"));
+    }
+}
