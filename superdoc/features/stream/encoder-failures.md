@@ -4,6 +4,58 @@ Settings changes on a live share, coded-buffer and AV1 branch deaths, and the bu
 
 Part of the Stream Control reference, hub: `superdoc/features/stream-control.md`. The text moved here verbatim from that page: "above", "below" and "this page" in it may point at a section that now lives in a sibling page of this folder (the hub lists them).
 
+## An encoder that ends by itself read as a drain: 20 s of black on still content (2026-12-15, row 247)
+
+**Rule: an unrequested end is a failure.** The only ends of an encode branch that are not failures are the ones the branch asked
+for, and every one of them (normal stop, live settings change, codec swap, a recovery rebuild) goes through
+`branch::remove_branch_with`, which injects one EOS into the branch's entry pad. In `enc_helper.rs` that EOS reaching the input
+appsink sets `Shared::drain_requested`; a pause is a valve and sends none.
+
+**What happened (user logs, 6 times in a day, AV1 1080p 10 000 kbps, a still or nearly still picture).** Keyframes of 490-990 kB
+(`AV1 keyframe of 990 kB is 101% of the encoder's 972 kB coded buffer`), then `encoder helper <pid> (branch .. Av1): drained and
+ended` although nobody removed the branch, then nothing was sent until `watchdog 1/3: no encoded frame was sent for 20s` (and
+sometimes `2/3`, a whole capture restart with a new stream id). Viewers reconnected meanwhile and had no picture.
+
+**Cause (reproduced without a GPU).** `vaav1enc` fails to fill its coded buffer, returns a flow error, and GStreamer ends the
+stream: the helper's `appsrc` posts an error and pushes an EOS. The helper's writer thread saw `sink.is_eos()` and wrote
+`OUT_EOS`; the parent's reader took every `OUT_EOS` as "the branch is being removed" and never called `callbacks.died`, and the
+bus error was looked at only when the next message from the parent arrived, with the exit status ignored after an EOS. So the
+failure path (immediate rebuild, quality floor, codec fallback) had not worked for helper encoders since row 228.
+
+**Fix.**
+1. The helper knows whether the parent asked (`TAG_EOS` sets `eos_requested` before the EOS is pushed). A stream end without it
+   is a failure: the helper writes `OUT_ERROR` with the reason (the first bus error with its element path, plus the element whose
+   chain returned the flow error, found from the pads' last flow results) and exits 1 at once.
+2. The parent turns `OUT_ERROR` into `callbacks.died("the encoder failed: ...")`, i.e. `BranchFailure::record`, the same latch an
+   in-process failure uses. It also has its own safeguard: an `OUT_EOS` with no `drain_requested` is a failure whatever the helper
+   says, and the pump treats a branch appsink that ends while the pump still holds the branch (a drain always takes the branch out
+   of the pump first) as a failure too (`pump_loop`, sample arm `None`).
+3. The replacement is the existing `SwapMode::Failed` swap: new branch, first IDR waited for, `idr.force`, repeats, and
+   `attach_motion` (the swap-completed block calls it for every swap kind).
+4. **Restart-loop limits.** At most `MAX_BRANCH_FAILURES` (4) rebuilds in 30 s, then the capture is declared lost as before. New:
+   `branch_rebuild_backoff`, 0 s before the first rebuild (viewers wait), then 1, 2, 3 s, so a VA encoder that dies at start is
+   never restarted in a tight loop (GPU safety).
+
+**Prevention (floor sooner).** The 75 % rate-control restart is learned off after one restart that does not help, and it only
+looks at keyframes, while the live logs had 990 kB keyframes in a 972 kB buffer and 970 kB deltas. Now an AV1 VA frame (key or
+delta) of >= `AV1_FLOOR_NEAR_PERCENT` (95) % of the coded buffer, while no floor is set, is recorded as a branch failure at once:
+the pump rebuilds the branch with the quality floor (`min-qp=70`) before the overflow, once, and no bitrate write is made for that
+frame. The floor (`AV1_QP_FLOOR`) is process-wide, kept across settings changes and across a capture restart (the restart uses
+`start_capture_restoring`, only a new share clears it), so a new stream id after a restart gets it too. If frames still come near
+the limit with the floor on, nothing more is tried before a death; three deaths still go AV1 -> H.265 -> H.264.
+
+**Test (no VA).** `enc_helper::tests::software_*` (`#[ignore]`, run with `SSS_ENC_HELPER_EXE=<app binary>`): the real helper
+process with `SSS_ENC_HELPER_PREPROC="videoconvert ! video/x-raw,format=I420"` (replaces the VA conversion) and
+`identity error-after=20 ! x264enc` as the failing encoder. Before: `died` never called, output reached EOS. After: `died` 23 ms
+after the failing frame with the element named; a requested drain ends cleanly with no `died`.
+
+**Not proven in the real app / with a real VA encoder:** that `vaav1enc`'s overflow produces exactly this EOS (the cause is
+inferred from the user's log and GStreamer's `basesrc` behaviour; the software stand-in fails the same chain the same way), the
+time to the next keyframe through the whole pump, the floor's effect on the user's content, and that the settings change / stop
+paths show no failure (argued from the code and the existing branch tests, not run through a real pump).
+
+---
+
 ## Settings changes on a live share, and the coded-buffer deaths that were left (2026-11-04, task #139)
 
 **Brief.** Row 137 stopped a dead encode branch from reading as a lost portal source, but (1) nothing had tested what the user does

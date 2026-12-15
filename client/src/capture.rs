@@ -4646,6 +4646,9 @@ impl IdrControl {
         if let Some(limit) = coded_limit
             && !self.squeezed
             && !self.av1_reset_off
+            // No floor yet and the frame is that close: the pump rebuilds the branch with the floor now, a bitrate write would only
+            // code one more big IDR first (live log 2026-12-15: 990 kB of 972 kB, a write every 6-10 s, no help on a still picture).
+            && !(AV1_QP_FLOOR.load(Ordering::Relaxed) == 0 && bytes * 100 >= limit * AV1_FLOOR_NEAR_PERCENT)
             && bytes * 100 >= limit * AV1_RESET_PERCENT
             && self.av1_reset_after.is_none_or(|t| now >= t)
         {
@@ -5022,6 +5025,27 @@ async fn destination_pump(
                             {
                                 idr.force(b, &runtime);
                             }
+                            if let Ok(p) = &prepared
+                                && p.bytes() >= 300_000
+                                && AV1_QP_FLOOR.load(Ordering::Relaxed) == 0
+                                && params.codec == VideoCodec::Av1
+                                && let Some(b) = branch.as_ref()
+                                && b.backend() == EncoderBackend::Vaapi
+                                && let Some((w, h)) = encoded_dimensions(&sample)
+                            {
+                                let limit = av1_coded_buffer_bytes(w, h, params.framerate);
+                                if p.bytes() * 100 >= limit * AV1_FLOOR_NEAR_PERCENT
+                                    && b.failure().record(format!(
+                                        "an AV1 {} of {} kB filled {}% of the encoder's {} kB coded buffer",
+                                        if p.keyframe { "keyframe" } else { "frame" },
+                                        p.bytes() / 1000,
+                                        p.bytes() * 100 / limit.max(1),
+                                        limit / 1000
+                                    ))
+                                {
+                                    tracing::warn!("stream {stream_id}: a frame came within reach of the AV1 coded buffer; rebuilding the branch with a quality floor before it overflows");
+                                }
+                            }
                             let result = match prepared {
                                 Ok(prepared) => {
                                     let (keyframe, bytes, wire_pts_us) = (prepared.keyframe, prepared.bytes(), prepared.wire_pts_us);
@@ -5062,7 +5086,14 @@ async fn destination_pump(
                                 Err(e) => tracing::warn!("dropping encoded frame for stream {stream_id}: {e:#}"),
                             }
                         }
-                        None => branch_ended = true,
+                        None => {
+                            branch_ended = true;
+                            // The pump holds this branch, so nobody asked for its end (a drain always takes the branch out of
+                            // the pump first): a failure, never a quiet end that only the 20 s watchdog would notice (2026-12-15).
+                            if let Some(b) = branch.as_ref() {
+                                b.failure().record("the encode branch ended without being asked to".to_string());
+                            }
+                        }
                     }
                     continue;
                 }
@@ -5160,8 +5191,12 @@ async fn destination_pump(
                     let old = branch.take().expect("guarded by branch.is_some()");
                     let id = branch::BranchId(next_branch_id);
                     next_branch_id = next_branch_id.wrapping_add(1);
-                    swapping = Some(PendingSwap::spawn(
-                        &pipeline, &tee, &runtime, old, id, params, branch::SwapMode::Failed, None,
+                    let delay = branch_rebuild_backoff(branch_failures.len());
+                    if !delay.is_zero() {
+                        tracing::info!("stream {stream_id}: waiting {delay:?} before rebuilding the encode branch again");
+                    }
+                    swapping = Some(PendingSwap::spawn_after(
+                        delay, &pipeline, &tee, &runtime, old, id, params, branch::SwapMode::Failed, None,
                     ));
                     continue;
                 }
@@ -5562,6 +5597,18 @@ const AV1_FLOOR_FAILURES: usize = 1;
 /// 972 kB buffer's limit was the problem), and AV1's quantizer index 70 is still a high-quality picture; 90 and 110 give 305
 /// and 162 kB but start to cost visible sharpness on a still screen.
 const AV1_QP_FLOOR_VALUE: u32 = 70;
+/// An AV1 frame (key or delta) this share of the coded buffer or more, while no floor is set, is treated as a branch failure
+/// that has not happened yet: the branch is rebuilt with the floor at once (2026-12-15). `Why:` the 75 % rate-control restart
+/// ([`IdrControl::on_keyframe`]) is learned off as soon as one restart does not help (the live logs showed 990 kB keyframes in a
+/// 972 kB buffer, and 970 kB deltas that no keyframe check sees), and then nothing but the floor, which came only after a death,
+/// stood between a still picture and the overflow. 95: above the restart's 75 %, so the cheap bitrate write always gets its turn.
+const AV1_FLOOR_NEAR_PERCENT: usize = 95;
+/// Wait before the n-th rebuild of a failing encode branch within [`BRANCH_FAILURE_WINDOW`]: none for the first (the viewers wait),
+/// then a second more each time. `Why:` a VA encoder that dies on start must not be restarted in a tight loop (GPU safety, the
+/// 2026-12-15 session reset); with [`MAX_BRANCH_FAILURES`] the whole ladder is at most 6 s before the capture is declared lost.
+fn branch_rebuild_backoff(failures_in_window: usize) -> Duration {
+    Duration::from_secs(failures_in_window.saturating_sub(1) as u64)
+}
 /// `min-qp` the next VA AV1 branch is built with (0: none). Process-wide on purpose: the keyframes are big because of what
 /// is on the shared screen, not because of one destination, and plumbing a per-destination field through every
 /// `VideoParams` literal buys nothing. Set by the pump's failure arm, cleared by a new share (kept across settings changes: the content, not the setting, makes the keyframes big).
@@ -5663,8 +5710,29 @@ impl PendingSwap {
         mode: branch::SwapMode,
         reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ) -> Self {
+        Self::spawn_after(Duration::ZERO, pipeline, tee, runtime, old, id, params, mode, reply)
+    }
+
+    /// [`Self::spawn`] after `delay` (the rebuild backoff of a failing branch; the old branch is dead meanwhile).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_after(
+        delay: Duration,
+        pipeline: &gst::Pipeline,
+        tee: &gst::Element,
+        runtime: &destination::SharedDestination,
+        old: branch::EncodeBranch,
+        id: branch::BranchId,
+        params: destination::VideoParams,
+        mode: branch::SwapMode,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) -> Self {
         let (pipeline, tee, runtime) = (pipeline.clone(), tee.clone(), runtime.clone());
-        let handle = tokio::spawn(async move { branch::swap_to_new_branch_with(&pipeline, &tee, &runtime, old, id, params, mode).await });
+        let handle = tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            branch::swap_to_new_branch_with(&pipeline, &tee, &runtime, old, id, params, mode).await
+        });
         Self { handle, reply, recovery: mode != branch::SwapMode::Normal }
     }
 
@@ -12348,6 +12416,14 @@ mod tests {
 
     /// Task #139: a destination whose AV1 encoder keeps dying moves to H.265, else H.264, and never to a codec this
     /// machine cannot encode; a live settings change forgets what the pump learned about the old AV1 settings.
+    #[test]
+    fn a_failing_branch_is_rebuilt_at_once_the_first_time_then_with_a_growing_wait() {
+        let waits: Vec<u64> = (1..=MAX_BRANCH_FAILURES).map(|n| branch_rebuild_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [0, 1, 2, 3], "no wait for the first rebuild, a second more each time");
+        assert!(waits.iter().sum::<u64>() < 10, "the whole ladder stays short");
+        assert!(AV1_FLOOR_NEAR_PERCENT > AV1_RESET_PERCENT, "the cheap rate-control restart comes first");
+    }
+
     #[test]
     fn encoder_deaths_fall_back_av1_to_h265_to_h264_and_a_settings_change_forgets_what_was_learned() {
         let all = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1];
