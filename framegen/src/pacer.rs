@@ -28,6 +28,8 @@ pub struct PacerInputs {
     pub cost_seq: u32,
     /// The renderer works (false: the pacer passes every real frame through).
     pub renderer_ok: bool,
+    /// With [`Pacer::on_frame`]: PTS `p` is shown at `present_ns = media_offset_ns + p`.
+    pub media_offset_ns: i64,
 }
 
 impl PacerInputs {
@@ -44,6 +46,7 @@ impl PacerInputs {
             synth_ms: None,
             cost_seq: 0,
             renderer_ok: true,
+            media_offset_ns: 0,
         }
     }
     fn raw(&self) -> FgcPacerInputs {
@@ -66,6 +69,7 @@ impl PacerInputs {
             frame_gen: 1,
             pause_at_refresh: self.pause_at_refresh as i32,
             can_exceed_refresh: self.can_exceed_refresh as i32,
+            media_offset_ns: self.media_offset_ns,
         }
     }
 }
@@ -134,6 +138,11 @@ impl Pacer {
     /// A real frame became available. `stream_key` identifies the stream (a different key or `width` / `height` is a reset); `frame_id != 0`.
     pub fn on_arrival(&mut self, frame_id: u64, t_ns: u64, stream_key: u64, width: u32, height: u32) {
         unsafe { fgc_pacer_on_arrival(self.p, frame_id, t_ns, stream_key, width, height, 0) }
+    }
+    /// A real frame by its PTS, the other way to announce frames: the caller owns the delay (`PacerInputs::media_offset_ns`), so the pacer's
+    /// report has none. Not together with [`on_arrival`](Pacer::on_arrival). False: eight frames are waiting, announce it again later.
+    pub fn on_frame(&mut self, frame_id: u64, pts_ns: u64, stream_key: u64, width: u32, height: u32) -> bool {
+        unsafe { fgc_pacer_on_frame(self.p, frame_id, pts_ns, stream_key, width, height, 0) != 0 }
     }
     /// One paint (present tick). `newest_id`: the real frame the caller would show unprocessed. `skippable`: only frame generation asked for this paint.
     pub fn on_paint(&mut self, inputs: &PacerInputs, newest_id: u64, present_tick: bool, skippable: bool) -> Decision {

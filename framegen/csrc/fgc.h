@@ -61,6 +61,7 @@ typedef struct fgc_pacer_inputs {
     int32_t frame_gen;          // bool: false = one output per real frame (pass-through)
     int32_t pause_at_refresh;   // bool: cap the output at the refresh
     int32_t can_exceed_refresh; // bool
+    int64_t media_offset_ns;    // after fgc_pacer_on_frame: PTS p is shown at V = media_offset_ns + p
 } fgc_pacer_inputs;
 
 typedef struct fgc_decision {
@@ -82,6 +83,8 @@ void fgc_pacer_free(fgc_pacer*);
 void fgc_pacer_reset(fgc_pacer*);
 void fgc_pacer_discontinuity(fgc_pacer*);
 void fgc_pacer_on_arrival(fgc_pacer*, uint64_t frame_id, uint64_t t_ns, uint64_t stream_key, uint32_t w, uint32_t h, uint32_t format);
+// Timestamp mode (instead of on_arrival): the frame's PTS on any clock. 0 = full, announce it again later.
+int fgc_pacer_on_frame(fgc_pacer*, uint64_t frame_id, uint64_t pts_ns, uint64_t stream_key, uint32_t w, uint32_t h, uint32_t format);
 void fgc_pacer_on_paint(fgc_pacer*, const fgc_pacer_inputs*, uint64_t newest_id, int present_tick, int skippable, fgc_decision* out);
 void fgc_pacer_status(fgc_pacer*, const fgc_pacer_inputs*, uint64_t now_ns, fgc_report* out);
 int fgc_pacer_history_depth(const fgc_pacer*);

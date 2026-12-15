@@ -70,10 +70,8 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 const MAX_ERRORS: u32 = 8;
 /// Real frames waiting for their time (beside the decoder's FIFO). More than this: the oldest goes to the pacer early.
 const WAITING_CAP: usize = 4;
-/// Paints between two measurements of the library's GPU time, and from a measurement to reading it (its commands have long finished: the
-/// read never waits).
-const COST_EVERY: u32 = 240;
-const COST_READ_AFTER: u32 = 12;
+/// Pairs between two measurements of the library's GPU time.
+const COST_EVERY: u32 = 120;
 /// How often the pacer's report (delay) is read.
 const REPORT_EVERY: Duration = Duration::from_millis(500);
 
@@ -146,20 +144,26 @@ struct Active {
     errors: u32,
     grid_warned: bool,
     media: MediaClock,
-    /// Decoded frames and when they are due.
-    waiting: VecDeque<(Arc<DecodedFrame>, u64)>,
+    /// Decoded frames that are not due yet.
+    waiting: VecDeque<Arc<DecodedFrame>>,
+    /// PTS of the last one that went into the ring.
+    taken_pts: Option<u64>,
     /// The last pair that had no motion when it was first shown (counted once).
     missed: Option<(u64, u64)>,
     /// ... and whether its newer real frame has been shown: then it stays (going back to a generated frame of the pair would be a step back).
     missed_past: bool,
+    /// The display is not faster than the stream.
+    too_slow: bool,
+    pacer_idle: bool,
     cost: Cost,
 }
 
-/// GPU time of the library, from its own timestamps: one estimate and one synthesis measured every [`COST_EVERY`] paints. `Why not always:` the
-/// library has one set of queries, which the next measured record resets; the rare one can be read long after it finished.
+/// GPU time of the library, from its own timestamps: one estimate and one synthesis measured every [`COST_EVERY`] pairs. It is read at the next
+/// pair, before that resets the library's stamps: one interval of the stream later, when the commands have long finished. `Why not always:`
+/// the read waits if they have not, so a GPU that is far behind would stall the UI thread at every pair.
 #[derive(Default)]
 struct Cost {
-    paints: u32,
+    pairs: u32,
     pending: bool,
     /// The last few measurements (estimate, synthesis) in ms. `Why a median:` under GPU load a single one can include another program's work.
     last: VecDeque<(f32, f32)>,
@@ -176,11 +180,10 @@ impl Cost {
         Some((mid(|c| c.0)?, mid(|c| c.1)?))
     }
 
-    /// Reads a finished measurement; true: measure the next estimate.
-    fn poll(&mut self, viewer: &mut Viewer) -> bool {
-        self.paints += 1;
-        if self.pending && self.paints >= COST_READ_AFTER {
-            self.pending = false;
+    /// Called before an estimate is recorded: reads the last measurement; true: measure this one.
+    fn next_pair(&mut self, viewer: &mut Viewer) -> bool {
+        self.pairs += 1;
+        if std::mem::take(&mut self.pending) {
             let t = viewer.read_timings();
             // "project" is the first stage of a synthesis
             if let Some(at) = t.iter().position(|s| s.name == "project") {
@@ -192,7 +195,7 @@ impl Cost {
                 self.seq = self.seq.wrapping_add(1);
             }
         }
-        !self.pending && (self.paints >= COST_EVERY || self.seq == 0)
+        self.pairs >= COST_EVERY || self.seq == 0
     }
 }
 
@@ -448,8 +451,11 @@ impl FgManager {
             grid_warned: false,
             media: MediaClock::default(),
             waiting: VecDeque::new(),
+            taken_pts: None,
             missed: None,
             missed_past: false,
+            too_slow: false,
+            pacer_idle: false,
             cost: Cost::default(),
         }));
         run.window_at = p.now;
@@ -497,6 +503,7 @@ impl FgManager {
             a.newest_id = 0;
             a.prev_pts_seen = None;
             a.waiting.clear();
+            a.taken_pts = None;
             a.missed = None;
             run.show = None;
             fg.clear_fifo();
@@ -524,9 +531,9 @@ impl FgManager {
                 fg.clear_fifo();
                 return Step::Recreate;
             }
-            let (due, jumped) = a.media.due(f.pts_us, ns_since_epoch(f.decoded_at));
-            if jumped {
+            if a.media.note(f.pts_us, ns_since_epoch(f.decoded_at)) {
                 a.waiting.clear();
+                a.taken_pts = None;
                 a.pacer.reset();
                 a.gpu.forget();
                 a.est = None;
@@ -546,12 +553,19 @@ impl FgManager {
                 fg.inbox().push(f.pts_us, &motion::encode(&m));
             }
             a.prev_pts_seen = Some(f.pts_us);
-            a.waiting.push_back((f, due));
+            a.waiting.push_back(f);
         }
-        while a.waiting.front().is_some_and(|(_, due)| (*due <= ns_since_epoch(at) && (new_frames == 0 || a.waiting.len() > 2)) || a.waiting.len() > WAITING_CAP) {
-            let (f, due) = a.waiting.pop_front().expect("just seen");
+        // A frame is needed from the time of the one before it; one refresh earlier gives the GPU a head start. Not earlier: the ring holds
+        // three frames, two of them are on screen until then.
+        let lead = (1e9 / run.refresh_hz.max(30.0)) as i64;
+        let needed = |before: Option<u64>, a: &Active| before.is_none_or(|pts| pts as i64 * 1000 + a.media.offset_ns() - lead <= ns_since_epoch(at) as i64);
+        while !a.waiting.is_empty()
+            && (a.too_slow || a.waiting.len() > WAITING_CAP || (needed(a.taken_pts, a) && (new_frames == 0 || a.waiting.len() > 2)))
+        {
+            let f = a.waiting.pop_front().expect("just seen");
+            a.taken_pts = Some(f.pts_us);
             a.gpu.convert(p.queue, &mut passes, sh, &f);
-            a.pacer.on_arrival(f.seq, due, a.key, f.width, f.height);
+            a.pacer.on_frame(f.seq, f.pts_us * 1000, a.key, f.width, f.height);
             a.newest_id = f.seq;
             new_frames += 1;
         }
@@ -567,16 +581,26 @@ impl FgManager {
         // 3. What to show.
         let calibrating = run.refresh_hz <= 0.0;
         let mut show = Show::Slot(newest_slot);
-        let mut new_output = false;
+        let mut new_output;
         let mut kind = JobKind::None;
         let mut pair_slots = (0usize, 0usize);
         let mut t = 0.5f32;
         let mut field: Option<framegen::Field> = None;
         let mut out_id = 0u64;
-        if !calibrating {
+        // A display no faster than the stream: nothing to generate, the newest frame at once and no delay. (The two limits keep a display
+        // near the stream's rate from flipping between both.)
+        a.too_slow = run.refresh_hz < a.media.fps() * if a.too_slow { 1.2 } else { 1.1 };
+        if a.too_slow || calibrating {
+            new_output = new_frames > 0;
+            a.pacer_idle = true;
+        } else {
+            if std::mem::take(&mut a.pacer_idle) {
+                a.pacer.reset(); // it was given frames meanwhile but never asked: start with the next ones
+            }
             let mut inputs = PacerInputs::new(ns_since_epoch(now), run.refresh_hz);
             inputs.mode = PacerMode::Target(0);
             inputs.present_ns = ns_since_epoch(at);
+            inputs.media_offset_ns = a.media.offset_ns();
             if let Some((e, s)) = a.cost.median() {
                 (inputs.estimate_ms, inputs.synth_ms, inputs.cost_seq) = (Some(e), Some(s), a.cost.seq);
             }
@@ -643,13 +667,13 @@ impl FgManager {
             let job = LibJob { estimate, prev: pair_slots.0, curr: pair_slots.1, t };
             let pair = (a.gpu.slots[job.prev].id, a.gpu.slots[job.curr].id);
             a.gpu.touch(&mut passes, sh);
-            let measure = a.cost.poll(&mut a.viewer) && kind != JobKind::Keep && a.viewer.set_profiling(true);
+            let measure = kind != JobKind::Keep && a.cost.next_pair(&mut a.viewer) && a.viewer.set_profiling(true);
             let mut lib = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg library") });
             let recorded = gpu::record_library(&h, &mut lib, &a.gpu, &mut a.viewer, &job);
             p.queue.submit([passes.finish(), lib.finish()]);
             if measure {
                 a.viewer.set_profiling(false);
-                (a.cost.paints, a.cost.pending) = (0, recorded.is_ok());
+                (a.cost.pairs, a.cost.pending) = (0, recorded.is_ok());
             }
             match recorded {
                 Ok(()) => {
@@ -710,7 +734,7 @@ impl FgManager {
         if now.saturating_duration_since(run.last_report) >= REPORT_EVERY && run.refresh_hz > 0.0 {
             let inputs = PacerInputs::new(ns_since_epoch(now), run.refresh_hz);
             let r = a.pacer.status(&inputs);
-            run.delay_ms = if r.generating { r.delay_ms + a.media.extra_ms() } else { 0.0 };
+            run.delay_ms = if r.generating && !a.too_slow { a.media.delay_ms() } else { 0.0 };
             fg.set_target_delay_us((run.delay_ms * 1000.0) as i64);
             run.last_report = now;
         }
