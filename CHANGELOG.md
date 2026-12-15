@@ -7,7 +7,7 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
-## 2026-12-15
+## [0.1.1] – 2026-12-15
 
 ### Added
 - **Relay admin screen**: it now shows which app and version each person joined with (Linux,
