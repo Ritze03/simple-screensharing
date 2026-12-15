@@ -60,7 +60,8 @@ pub fn wait_written(fd: RawFd, timeout: Duration) -> bool {
 }
 
 struct VulkanEngine {
-    sender: fg::Sender,
+    /// `ManuallyDrop`: freeing it calls the driver, which an exiting process must not do any more (see [`fg::DriverWork`]).
+    sender: std::mem::ManuallyDrop<fg::Sender>,
     /// Longest fence wait seen, for the log.
     fence_max: Duration,
     /// `SSS_MOTION_VERIFY=1`: the same frames through a CPU download, to prove the DMA-BUF import reads the real pixels.
@@ -69,6 +70,9 @@ struct VulkanEngine {
 
 impl Engine for VulkanEngine {
     fn estimate(&mut self, f: &TapFrame) -> Result<EngineOut, String> {
+        let Some(_work) = fg::DriverWork::begin() else {
+            return Ok(EngineOut::Skipped("the app is closing".into()));
+        };
         let t = Instant::now();
         if !wait_written(f.planes[0].0, FENCE_TIMEOUT) {
             return Ok(EngineOut::Skipped("the encoder's frame was still being written".into()));
@@ -110,6 +114,10 @@ impl Engine for VulkanEngine {
 
 impl Drop for VulkanEngine {
     fn drop(&mut self) {
+        if let Some(_work) = fg::DriverWork::begin() {
+            // SAFETY: dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.sender) };
+        }
         tracing::info!("motion estimator released (longest producer-fence wait {:.2} ms)", self.fence_max.as_secs_f64() * 1000.0);
     }
 }
@@ -117,6 +125,34 @@ impl Drop for VulkanEngine {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Verification: the same frames through a CPU download
 // ---------------------------------------------------------------------------------------------------------------------------------
+
+/// A new `GstBuffer` over dups of the frame's fds, for another VA pipeline in this process.
+///
+/// `Why never the capture's own buffer:` the VA elements cache the surface they made from a DMA-BUF on the `GstMemory` itself. A second
+/// pipeline has its own VA display, so it overwrites that with a surface id of ITS display; the buffer then returns to the capture's pool
+/// and the capture's post-processor uses the foreign id: a segfault in the VA driver within seconds. (Outside this dev mode the frame's
+/// memory is only ever given to other processes or to Vulkan as an fd, which cannot cause it.)
+fn private_copy(f: &TapFrame, like: &gstreamer::BufferRef) -> Result<gstreamer::Buffer, String> {
+    use gstreamer_allocators::prelude::DmaBufAllocatorExtManual;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let alloc = gstreamer_allocators::DmaBufAllocator::new();
+    let mut out = gstreamer::Buffer::new();
+    let b = out.get_mut().ok_or("new buffer is shared")?;
+    for m in like.iter_memories() {
+        let d = m.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>().ok_or("not a DMA-BUF")?;
+        let fd = unsafe { libc::fcntl(d.fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err("dup failed".into());
+        }
+        // SAFETY: `fd` is a fresh descriptor nobody else owns; the memory takes it over.
+        b.append_memory(unsafe { alloc.alloc_dmabuf(OwnedFd::from_raw_fd(fd), m.maxsize()) }.map_err(|e| e.to_string())?);
+    }
+    let (offsets, strides) = (f.planes.map(|p| p.1 as usize), f.planes.map(|p| p.2 as i32));
+    gstreamer_video::VideoMeta::add_full(b, gstreamer_video::VideoFrameFlags::empty(), gstreamer_video::VideoFormat::Nv12, f.width, f.height, &offsets, &strides)
+        .map_err(|e| e.to_string())?;
+    b.set_pts(like.pts());
+    Ok(out)
+}
 
 struct Verify {
     sender: fg::Sender,
@@ -157,7 +193,7 @@ impl Verify {
         if self.pipe.current_state() != gstreamer::State::Playing {
             self.pipe.set_state(gstreamer::State::Playing).map_err(|e| e.to_string())?;
         }
-        self.src.push_buffer(keep.buffer.clone()).map_err(|e| format!("push: {e:?}"))?;
+        self.src.push_buffer(private_copy(f, &keep.buffer)?).map_err(|e| format!("push: {e:?}"))?;
         let sample = self.sink.try_pull_sample(gstreamer::ClockTime::from_seconds(2)).ok_or("no downloaded frame within 2 s")?;
         let buffer = sample.buffer().ok_or("downloaded sample without buffer")?;
         let info = gstreamer_video::VideoInfo::from_caps(sample.caps().ok_or("no caps")?).map_err(|e| e.to_string())?;
@@ -361,6 +397,7 @@ pub fn vulkan_factory() -> EngineFactory {
         if fail_after == Some(0) {
             return Err("forced estimator failure at start-up (SSS_MOTION_FAIL=0)".into());
         }
+        let _work = fg::DriverWork::begin().ok_or("the app is closing")?;
         let node = encoder_render_node();
         let cfg = fg::SenderConfig { gpu: fg::GpuSelector::RenderNode(node.clone()), pipeline_cache: pipeline_cache_path(), validation: false };
         let t = Instant::now();
@@ -370,7 +407,7 @@ pub fn vulkan_factory() -> EngineFactory {
         }
         tracing::info!("motion estimator: Vulkan device {} on {} ready in {} ms", sender.device_name(), node.display(), t.elapsed().as_millis());
         let verify = (std::env::var("SSS_MOTION_VERIFY").as_deref() == Ok("1")).then(|| Verify::new(&cfg)).transpose()?;
-        let engine: Box<dyn Engine> = Box::new(VulkanEngine { sender, fence_max: Duration::ZERO, verify });
+        let engine: Box<dyn Engine> = Box::new(VulkanEngine { sender: std::mem::ManuallyDrop::new(sender), fence_max: Duration::ZERO, verify });
         Ok(match fail_after {
             Some(n) => Box::new(FailAfter { inner: engine, left: n }),
             None => engine,
