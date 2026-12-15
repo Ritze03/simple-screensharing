@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 mod cache;
+pub mod motion;
 pub use cache::{CACHE_MAX_BYTES, CACHE_TTL, FragmentCache};
 
 /// Wire protocol version. Appears as AAD byte 0 for every AEAD operation and
