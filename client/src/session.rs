@@ -633,6 +633,8 @@ impl LocalCapture {
             (StreamKind::Video, false) if capture::gamescope::Kind::from_label(&self.label).is_some() => self.label.clone(),
             (StreamKind::Video, false) => "Screen".to_string(),
             (StreamKind::Audio, _) => self.label.clone(),
+            // TODO(framegen): a capture never has this kind; the motion sender announces its own stream.
+            (StreamKind::Motion, _) => self.label.clone(),
         }
     }
 
@@ -1105,6 +1107,8 @@ impl RoomSession {
                     self.toggle_listen(owner, stream_id);
                 }
             }
+            // TODO(framegen): a motion stream is never watched on its own; ignored for now.
+            StreamKind::Motion => return false,
         }
         true
     }

@@ -26,6 +26,8 @@ mod nack_tests;
 #[cfg(test)]
 mod viewers_tests;
 #[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
 mod avatars_tests;
 
 #[cfg(test)]

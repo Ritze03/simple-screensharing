@@ -358,7 +358,7 @@ async fn join_trailer_is_stored_and_never_fails_a_join() {
     let relay = start_relay(CertSource::ephemeral());
     let ep = crate::relay::tests::insecure_client_endpoint();
     let trailers: [(ConnId, Vec<u8>); 4] = [
-        (1, ClientInfo { platform: "linux".into(), version: "0.1.0+abc".into() }.trailer()),
+        (1, ClientInfo::new("linux", "0.1.0+abc").trailer()),
         (2, vec![]),
         (3, vec![0xff; 50]),
         (4, postcard::to_stdvec(&"w\x1b[2Jeb".repeat(1000)).unwrap()),

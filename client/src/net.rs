@@ -929,7 +929,7 @@ pub(crate) fn own_client_info() -> ClientInfo {
     } else {
         format!("{}+{commit}", env!("CARGO_PKG_VERSION"))
     };
-    ClientInfo { platform: platform.to_owned(), version }
+    ClientInfo { platform: platform.to_owned(), version, caps: 0 }
 }
 
 async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<RelayToClient> {

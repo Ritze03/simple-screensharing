@@ -537,7 +537,7 @@ fn collect_room(room_id: RoomId, r: &RoomState, streams: &mut Vec<StreamSnap>, c
             diag: c.diag.clone(),
             session: c.connection.clone(),
             shares: c.stream_count,
-            watching: c.subscriptions.len(),
+            watching: r.watching_count(c),
         });
     }
 }
