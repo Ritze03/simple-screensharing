@@ -156,6 +156,8 @@ struct Info {
     /// The global loudness-levelling switch (`AppState::level_loudness`).
     level: bool,
     kbps: f64,
+    /// Frame generation runs on this stream: the statbar reads "60 → 120 fps" instead of "60/118fps" (`ui::framegen::running`).
+    fg: bool,
 }
 
 /// Declare every pop-out viewport for this frame.
@@ -266,7 +268,8 @@ fn collect_info(cx: &Cx, key: StreamKey) -> (Info, u8) {
             ViewState::SharerStalled => 2,
         };
     }
-    let info = Info { label, res, has_audio, volume: vol.volume_percent, muted: vol.muted, level: cx.state.level_loudness, kbps };
+    let fg = super::framegen::SUPPORTED && cx.state.frame_generation_view(room, owner, stream).is_some_and(|v| super::framegen::running(&v));
+    let info = Info { label, res, has_audio, volume: vol.volume_percent, muted: vol.muted, level: cx.state.level_loudness, kbps, fg };
     (info, health)
 }
 
@@ -495,7 +498,8 @@ fn statbar(ui: &mut Ui, info: &Info, decoded: f64, presented: f64) {
     } else {
         ch * info.res.len() as f32
     };
-    let (fps_w, kbps_w) = (ch * 10.0, ch * 9.0);
+    // "60 → 120 fps" (frame generation) is wider than "60/118fps"; sized for 3 digits each side like the tile's pill.
+    let (fps_w, kbps_w) = (if info.fg { text_width(ui, "999 → 999 fps", mono.clone(), 0.0).ceil() } else { ch * 10.0 }, ch * 9.0);
     let name_w = text_width(ui, &info.label, name_f.clone(), 0.0).ceil();
     let gap = theme::S2;
     let content = 7.0 + gap + name_w + gap + res_w + gap + fps_w + gap + kbps_w;
@@ -522,13 +526,14 @@ fn statbar(ui: &mut Ui, info: &Info, decoded: f64, presented: f64) {
     if !info.res.is_empty() {
         row.text(ui, 2, &info.res, mono.clone(), val, Align::Max);
     }
-    let fps = format!("{:.0}/{:.0}fps", decoded, presented);
+    let fps = if info.fg { super::framegen::fps_pair(decoded, presented) } else { format!("{:.0}/{:.0}fps", decoded, presented) };
     row.text(ui, 3, &fps, mono.clone(), val, Align::Max);
     row.text(ui, 4, &fmt_kbps(info.kbps), mono, val, Align::Max);
-    row.response.on_hover_text(tr(
-        "ui.popout.stats_tip",
-        "Resolution · decoded / shown frames per second · received bitrate",
-    ));
+    row.response.on_hover_text(if info.fg {
+        tr("ui.popout.stats_tip_fg", "Resolution · real → shown frames per second (frame generation) · received bitrate")
+    } else {
+        tr("ui.popout.stats_tip", "Resolution · decoded / shown frames per second · received bitrate")
+    });
 }
 
 fn fmt_kbps(kbps: f64) -> String {
@@ -683,7 +688,7 @@ mod tests {
     fn level_button_sits_concentric_in_the_right_end_cap() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let mut info = Info { label: String::new(), res: String::new(), has_audio: true, volume: 100, muted: false, level: true, kbps: 0.0 };
+        let mut info = Info { label: String::new(), res: String::new(), has_audio: true, volume: 100, muted: false, level: true, kbps: 0.0, fg: false };
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 100.0))), ..Default::default() };
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

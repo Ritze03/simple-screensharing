@@ -119,6 +119,19 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
   *Why Show stats moved from the stream menu to the Layout menu (2026-11-04):* the user: ""Show stats on the stream"
   should be inside of the "LAYOUT" dropdown and not per individual stream." The tag's numbers are a view choice like
   names and own streams, not a property of one stream; the per-stream set (`StageState::stats`) is gone.
+  **Frame generation in the overlay (2026-12-15).** While frame generation runs on a stream (`framegen::running`: wished, motion
+  data present, status Running, first stats window in), the fps slot reads `60 → 120 fps` (real, `decoded_fps`, then shown,
+  `presented_fps`, which counts every generated picture; `framegen::fps_pair`) as plain text, in every layout (Split, Crop, Floating
+  share `tile::video_tile`). It shows on hover **even with Show stats off** (then the pill carries only that slot, `Nums::fps_only`),
+  because the default is stats off and the numbers would otherwise never be seen; with Show stats on it replaces `60 fps` in its
+  slot (reserved `999 → 999 fps`). A narrow tile shortens: resolution, then bitrate go first, then the pair becomes `→ 120 fps`, then
+  nothing. Hover and auto-hide rules are unchanged; no extra repaints (it reads the live counters the tile already reads). Fullscreen
+  and the pop-out use the statbar (`popout::statbar`): `60/118fps` becomes `60 → 120 fps` with its own tooltip (`Info::fg`). Before
+  this, the generated rate was only in the tag's tooltip (and only with Show stats on and the tag hovered); the statbar's second
+  number was the shown rate without saying it was generated. Without frame generation nothing changes.
+  **The choice is remembered** (`AppSettings::frame_generation`, default off, `session/frame_generation.rs` "The remembered choice"):
+  clicking the stream menu's Frame generation item saves on or off; streams watched afterwards start with it by themselves.
+  *Why:* the user: "future streams automatically use it, when he used it once".
 - **The stream menu** (`stage/menus.rs::tile_menu`, `PopoverKind::Tile(ItemId)`): the `⋯` button or a **right click on any
   tile** opens it (anchored to the button or the pointer). Header (avatar, who, `label · size`, or `label · room` in
   Watched); for a watched stream with audio a Volume row `[mute][slider 0-500 %][pct]` (no Level loudness switch any

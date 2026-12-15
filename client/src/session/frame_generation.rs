@@ -16,6 +16,21 @@
 //! stream's `MotionInbox` off the UI thread); off, unwatch, stream end, motion stream gone = both undone, inbox cleared.
 //! The Motion stream of a share appears and disappears when the streamer flips the switch: the next frame follows.
 //! The wish rides in [`super::WantedStream`] so a reconnect or a restarted share switches it on again by itself.
+//!
+//! # The remembered choice
+//! `AppState::frame_generation_saved` (settings file, default off) is the viewer's last *hand* choice. A video stream (not a
+//! webcam) that starts to be watched while it is on becomes a *candidate* ([`FgWatch::auto`]); [`AppState::assign_auto_frame_generation`]
+//! (every pass) gives the one free slot to the first candidate that can use it right now (motion data or the local source, Vsync,
+//! no earlier failure, not switched off by hand). Rules, each with its reason:
+//! - Only a click changes the saved choice ([`AppState::set_frame_generation`]); failures, a stopping sharer or a stream ending
+//!   never do. *Why:* the user's call, a hiccup must not turn their preference off.
+//! - A stream that was already watched when the choice was switched on is not a candidate (it keeps its own state).
+//! - The holder keeps the slot; a candidate takes it only when free, in (room, owner, stream) order, so nothing flaps. An automatic
+//!   holder that loses its motion data gives the slot back (it is not using it), a hand-switched one waits for it as before.
+//! - A click on another stream takes the slot from an automatic holder (it was not chosen by hand and must not block the
+//!   click); a hand-switched holder still blocks ("Already on for another stream"), as before.
+//! - A hand-switch-off stays off for that watch ([`FgWatch::manual_off`], carried across a reconnect in `WantedStream`), and a stream
+//!   that failed ([`FgWatch::failure`]) is not tried again until the user clicks it on: no loop on GPU errors.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -119,10 +134,17 @@ impl MotionLink {
 /// Everything about frame generation of one watched stream that is not in the decoder.
 #[derive(Default)]
 pub struct FgWatch {
-    /// The viewer's switch.
+    /// The viewer's switch (set by a click, or by the remembered choice, see `by_hand`).
     pub wish: bool,
+    /// The wish was set by a click (or carried over a reconnect from one), not by the remembered choice: it blocks a click on
+    /// another stream and keeps waiting for motion data; an automatic one yields to both.
+    by_hand: bool,
+    /// Took the remembered choice when the watch began: gets the slot by itself when it is free and possible.
+    auto: bool,
+    /// The user switched it off by hand: no automatic wish for this watch.
+    manual_off: bool,
     /// `set_frame_generation(true)` has been called and not undone.
-    applied: bool,
+    pub(super) applied: bool,
     /// Why the last try was withdrawn, until the viewer tries again.
     failure: Option<FgReason>,
     link: Option<MotionLink>,
@@ -131,12 +153,73 @@ pub struct FgWatch {
 }
 
 impl FgWatch {
+    /// The user's click on this stream's switch. On forgets the last failure (a retry) and is by hand; off is remembered for this
+    /// watch (no automatic wish again) and ends its candidacy.
+    fn click(&mut self, on: bool) {
+        if on {
+            self.failure = None;
+        } else {
+            self.auto = false;
+        }
+        self.wish = on;
+        self.by_hand = on;
+        self.manual_off = !on;
+    }
+
+    /// The remembered choice gives this stream the slot.
+    fn take_slot_automatically(&mut self) {
+        self.wish = true;
+        self.by_hand = false;
+    }
+
+    /// The pipeline gave up (`reason`): the switch goes back off and stays off for this watch (shown in the menu until clicked on
+    /// again). *Why not retried by the remembered choice:* repeated GPU errors would otherwise start, fail and start again in a loop.
+    fn fail(&mut self, reason: FgReason) {
+        self.wish = false;
+        self.failure = Some(reason);
+    }
+
     /// Ends the current link (its task unsubscribes and clears the inbox) and remembers its task for the next one.
     fn end_link(&mut self) {
         if let Some(l) = self.link.take() {
             self.teardown = Some(l.task);
         }
     }
+}
+
+/// Whether a candidate may take the slot now: nothing stopped it before, the user did not switch it off, and it can run
+/// (motion data or the local source, Vsync). *Why silent:* a stream that cannot use it just stays normal, nothing is shown.
+pub fn auto_may_start(auto: bool, manual_off: bool, failed: bool, local_source: bool, has_motion: bool, vsync: bool) -> bool {
+    auto && !manual_off && !failed && vsync && (local_source || has_motion)
+}
+
+/// Whether a stream that starts to be watched becomes a candidate for the remembered choice: the choice is on, this build applies it
+/// (Linux) and it is not a webcam (no motion data ever; it must not take the slot ahead of a screen share).
+pub fn becomes_candidate(saved: bool, linux: bool, webcam: bool) -> bool {
+    saved && linux && !webcam
+}
+
+/// An automatic holder keeps the slot only while the stream has motion data (or the local source runs); a hand-switched one waits.
+pub fn auto_holder_keeps(by_hand: bool, local_source: bool, has_motion: bool) -> bool {
+    by_hand || local_source || has_motion
+}
+
+/// What [`pick_auto`] needs of one candidate, in the stable order the caller lists them (room, owner, stream).
+#[derive(Clone, Copy, Debug)]
+pub struct AutoSlot {
+    pub auto: bool,
+    pub manual_off: bool,
+    pub failed: bool,
+    pub has_motion: bool,
+}
+
+/// The first candidate that takes the free slot; `None` when something holds it (`busy`) or nobody can use it. Pure: the holder is
+/// never replaced, and the order is fixed by the caller, so two eligible streams never alternate.
+pub fn pick_auto(slots: &[AutoSlot], busy: bool, local_source: bool, vsync: bool) -> Option<usize> {
+    if busy {
+        return None;
+    }
+    slots.iter().position(|s| auto_may_start(s.auto, s.manual_off, s.failed, local_source, s.has_motion, vsync))
 }
 
 /// What the UI shows for one watched stream.
@@ -229,18 +312,51 @@ pub(crate) fn spawn_motion_link<P: MotionPort>(
     MotionLink { motion_id, started, dead, last_rx_ms, _stop: stop_tx, task }
 }
 
+/// Persists the viewer's remembered frame-generation choice.
+pub fn save_frame_generation(on: bool) {
+    let mut settings = crate::rooms::AppSettings::load();
+    settings.frame_generation = on;
+    if let Err(e) = settings.save() {
+        tracing::warn!("failed to save the frame-generation choice: {e:#}");
+    }
+}
+
 impl RoomSession {
     /// The viewer's switch for the watched video stream `(owner, stream_id)`. Turning it on forgets the last failure (a retry).
     pub fn set_frame_generation_wish(&mut self, owner: ConnId, stream_id: StreamId, on: bool) {
         if !self.watches.lock().unwrap().contains_key(&(owner, stream_id)) {
             return;
         }
-        let fg = self.fg.entry((owner, stream_id)).or_default();
-        if on {
-            fg.failure = None;
-        }
-        fg.wish = on;
+        self.fg.entry((owner, stream_id)).or_default().click(on);
         self.sync_frame_generation();
+    }
+
+    /// A video watch began (`toggle_watch`): with the remembered choice on, a stream that can use it becomes a candidate.
+    /// Webcams never do: they carry no motion data (`apply_motion_offers`) and must not hold the one slot ahead of a screen.
+    pub(super) fn note_new_video_watch(&mut self, owner: ConnId, stream_id: StreamId) {
+        let webcam = self.streams.iter().any(|s| s.owner == owner && s.stream_id == stream_id && crate::capture::webcam::is_webcam_label(&s.label));
+        if becomes_candidate(self.fg_saved, cfg!(target_os = "linux"), webcam) {
+            self.fg.entry((owner, stream_id)).or_default().auto = true;
+        }
+    }
+
+    /// Restores what a [`super::WantedStream`] carried over a reconnect or a stop.
+    pub(super) fn restore_frame_generation(&mut self, owner: ConnId, stream_id: StreamId, wish: bool, manual_off: bool) {
+        if manual_off {
+            let fg = self.fg.entry((owner, stream_id)).or_default();
+            fg.manual_off = true;
+            fg.auto = false;
+        } else if wish {
+            self.set_frame_generation_wish(owner, stream_id, true);
+            if let Some(f) = self.fg.get_mut(&(owner, stream_id)) {
+                f.by_hand = false; // after a reconnect it is as automatic as the remembered choice: a click elsewhere may take it
+            }
+        }
+    }
+
+    /// Whether the viewer switched it off by hand for this stream.
+    pub fn frame_generation_manual_off(&self, owner: ConnId, stream_id: StreamId) -> bool {
+        self.fg.get(&(owner, stream_id)).is_some_and(|f| f.manual_off)
     }
 
     /// Whether the viewer has frame generation switched on for this stream.
@@ -258,6 +374,10 @@ impl RoomSession {
         let keys: Vec<(ConnId, StreamId)> = self.fg.keys().copied().collect();
         for key in keys {
             let (owner, stream_id) = key;
+            // A candidate that has nothing to do (the usual state of a watched stream with the remembered choice on) costs a map lookup.
+            if self.fg.get(&key).is_some_and(|f| !f.wish && !f.applied && f.link.is_none() && f.teardown.is_none()) && self.watches.lock().unwrap().contains_key(&key) {
+                continue;
+            }
             let source = self.watches.lock().unwrap().get(&key).map(|w| w.decoder.lock().unwrap().frames());
             let Some(source) = source else {
                 // The watch ended (unwatched, the stream stopped, hang up): dropping the entry drops the link.
@@ -280,8 +400,7 @@ impl RoomSession {
                     }
                     // The pipeline refused or gave up (the request is withdrawn there): the switch goes back off, with the reason.
                     tracing::info!("frame generation off for ({owner:016x}, {stream_id}): {}", reason.text());
-                    fg.wish = false;
-                    fg.failure = Some(reason);
+                    fg.fail(reason);
                     return true;
                 }
                 false
@@ -311,30 +430,107 @@ impl RoomSession {
                 }
             }
             // A finished, switched-off stream leaves nothing behind.
-            if !fg.wish && !fg.applied && fg.failure.is_none() && fg.link.is_none() {
+            if !fg.wish && !fg.applied && fg.failure.is_none() && fg.link.is_none() && !fg.auto && !fg.manual_off {
                 self.fg.remove(&key);
             }
         }
     }
 
-    /// Whether the viewer has it on for another watched stream of this room than `except`.
+    /// Whether the viewer switched it on *by hand* for another watched stream of this room than `except` (an automatic holder
+    /// does not count: a click takes the slot from it).
     fn fg_in_use_besides(&self, except: (ConnId, StreamId)) -> bool {
-        self.fg.iter().any(|(k, f)| *k != except && (f.wish || f.applied))
+        self.fg.iter().any(|(k, f)| *k != except && f.by_hand && (f.wish || f.applied))
+    }
+
+    /// An automatic holder gives the slot up (the user clicked another stream, or it lost its motion data). Stays a candidate.
+    fn release_automatic_wishes(&mut self, except: Option<(ConnId, StreamId)>, only_without_motion: bool) {
+        let local = crate::decode::fg::local_source();
+        let keys: Vec<_> = self.fg.iter().filter(|(k, f)| Some(**k) != except && f.wish && !f.by_hand).map(|(k, _)| *k).collect();
+        for (owner, id) in keys {
+            if only_without_motion && auto_holder_keeps(false, local, self.client.motion_stream_of(owner, id).is_some()) {
+                continue;
+            }
+            if let Some(f) = self.fg.get_mut(&(owner, id)) {
+                f.wish = false;
+            }
+        }
     }
 }
 
 impl AppState {
     fn frame_generation_elsewhere(&self, room: RoomHandle, key: (ConnId, StreamId)) -> bool {
-        self.rooms.iter().any(|(h, r)| if *h == room { r.fg_in_use_besides(key) } else { r.fg.values().any(|f| f.wish || f.applied) })
+        self.rooms.iter().any(|(h, r)| if *h == room { r.fg_in_use_besides(key) } else { r.fg.values().any(|f| f.by_hand && (f.wish || f.applied)) })
     }
 
-    /// The viewer's switch for a watched stream (UI action).
+    /// The viewer's switch for a watched stream (UI action). A click is the only thing that changes the remembered choice
+    /// (`frame_generation_saved`, saved to the settings file): on remembers "on" for streams watched from now on, off remembers
+    /// "off" and ends every pending automatic start. Streams already watched keep their own state.
     pub fn set_frame_generation(&mut self, room: RoomHandle, owner: ConnId, stream_id: StreamId, on: bool) {
         if on && self.frame_generation_elsewhere(room, (owner, stream_id)) {
             return; // one stream at a time (the UI shows the reason and does not offer it)
         }
+        if !self.rooms.get(&room).is_some_and(|r| r.watches.lock().unwrap().contains_key(&(owner, stream_id))) {
+            return;
+        }
+        if on {
+            // Take the slot from an automatic holder in any room (it was not chosen by hand).
+            for r in self.rooms.values_mut() {
+                r.release_automatic_wishes(Some((owner, stream_id)), false);
+            }
+        } else {
+            for r in self.rooms.values_mut() {
+                for f in r.fg.values_mut() {
+                    f.auto = false;
+                }
+            }
+        }
         if let Some(r) = self.rooms.get_mut(&room) {
             r.set_frame_generation_wish(owner, stream_id, on);
+        }
+        self.set_frame_generation_saved(on);
+    }
+
+    /// Remembers the viewer's hand choice (settings file; only the app's Linux builds apply it, see `RoomSession::note_new_video_watch`).
+    fn set_frame_generation_saved(&mut self, on: bool) {
+        if self.frame_generation_saved == on {
+            return;
+        }
+        self.frame_generation_saved = on;
+        save_frame_generation(on);
+    }
+
+    /// Hands the one frame-generation slot to the first candidate that can use it (see the module docs). Every pass; a few map
+    /// lookups when there is no candidate.
+    pub fn assign_auto_frame_generation(&mut self) {
+        let any_candidate = self.rooms.values().any(|r| r.fg.values().any(|f| f.auto || (f.wish && !f.by_hand)));
+        if !any_candidate {
+            return;
+        }
+        for r in self.rooms.values_mut() {
+            r.release_automatic_wishes(None, true);
+        }
+        if self.rooms.values().any(|r| r.fg.values().any(|f| f.wish || f.applied)) {
+            return;
+        }
+        let (local, vsync) = (crate::decode::fg::local_source(), crate::decode::fg::vsync_presentation());
+        let mut order: Vec<(RoomHandle, ConnId, StreamId)> = Vec::new();
+        let mut slots: Vec<AutoSlot> = Vec::new();
+        for (h, r) in &self.rooms {
+            let mut keys: Vec<(ConnId, StreamId)> = r.fg.iter().filter(|(_, f)| f.auto).map(|(k, _)| *k).collect();
+            keys.sort_unstable();
+            for (owner, id) in keys {
+                let f = &r.fg[&(owner, id)];
+                order.push((*h, owner, id));
+                slots.push(AutoSlot { auto: f.auto, manual_off: f.manual_off, failed: f.failure.is_some(), has_motion: r.client.motion_stream_of(owner, id).is_some() });
+            }
+        }
+        let pick = pick_auto(&slots, false, local, vsync).map(|i| order[i]);
+        if let Some((h, owner, id)) = pick
+            && let Some(r) = self.rooms.get_mut(&h)
+            && let Some(f) = r.fg.get_mut(&(owner, id))
+        {
+            tracing::info!("frame generation: the remembered choice starts it on ({owner:016x}, {id})");
+            f.take_slot_automatically();
         }
     }
 
@@ -509,6 +705,91 @@ mod tests {
         assert_eq!(fg_block(false, true, true, false, Some(FgReason::NotVulkan)), Some(FgBlock::Failed(FgReason::NotVulkan)));
         assert_eq!(fg_block(false, true, true, false, None), None);
         assert_eq!(fg_block(true, false, true, false, None), None, "the local source needs no motion data");
+    }
+
+    fn slot(auto: bool, motion: bool) -> AutoSlot {
+        AutoSlot { auto, manual_off: false, failed: false, has_motion: motion }
+    }
+
+    #[test]
+    fn a_stream_watched_with_the_choice_on_is_a_candidate_unless_it_is_a_webcam_or_not_linux() {
+        assert!(becomes_candidate(true, true, false));
+        assert!(!becomes_candidate(false, true, false), "default off: nothing changes for anybody");
+        assert!(!becomes_candidate(true, false, false), "never applied off Linux");
+        assert!(!becomes_candidate(true, true, true), "a webcam must not take the one slot ahead of a screen share");
+    }
+
+    #[test]
+    fn a_late_offer_starts_it_by_itself_and_silently_waits_before() {
+        let mut s = [slot(true, false)];
+        assert_eq!(pick_auto(&s, false, false, true), None, "no motion data yet: stays normal, no error");
+        s[0].has_motion = true;
+        assert_eq!(pick_auto(&s, false, false, true), Some(0), "the sharer offers it: it starts");
+        assert_eq!(pick_auto(&s, false, false, false), None, "without Vsync it stays silently normal");
+        assert_eq!(pick_auto(&[slot(true, false)], false, true, true), Some(0), "the local dev source needs no motion data");
+    }
+
+    #[test]
+    fn a_manual_off_and_a_failure_keep_the_stream_off() {
+        let mut w = FgWatch { auto: true, ..FgWatch::default() };
+        let ok = |w: &FgWatch| pick_auto(&[AutoSlot { auto: w.auto, manual_off: w.manual_off, failed: w.failure.is_some(), has_motion: true }], false, false, true);
+        assert_eq!(ok(&w), Some(0));
+        w.take_slot_automatically();
+        assert!(w.wish && !w.by_hand);
+        w.click(false);
+        assert!(!w.wish && w.manual_off && !w.auto);
+        assert_eq!(ok(&w), None, "switched off by hand: stays off while watched");
+        // Turning it on again by hand clears that and a failure.
+        w.fail(FgReason::GpuError);
+        assert_eq!(ok(&w), None);
+        w.click(true);
+        assert!(w.wish && w.by_hand && !w.manual_off && w.failure.is_none());
+        // A failure stops the automatic start for good (no loop on repeated GPU errors).
+        let mut f = FgWatch { auto: true, wish: true, ..FgWatch::default() };
+        f.fail(FgReason::GpuError);
+        assert!(!f.wish && f.auto);
+        assert_eq!(ok(&f), None);
+    }
+
+    #[test]
+    fn with_two_streams_the_holder_keeps_it_and_the_order_is_stable() {
+        let two = [slot(true, true), slot(true, true)];
+        assert_eq!(pick_auto(&two, false, false, true), Some(0), "the first in the fixed order");
+        assert_eq!(pick_auto(&two, true, false, true), None, "never replaces a holder");
+        // The first cannot use it (no motion data): the second takes it, and the first, once it can, does not take it back.
+        let mut s = [slot(true, false), slot(true, true)];
+        assert_eq!(pick_auto(&s, false, false, true), Some(1));
+        s[0].has_motion = true;
+        assert_eq!(pick_auto(&s, true, false, true), None, "the second holds it: busy");
+        // Not a candidate (watched before the choice was switched on): never picked.
+        assert_eq!(pick_auto(&[slot(false, true), slot(true, true)], false, false, true), Some(1));
+    }
+
+    #[test]
+    fn an_automatic_holder_yields_without_motion_and_a_click_takes_the_slot() {
+        assert!(!auto_holder_keeps(false, false, false), "an automatic holder with no motion data gives the slot back");
+        assert!(auto_holder_keeps(false, false, true));
+        assert!(auto_holder_keeps(true, false, false), "a hand-switched one waits for it, as before");
+        // The hand-switched holder blocks another click (`fg_block` InUse), an automatic one does not: the caller passes only hand ones.
+        assert_eq!(fg_block(false, true, true, true, None), Some(FgBlock::InUse));
+        assert_eq!(fg_block(false, true, true, false, None), None);
+    }
+
+    #[test]
+    fn only_a_click_changes_the_remembered_choice() {
+        let _home = crate::session::test_support::isolated_config_home();
+        assert!(!crate::rooms::AppSettings::load().frame_generation, "default off");
+        assert!(!AppState::default().frame_generation_saved);
+        let mut app = AppState::default();
+        app.set_frame_generation_saved(true);
+        assert!(crate::rooms::AppSettings::load().frame_generation, "saved to the settings file");
+        assert!(AppState::default().frame_generation_saved, "the next start remembers it");
+        // A failure, the sharer stopping or a stream ending touch only the per-stream state, never the saved choice.
+        let mut w = FgWatch { wish: true, ..FgWatch::default() };
+        w.fail(FgReason::GpuError);
+        assert!(crate::rooms::AppSettings::load().frame_generation);
+        app.set_frame_generation_saved(false);
+        assert!(!crate::rooms::AppSettings::load().frame_generation);
     }
 
     #[test]
