@@ -19,8 +19,8 @@
 //!   thread; a new `Viewer` is made on a worker with the process-wide in-memory pipeline cache (warm after the first)
 //!   while the old one is retired. A size change is rare (a sharer changing resolution); it costs a short stretch of
 //!   real frames.
-//! * **Retirement:** a `Viewer` that recorded into an encoder must outlive that encoder's execution. It is parked in
-//!   `retired` and dropped only in a later paint (a different encoder, so the earlier one was submitted) after
+//! * **Retirement:** a `Viewer` must outlive the execution of what it recorded. It is parked in
+//!   `retired` and dropped only in a later paint after
 //!   `Device::poll(Wait)`. Dropping the manager does the same.
 //! * **Every failure falls back:** creation errors, repeated record errors, a non-Vulkan adapter all go through
 //!   [`FgManager::fail`]: the request is withdrawn with a reason (`FgStatus::Unavailable`), one log line, the normal path
@@ -40,18 +40,19 @@
 //! show at that content time); the pair is retried at the next paint, so motion that arrives late is used from then on.
 //! Only real frames are ever shown "as is": generated pictures are never substituted for a real one.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use ash::vk;
 use eframe::egui_wgpu::wgpu;
 use super::framegen::{self, Pacer, PacerInputs, PacerMode, Viewer};
 
+use super::trace;
 use super::gpu::{self, Estimate, Gpu, HalHandles, LibJob, ShowKit, Shaders};
-use super::{local_source, ns_since_epoch, vsync_presentation, FgReason, FgStats, FgStatus, RefreshEstimator};
-use crate::decode::frame::Shared;
+use super::{local_source, ns_since_epoch, vsync_presentation, FgReason, FgStats, FgStatus, DisplayClock, MediaClock};
+use crate::decode::frame::{DecodedFrame, Shared};
 use crate::decode::FrameSource;
 use crate::protocol::motion;
 
@@ -67,6 +68,12 @@ const HIDDEN_RELEASE: Duration = Duration::from_secs(30);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 /// Consecutive failed records before frame generation gives up.
 const MAX_ERRORS: u32 = 8;
+/// Real frames waiting for their time (beside the decoder's FIFO). More than this: the oldest goes to the pacer early.
+const WAITING_CAP: usize = 4;
+/// Paints between two measurements of the library's GPU time, and from a measurement to reading it (its commands have long finished: the
+/// read never waits).
+const COST_EVERY: u32 = 240;
+const COST_READ_AFTER: u32 = 12;
 /// How often the pacer's report (delay) is read.
 const REPORT_EVERY: Duration = Duration::from_millis(500);
 
@@ -138,6 +145,55 @@ struct Active {
     disc_seen: i64,
     errors: u32,
     grid_warned: bool,
+    media: MediaClock,
+    /// Decoded frames and when they are due.
+    waiting: VecDeque<(Arc<DecodedFrame>, u64)>,
+    /// The last pair that had no motion when it was first shown (counted once).
+    missed: Option<(u64, u64)>,
+    /// ... and whether its newer real frame has been shown: then it stays (going back to a generated frame of the pair would be a step back).
+    missed_past: bool,
+    cost: Cost,
+}
+
+/// GPU time of the library, from its own timestamps: one estimate and one synthesis measured every [`COST_EVERY`] paints. `Why not always:` the
+/// library has one set of queries, which the next measured record resets; the rare one can be read long after it finished.
+#[derive(Default)]
+struct Cost {
+    paints: u32,
+    pending: bool,
+    /// The last few measurements (estimate, synthesis) in ms. `Why a median:` under GPU load a single one can include another program's work.
+    last: VecDeque<(f32, f32)>,
+    seq: u32,
+}
+
+impl Cost {
+    fn median(&self) -> Option<(f32, f32)> {
+        let mid = |f: fn(&(f32, f32)) -> f32| {
+            let mut v: Vec<f32> = self.last.iter().map(f).collect();
+            v.sort_unstable_by(f32::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+        Some((mid(|c| c.0)?, mid(|c| c.1)?))
+    }
+
+    /// Reads a finished measurement; true: measure the next estimate.
+    fn poll(&mut self, viewer: &mut Viewer) -> bool {
+        self.paints += 1;
+        if self.pending && self.paints >= COST_READ_AFTER {
+            self.pending = false;
+            let t = viewer.read_timings();
+            // "project" is the first stage of a synthesis
+            if let Some(at) = t.iter().position(|s| s.name == "project") {
+                let sum = |s: &[framegen::ViewerTimings]| s.iter().map(|x| x.ms).sum::<f64>() as f32;
+                self.last.push_back((sum(&t[..at]), sum(&t[at..])));
+                if self.last.len() > 5 {
+                    self.last.pop_front();
+                }
+                self.seq = self.seq.wrapping_add(1);
+            }
+        }
+        !self.pending && (self.paints >= COST_EVERY || self.seq == 0)
+    }
 }
 
 struct Run {
@@ -149,7 +205,7 @@ struct Run {
     last_drive: Option<Instant>,
     last_seen: Instant,
     show: Option<Show>,
-    refresh: RefreshEstimator,
+    clock: DisplayClock,
     override_hz: Option<f64>,
     c: Counters,
     window: Counters,
@@ -209,7 +265,7 @@ pub(in crate::decode) struct FgManager {
     pub(in crate::decode) hooks: Hooks,
     handles: Option<HalHandles>,
     shaders: Option<Shaders>,
-    cache: vk::PipelineCache,
+    cache: Option<Arc<gpu::PipelineCache>>,
     run: Option<Run>,
     retired: Vec<Retired>,
     drove_enc: u64,
@@ -226,7 +282,7 @@ unsafe impl Sync for FgManager {}
 impl Default for FgManager {
     fn default() -> Self {
         let dump = std::env::var_os("SSS_FG_DUMP").map(|d| Dump { dir: PathBuf::from(d), n: 0, pending: Vec::new() });
-        Self { hooks: Hooks::from_env(), handles: None, shaders: None, cache: vk::PipelineCache::null(), run: None, retired: Vec::new(), drove_enc: 0, dump, device: None }
+        Self { hooks: Hooks::from_env(), handles: None, shaders: None, cache: None, run: None, retired: Vec::new(), drove_enc: 0, dump, device: None }
     }
 }
 
@@ -328,7 +384,7 @@ impl FgManager {
             let Some(h) = gpu::hal_handles(p.device) else {
                 return Step::Fail(FgReason::NotVulkan, "the graphics adapter is not Vulkan".into());
             };
-            self.cache = gpu::create_pipeline_cache(&h);
+            self.cache = Some(Arc::new(gpu::PipelineCache::new(&h, p.device.clone())));
             self.handles = Some(h);
             self.device = Some(p.device.clone());
         }
@@ -345,7 +401,7 @@ impl FgManager {
                     return Step::Fail(FgReason::TooSmall, "the picture is smaller than 16 pixels".into());
                 }
                 let h = self.handles.as_ref().expect("set above").clone();
-                let rx = gpu::spawn_create(h, p.device.clone(), size.0, size.1, self.cache);
+                let rx = gpu::spawn_create(h, p.device.clone(), size.0, size.1, self.cache.clone().expect("set with the handles"));
                 tracing::info!("frame generation: creating the library for {}x{} (real frames keep showing meanwhile)", size.0, size.1);
                 run.phase = Phase::Creating(Create { rx, size, since: p.now });
                 Step::Done(Outcome::Normal)
@@ -390,10 +446,14 @@ impl FgManager {
             disc_seen: fg.discontinuities(),
             errors: 0,
             grid_warned: false,
+            media: MediaClock::default(),
+            waiting: VecDeque::new(),
+            missed: None,
+            missed_past: false,
+            cost: Cost::default(),
         }));
         run.window_at = p.now;
         run.last_report = p.now;
-        run.refresh.reset();
         fg.set_status(FgStatus::Running);
         // keep the paint loop going until the first real frame has been converted
         p.ctx.request_repaint_after_for(Duration::from_micros(1), p.viewport);
@@ -418,6 +478,9 @@ impl FgManager {
             return handled(run);
         }
         *drove_enc = p.enc;
+        if run.driver.is_some_and(|(v, _)| v != p.viewport) {
+            run.clock.reset(); // another window: maybe another display
+        }
         run.driver = Some((p.viewport, now));
         let Phase::Active(a) = &mut run.phase else { return Step::Done(Outcome::Normal) };
         let sh = shaders.as_ref().expect("set in step");
@@ -433,35 +496,47 @@ impl FgManager {
             a.est = None;
             a.newest_id = 0;
             a.prev_pts_seen = None;
-            run.refresh.reset();
+            a.waiting.clear();
+            a.missed = None;
             run.show = None;
             fg.clear_fifo();
             tracing::debug!("frame generation: pacer restarted ({})", if resumed { "after a pause" } else { "decoder reset" });
         }
         run.last_drive = Some(now);
-        run.refresh.note(now);
-        run.refresh_hz = run.override_hz.or_else(|| run.refresh.hz()).unwrap_or(0.0);
+        run.clock.note(now, run.override_hz);
+        run.refresh_hz = run.clock.hz().unwrap_or(0.0);
+        // The time this paint stands for, without the jitter of our wake-ups.
+        let at = run.clock.time().unwrap_or(now);
 
         // 1. Pending dev dumps of earlier paints (their encoders were submitted).
         if let Some(d) = dump.as_mut() {
             d.flush(p.device);
         }
 
-        // 2. Real frames, in order, each once.
+        // 2. Real frames, in order, each once, when they are due. `Why one per paint:` the pacer keeps only the newest of the frames it got
+        // between two paints; two at once (a clump from the network) would make it skip one, and the pair across the hole has no motion data.
+        // Waiting costs nothing: a frame is not needed on screen until one interval after its time.
         let mut new_frames = 0u32;
+        let mut passes = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg passes") });
         while let Some(f) = fg.take_frame() {
             if (f.width, f.height) != a.gpu.size {
                 tracing::info!("frame generation: the picture changed size to {}x{}; re-creating the library", f.width, f.height);
                 fg.clear_fifo();
                 return Step::Recreate;
             }
-            a.gpu.convert(p.queue, p.encoder, sh, &f);
-            a.pacer.on_arrival(f.seq, ns_since_epoch(f.decoded_at), a.key, f.width, f.height);
-            a.newest_id = f.seq;
+            let (due, jumped) = a.media.due(f.pts_us, ns_since_epoch(f.decoded_at));
+            if jumped {
+                a.waiting.clear();
+                a.pacer.reset();
+                a.gpu.forget();
+                a.est = None;
+                a.newest_id = 0;
+                a.prev_pts_seen = None;
+            }
             a.newest_at = f.decoded_at;
-            new_frames += 1;
             run.c.real_in += 1;
             source.note_shown(f.pts_us);
+            trace::frame(f.decoded_at, f.pts_us);
             if run.fake_motion
                 && let Some(prev) = a.prev_pts_seen
                 && f.pts_us > prev
@@ -471,8 +546,17 @@ impl FgManager {
                 fg.inbox().push(f.pts_us, &motion::encode(&m));
             }
             a.prev_pts_seen = Some(f.pts_us);
+            a.waiting.push_back((f, due));
+        }
+        while a.waiting.front().is_some_and(|(_, due)| (*due <= ns_since_epoch(at) && (new_frames == 0 || a.waiting.len() > 2)) || a.waiting.len() > WAITING_CAP) {
+            let (f, due) = a.waiting.pop_front().expect("just seen");
+            a.gpu.convert(p.queue, &mut passes, sh, &f);
+            a.pacer.on_arrival(f.seq, due, a.key, f.width, f.height);
+            a.newest_id = f.seq;
+            new_frames += 1;
         }
         let Some(newest_slot) = a.gpu.find(a.newest_id) else {
+            // (nothing was converted, `passes` is empty)
             // nothing converted yet: the normal path shows the latest frame
             if now.saturating_duration_since(a.newest_at) < STALL_AFTER {
                 p.ctx.request_repaint_after_for(Duration::from_micros(1), p.viewport);
@@ -492,6 +576,10 @@ impl FgManager {
         if !calibrating {
             let mut inputs = PacerInputs::new(ns_since_epoch(now), run.refresh_hz);
             inputs.mode = PacerMode::Target(0);
+            inputs.present_ns = ns_since_epoch(at);
+            if let Some((e, s)) = a.cost.median() {
+                (inputs.estimate_ms, inputs.synth_ms, inputs.cost_seq) = (Some(e), Some(s), a.cost.seq);
+            }
             let d = a.pacer.on_paint(&inputs, a.newest_id, true, false);
             if d.reset {
                 a.est = None;
@@ -513,6 +601,8 @@ impl FgManager {
                         kind = JobKind::Keep;
                     } else if run.local {
                         kind = JobKind::Local;
+                    } else if a.missed == Some(pair) && a.missed_past {
+                        // no motion in time for this pair, and its newer frame is on screen
                     } else if let Some(m) = fg.inbox().lookup(prev_pts, curr_pts) {
                         if (u32::from(m.width), u32::from(m.height)) == a.gpu.size && (m.gw, m.gh) == a.viewer.grid() {
                             field = Some(super::library_field(&m));
@@ -525,13 +615,19 @@ impl FgManager {
                                     m.width, m.height, m.gw, m.gh, a.gpu.size.0, a.gpu.size.1, a.viewer.grid()
                                 );
                             }
-                            run.c.missing_pairs += 1;
                         }
-                    } else {
-                        run.c.missing_pairs += 1;
                     }
                     if kind == JobKind::None && show != Show::Out {
-                        show = Show::Slot(pi); // no motion for this pair: the older real frame, retried at the next paint
+                        // No motion for this pair (yet): the nearer of its two real frames, and looked up again at the next paint until
+                        // the newer one has been shown. `Why not the older one throughout:` the picture then stands still for the whole
+                        // interval and the next pair starts with a jump; this way it steps as it would without frame generation.
+                        if a.missed != Some(pair) {
+                            a.missed = Some(pair);
+                            a.missed_past = false;
+                            run.c.missing_pairs += 1;
+                        }
+                        a.missed_past |= t >= 0.5;
+                        show = Show::Slot(if a.missed_past { ci } else { pi });
                     }
                 }
             }
@@ -546,8 +642,16 @@ impl FgManager {
             };
             let job = LibJob { estimate, prev: pair_slots.0, curr: pair_slots.1, t };
             let pair = (a.gpu.slots[job.prev].id, a.gpu.slots[job.curr].id);
-            a.gpu.touch(p.encoder, sh);
-            match gpu::record_library(&h, p.encoder, &a.gpu, &mut a.viewer, &job) {
+            a.gpu.touch(&mut passes, sh);
+            let measure = a.cost.poll(&mut a.viewer) && kind != JobKind::Keep && a.viewer.set_profiling(true);
+            let mut lib = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg library") });
+            let recorded = gpu::record_library(&h, &mut lib, &a.gpu, &mut a.viewer, &job);
+            p.queue.submit([passes.finish(), lib.finish()]);
+            if measure {
+                a.viewer.set_profiling(false);
+                (a.cost.paints, a.cost.pending) = (0, recorded.is_ok());
+            }
+            match recorded {
                 Ok(()) => {
                     a.est = Some(pair);
                     a.last_out_id = out_id;
@@ -569,8 +673,17 @@ impl FgManager {
                     }
                 }
             }
+        } else if new_frames > 0 {
+            p.queue.submit([passes.finish()]);
         }
         run.show = Some(show);
+        match show {
+            Show::Out => {
+                let (pp, cp) = (a.gpu.slots[pair_slots.0].pts_us as f64, a.gpu.slots[pair_slots.1].pts_us as f64);
+                trace::paint((pp + f64::from(t) * (cp - pp)) as i64, true);
+            }
+            Show::Slot(i) => trace::paint(a.gpu.slots[i].pts_us as i64, false),
+        }
         if new_output {
             run.c.outs += 1;
             source.note_presented();
@@ -597,7 +710,7 @@ impl FgManager {
         if now.saturating_duration_since(run.last_report) >= REPORT_EVERY && run.refresh_hz > 0.0 {
             let inputs = PacerInputs::new(ns_since_epoch(now), run.refresh_hz);
             let r = a.pacer.status(&inputs);
-            run.delay_ms = if r.generating { r.delay_ms } else { 0.0 };
+            run.delay_ms = if r.generating { r.delay_ms + a.media.extra_ms() } else { 0.0 };
             fg.set_target_delay_us((run.delay_ms * 1000.0) as i64);
             run.last_report = now;
         }
@@ -613,12 +726,12 @@ impl FgManager {
                 delay_ms: run.delay_ms,
                 pairs_matched: inbox.matched,
                 pairs_missing: run.c.missing_pairs,
-                estimate_ms: None,
-                synth_ms: None,
+                estimate_ms: a.cost.median().map(|c| c.0),
+                synth_ms: a.cost.median().map(|c| c.1),
             };
             tracing::info!(
                 "framegen viewer stream {}: real in {:.1}/s, out {:.1}/s ({:.1}/s generated), refresh {:.1} Hz, mode {}, pairs {} matched / {} without motion, \
-                 packets {} ({} bad), delay {:.1} ms, fifo dropped {}, errors {}",
+                 packets {} ({} bad), delay {:.1} ms, gpu {:.2} ms per pair + {:.2} ms per output, fifo dropped {}, errors {}",
                 run.stream_label,
                 stats.real_in_fps,
                 stats.out_fps,
@@ -630,6 +743,8 @@ impl FgManager {
                 inbox.pushed,
                 inbox.rejected,
                 stats.delay_ms,
+                stats.estimate_ms.unwrap_or(-1.0),
+                stats.synth_ms.unwrap_or(-1.0),
                 fg.fifo_dropped(),
                 run.c.errors_total,
             );
@@ -712,9 +827,6 @@ impl Drop for FgManager {
         }
         self.run = None;
         self.retired.clear();
-        if let Some(h) = &self.handles {
-            gpu::destroy_pipeline_cache(h, self.cache);
-        }
     }
 }
 
@@ -731,7 +843,7 @@ impl Run {
             last_drive: None,
             last_seen: now,
             show: None,
-            refresh: RefreshEstimator::new(),
+            clock: DisplayClock::new(),
             override_hz: hooks.refresh_hz,
             c: Counters::default(),
             window: Counters::default(),

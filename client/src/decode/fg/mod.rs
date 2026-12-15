@@ -12,17 +12,17 @@
 //! decoder thread:  publish(frame) --> latest-only slot (always)      \  the existing path, unchanged
 //!                               \-> FrameFifo (cap 3, only when on)   >-- ordered, each frame once
 //! UI thread, CallbackTrait::prepare of the DRIVER viewport, once per paint:
-//!   drain FIFO -> NV12->RGBA compute into a ring of 3 -> Pacer::on_arrival(decoded_at)
-//!   Pacer::on_paint(now, refresh) -> Decision { show real frame | synth(prev, curr, t) }
-//!   synth: framegen::Viewer recorded on wgpu's own VkDevice, into egui's command encoder
+//!   drain FIFO -> when due (PTS on our clock, `media.rs`): NV12->RGBA compute into a ring of 3 -> Pacer::on_arrival(due)
+//!   Pacer::on_paint(display clock, `refresh.rs`) -> Decision { show real frame | synth(prev, curr, t) }
+//!   synth: framegen::Viewer on wgpu's own VkDevice, submitted before egui's command encoder
 //!   repaint again at the next vblank while the stream runs
 //! ```
 //!
 //! # Why this way (the decisions)
 //!
-//! * **On wgpu's device, in egui's encoder.** A second device would need a cross-device copy of every frame; recording
-//!   into the paint's own encoder keeps one queue and gives the barriers for free. The rules that make it correct
-//!   (image layouts, the touch pass, retirement) are in [`gpu`].
+//! * **On wgpu's device and queue.** A second device would need a cross-device copy of every frame. The work is submitted
+//!   during `prepare`, ahead of egui's own commands. The rules that make it correct (image layouts, the touch pass, why
+//!   the library has command buffers of its own, retirement) are in [`gpu`].
 //! * **One output per vblank, driven by one viewport.** The pacer decides per present tick. A stream shown in two
 //!   windows has one pacer: the window that last prepared it is the *driver*; others draw whatever the driver last
 //!   produced. `Why:` two windows at different refresh rates cannot both be right with one output image; the second
@@ -49,11 +49,14 @@
 
 mod fifo;
 mod inbox;
+mod media;
 mod refresh;
 #[cfg(target_os = "linux")]
 pub(super) mod gpu;
 #[cfg(target_os = "linux")]
 pub(super) mod run;
+#[cfg(target_os = "linux")]
+pub(super) mod trace;
 #[cfg(all(test, target_os = "linux"))]
 mod gpu_tests;
 
@@ -61,7 +64,8 @@ pub use fifo::{FrameFifo, FIFO_CAP};
 #[cfg(target_os = "linux")]
 pub use inbox::library_field;
 pub use inbox::{InboxStats, MotionInbox};
-pub use refresh::RefreshEstimator;
+pub use media::MediaClock;
+pub use refresh::DisplayClock;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};

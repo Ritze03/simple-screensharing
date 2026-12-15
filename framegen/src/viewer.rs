@@ -12,7 +12,7 @@ pub struct ViewerTimings {
     pub ms: f64,
 }
 
-const FIELD_RING: usize = 4;
+const FIELD_RING: usize = 8;
 
 struct Staging {
     buf: vk::Buffer,

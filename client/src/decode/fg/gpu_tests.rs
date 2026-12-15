@@ -25,7 +25,7 @@ const SQUARE: u32 = 96;
 const SPEED: u32 = 4; // px per real frame
 const TICK: Duration = Duration::from_micros(8333); // 120 Hz paint loop, 60 fps stream
 
-/// One NV12 test frame: a gradient, with a striped bright square at `x`.
+/// One NV12 test frame: a gradient, with a bright patchy square at `x`.
 fn frame(w: u32, h: u32, seq: u64, x: u32) -> DecodedFrame {
     gstreamer::init().unwrap();
     let info = gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::Nv12, w, h).build().unwrap();
@@ -40,7 +40,10 @@ fn frame(w: u32, h: u32, seq: u64, x: u32) -> DecodedFrame {
             for col in 0..w as usize {
                 let inside = (col as u32) >= x && (col as u32) < x + SQUARE && (row as u32) >= h / 4 && (row as u32) < h / 4 + SQUARE;
                 let v = if inside {
-                    if ((col as u32 - x) / 8) % 2 == 0 { 220 } else { 150 }
+                    // Patches without a period: stripes looked the same 4 px to the right and 12 px to the left, so a motion search
+                    // was free to find either, and the result depended on the phase of the outputs.
+                    let (px, py) = ((col as u32 - x) / 7, (row as u32 - h / 4) / 7);
+                    150 + ((px * 7919 + py * 104_729 + px * py * 31) % 11 * 7) as u8
                 } else {
                     40 + (col * 50 / w as usize) as u8 + (row * 20 / h as usize) as u8
                 };
@@ -270,6 +273,8 @@ fn library_on_the_wgpu_device_is_valid_and_generates_between_real_frames() {
     assert_eq!(errors, 0, "no record failed");
     assert!(generated >= 100, "most outputs are generated frames (got {generated})");
     assert!(outs >= 200, "about one output per paint (got {outs})");
+    // This also proves the order of the GPU work: with the library running before the conversion (wgpu's deferred passes, see `gpu.rs` rule 3)
+    // the square stepped back and forth by several px.
     // the square moves 4 px per real frame = 2 px per output at 2 outputs per real frame: steps of 2 px, never 0 / 4
     let c: Vec<f32> = cents.iter().flatten().copied().collect();
     assert!(c.len() >= 110, "captured {}", c.len());
@@ -284,7 +289,7 @@ fn library_on_the_wgpu_device_is_valid_and_generates_between_real_frames() {
     for tick in 0..8u32 {
         std::thread::sleep(TICK);
         if tick % 2 == 0 {
-            a.0.publish(frame(W, H, 5000 + u64::from(tick), 60 + tick * SPEED));
+            a.0.publish(frame(W, H, 1180 + u64::from(tick / 2), 60 + tick * SPEED));
         }
         imgs.push(rig.paint(&a, true).unwrap());
     }

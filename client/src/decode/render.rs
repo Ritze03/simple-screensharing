@@ -409,6 +409,11 @@ impl VideoRenderer {
         stream.seq = frame.seq;
         source.note_presented();
         source.note_shown(frame.pts_us);
+        #[cfg(target_os = "linux")]
+        {
+            super::fg::trace::frame(frame.decoded_at, frame.pts_us);
+            super::fg::trace::paint(frame.pts_us as i64, false);
+        }
     }
 
     fn bind_group_for(&self, source: &FrameSource) -> Option<&wgpu::BindGroup> {
