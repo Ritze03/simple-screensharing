@@ -4,7 +4,7 @@
 //!
 //! * **How far behind:** the pictures between two real frames can be shown once the SECOND has been decoded, and the first of them is due at
 //!   the first frame's time. So what counts is, for each frame, its decode time minus the PTS of the frame before it. The offset is the late
-//!   end of that (95 %) plus [`MARGIN`]: the least that does not have to wait for a frame. An even 60 fps stream is 17.7 ms behind; one
+//!   end of that (98 %) plus [`MARGIN`]: the least that does not have to wait for a frame. An even 60 fps stream is 17.7 ms behind; one
 //!   whose capture stamps are 16 to 20 ms apart about 21. `Why not "latest arrival + longest interval":` that adds up two slacks of which a
 //!   frame only ever needs one.
 //! * **When the stream falls back for good** (the playout buffer grew after a stall) every frame is too late; the offset then follows within a
@@ -50,11 +50,11 @@ fn push(q: &mut VecDeque<i64>, v: i64) {
     q.push_back(v);
 }
 
-/// (median, the value 95 percent are at or below)
+/// (median, the value 98 percent are at or below)
 fn spread(q: &VecDeque<i64>) -> (i64, i64) {
     let mut v: Vec<i64> = q.iter().copied().collect();
     v.sort_unstable();
-    (v[v.len() / 2], v[(v.len() - 1) * 95 / 100])
+    (v[v.len() / 2], v[(v.len() - 1) * 98 / 100])
 }
 
 impl MediaClock {
