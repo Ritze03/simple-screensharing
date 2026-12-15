@@ -81,7 +81,7 @@ use std::sync::RwLock as SyncRwLock;
 use std::sync::Mutex as SyncMutex;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{ConnId, FragmentCache, RelayToClient, RoomId, StreamId, StreamKind};
+use crate::protocol::{ClientInfo, ConnId, FragmentCache, RelayToClient, RoomId, StreamId, StreamKind};
 
 /// A recent event string for a room's admin-log ring buffer (TUI Room
 /// Detail tab).
@@ -174,6 +174,9 @@ pub struct ConnState {
     /// This member's emoji avatar (spec §9.2); empty = none. Validated UTF-8, at most
     /// `MAX_AVATAR_BYTES` bytes. Dies with the connection.
     pub avatar: String,
+    /// What the client said about itself in its `Join` trailer (spec §4.1.1); `None` = an older client
+    /// that sent nothing. Shown in the TUI and the join log line only, never sent to other members.
+    pub client: Option<ClientInfo>,
 }
 
 /// One resolved fan-out destination for a stream's media datagrams: the

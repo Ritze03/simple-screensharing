@@ -128,6 +128,11 @@ test("postcard: RelayToClient vectors encode and decode byte-exact", async () =>
   }
 });
 
+test("postcard: Join trailer bytes equal protocol/src/lib.rs join_trailer_wire_bytes", () => {
+  const join = P.encodeClientToRelay({ type: "Join", connId: 0x0102030405060708n, roomId: new Uint8Array(16).fill(7), displayName: "alice", client: { platform: "linux", version: "0.1.0" } });
+  eq(bytesToHex(join), "00888e98a8c0e08081010707070707070707070707070707070705616c696365056c696e757805302e312e30");
+});
+
 test("postcard: literal hex from protocol/src/lib.rs wire_bytes_unchanged", () => {
   const join = P.encodeClientToRelay({ type: "Join", connId: 0x0102030405060708n, roomId: new Uint8Array(16).fill(7), displayName: "alice" });
   eq(bytesToHex(join), "00888e98a8c0e08081010707070707070707070707070707070705616c696365");

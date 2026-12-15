@@ -164,6 +164,74 @@ pub fn decode_control_payload<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> anyhow
     Ok(postcard::from_bytes(bytes)?)
 }
 
+/// What a client tells the relay about itself in the optional trailer of its `Join` frame (spec §4.1.1):
+/// where it comes from (`"linux"`, `"windows"`, `"web"`, or a future name) and its build version.
+/// Open strings, so a platform this relay has never heard of cannot break a join. `None` where a
+/// `ClientInfo` is expected means "older client, unknown".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub platform: String,
+    /// May be empty: the sender does not know its own version (the website).
+    pub version: String,
+}
+
+/// Longest `platform` / `version` the relay keeps, in bytes.
+pub const MAX_PLATFORM_LEN: usize = 16;
+pub const MAX_VERSION_LEN: usize = 48;
+
+impl ClientInfo {
+    /// The trailer bytes: `postcard(platform) ‖ postcard(version)`. Fields a later version appends go after these.
+    pub fn trailer(&self) -> Vec<u8> {
+        let mut out = postcard::to_stdvec(&self.platform).unwrap_or_default();
+        out.extend(postcard::to_stdvec(&self.version).unwrap_or_default());
+        out
+    }
+
+    /// Parse a trailer. Never fails: anything missing, malformed or oversized yields `None` (or an empty
+    /// version), so it can never fail a join. Text is untrusted (it reaches a TUI and logs): only printable
+    /// ASCII is kept, and it is capped. Bytes after the known fields are ignored (fields a newer client appended).
+    pub fn from_trailer(rest: &[u8]) -> Option<ClientInfo> {
+        let (platform, rest) = postcard::take_from_bytes::<String>(rest).ok()?;
+        let version = postcard::take_from_bytes::<String>(rest).map(|(v, _)| v).unwrap_or_default();
+        let clean = |s: &str, max: usize| -> String {
+            s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(max).collect::<String>().trim().to_owned()
+        };
+        let platform = clean(&platform, MAX_PLATFORM_LEN);
+        if platform.is_empty() {
+            return None;
+        }
+        Some(ClientInfo { platform, version: clean(&version, MAX_VERSION_LEN) })
+    }
+
+    /// Compact one-line form for the TUI and logs: `"linux 0.1.0+abc1234"`, `"web"`.
+    pub fn display(info: Option<&ClientInfo>) -> String {
+        match info {
+            None => "older".to_owned(),
+            Some(i) if i.version.is_empty() => i.platform.clone(),
+            Some(i) => format!("{} {}", i.platform, i.version),
+        }
+    }
+}
+
+/// Like [`encode_control_frame`], with `trailer` appended inside the same length-prefixed frame.
+pub fn encode_control_frame_with_trailer<T: Serialize>(msg: &T, trailer: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut payload = postcard::to_stdvec(msg)?;
+    payload.extend_from_slice(trailer);
+    let len = u32::try_from(payload.len()).map_err(|_| anyhow::anyhow!("control message too large to frame"))?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Decode a client's control payload and, for a `Join`, its trailer (spec §4.1.1). Trailing bytes on any
+/// other message are ignored, as `from_bytes` always did.
+pub fn decode_client_payload(bytes: &[u8]) -> anyhow::Result<(ClientToRelay, Option<ClientInfo>)> {
+    let (msg, rest) = postcard::take_from_bytes::<ClientToRelay>(bytes)?;
+    let info = if matches!(msg, ClientToRelay::Join { .. }) && !rest.is_empty() { ClientInfo::from_trailer(rest) } else { None };
+    Ok((msg, info))
+}
+
 // ---------------------------------------------------------------------
 // §1 Stream-type discriminator for unidirectional streams
 // ---------------------------------------------------------------------
@@ -622,6 +690,93 @@ mod tests {
         assert_eq!(len, framed.len() - 4);
         let decoded: ClientToRelay = decode_control_payload(&framed[4..]).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    const JOIN_HEX: &str = "00888e98a8c0e08081010707070707070707070707070707070705616c696365";
+
+    fn join_alice() -> ClientToRelay {
+        ClientToRelay::Join { conn_id: 0x0102_0304_0506_0708, room_id: [7u8; 16], display_name: "alice".into() }
+    }
+
+    fn join_frame_with(trailer: &[u8]) -> Vec<u8> {
+        encode_control_frame_with_trailer(&join_alice(), trailer).unwrap()
+    }
+
+    /// The website has no build step, so its version is a constant in `docs/js/core/version.js`; it must stay
+    /// equal to the Cargo version (the one the native client and the relay send / report).
+    #[test]
+    fn web_version_matches_cargo() {
+        let js = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/js/core/version.js")).unwrap();
+        let v = js.lines().find_map(|l| l.strip_prefix("export const CLIENT_VERSION = \"")).and_then(|l| l.split('"').next());
+        assert_eq!(v, Some(env!("CARGO_PKG_VERSION")), "docs/js/core/version.js CLIENT_VERSION must equal the Cargo version");
+    }
+
+    #[test]
+    fn join_trailer_wire_bytes() {
+        let info = ClientInfo { platform: "linux".into(), version: "0.1.0".into() };
+        let f = join_frame_with(&info.trailer());
+        let hex: String = f[4..].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, format!("{JOIN_HEX}056c696e757805302e312e30"));
+        assert_eq!(u32::from_be_bytes(f[0..4].try_into().unwrap()) as usize, f.len() - 4);
+        // The same bytes the browser encoder is tested against (docs/dev/tests.js).
+        // A relay from before this change decodes the frame, trailer and all.
+        assert_eq!(decode_control_payload::<ClientToRelay>(&f[4..]).unwrap(), join_alice());
+        let (msg, got) = decode_client_payload(&f[4..]).unwrap();
+        assert_eq!(msg, join_alice());
+        assert_eq!(got, Some(info));
+    }
+
+    #[test]
+    fn join_without_trailer_is_unknown() {
+        let f = join_frame_with(&[]);
+        assert_eq!(f, encode_control_frame(&join_alice()).unwrap());
+        assert_eq!(decode_client_payload(&f[4..]).unwrap(), (join_alice(), None));
+        assert_eq!(ClientInfo::display(None), "older");
+    }
+
+    #[test]
+    fn join_garbage_trailer_still_joins() {
+        let huge = postcard::to_stdvec(&"x".repeat(5000)).unwrap();
+        let ctrl = postcard::to_stdvec(&"li\x1b[31mnux\u{202e}").unwrap();
+        let cases: Vec<Vec<u8>> = vec![
+            vec![0xff; 40],
+            vec![0x05, b'l'],           // string cut short
+            vec![0x00],                 // empty platform
+            vec![0xff, 0xff, 0xff, 0xff, 0x0f], // length beyond the frame
+            huge.clone(),
+            ctrl,
+        ];
+        for t in &cases {
+            let f = join_frame_with(t);
+            let (msg, info) = decode_client_payload(&f[4..]).unwrap();
+            assert_eq!(msg, join_alice(), "trailer {t:02x?}");
+            if let Some(i) = info {
+                assert!(i.platform.len() <= MAX_PLATFORM_LEN && i.version.len() <= MAX_VERSION_LEN);
+                assert!(i.platform.chars().chain(i.version.chars()).all(|c| c.is_ascii_graphic() || c == ' '));
+            }
+        }
+        // Oversized strings are capped, not rejected.
+        let mut big = huge.clone();
+        big.extend(huge);
+        let i = ClientInfo::from_trailer(&big).unwrap();
+        assert_eq!(i.platform.len(), MAX_PLATFORM_LEN);
+        assert_eq!(i.version.len(), MAX_VERSION_LEN);
+        // Control characters are stripped.
+        let i = ClientInfo::from_trailer(&postcard::to_stdvec(&"li\x1b[31mnux").unwrap()).unwrap();
+        assert_eq!(i.platform, "li[31mnux");
+    }
+
+    #[test]
+    fn join_trailer_tolerates_appended_fields_and_missing_version() {
+        let mut t = ClientInfo { platform: "web".into(), version: "".into() }.trailer();
+        let i = ClientInfo::from_trailer(&t).unwrap();
+        assert_eq!(ClientInfo::display(Some(&i)), "web");
+        t.extend([0x01, 0x02, 0x03]); // a field a later client appends
+        assert_eq!(ClientInfo::from_trailer(&t), Some(i));
+        // Platform only, nothing after it.
+        let p = postcard::to_stdvec(&"windows").unwrap();
+        let i = ClientInfo::from_trailer(&p).unwrap();
+        assert_eq!((i.platform.as_str(), i.version.as_str()), ("windows", ""));
     }
 
     #[test]

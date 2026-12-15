@@ -66,7 +66,7 @@ use crate::protocol::{
     NACK_TAG_REQUEST, NackRange, StreamKind, is_nack_datagram, PresenceEvent, PreviewHeader, RejectReason, RelayToClient, RoomId,
     AVATAR_TAG_ACK, AVATAR_TAG_HELLO, AVATAR_TAG_SET, MEDIA_HEADER_LEN, unpack_avatar_set,
     DIAG_TAG_ACK, DIAG_TAG_HELLO, VIEWERS_TAG_ACK, VIEWERS_TAG_HELLO, DIAG_UPLOAD_VERSION, MAX_DIAG_BATCH_BYTES, STREAM_TYPE_DIAG,
-    STREAM_TYPE_PREVIEW, StreamId, StreamInfo, clamp_utf8, decode_payload, encode_frame,
+    STREAM_TYPE_PREVIEW, StreamId, StreamInfo, ClientInfo, clamp_utf8, decode_client_payload, decode_payload, encode_frame,
 };
 use crate::room::{
     ConnState, Registry, RoomState, RouteTarget, StreamRoute, StreamState, TransportKind,
@@ -485,7 +485,7 @@ async fn log_nack_stats(registry: Arc<Registry>) {
 /// on a clean stream close with no partial frame in flight (peer FIN'd
 /// after finishing all messages) — the relay treats this the same as an
 /// explicit `Leave` (spec §4.1).
-async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<ClientToRelay>> {
+async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<(ClientToRelay, Option<ClientInfo>)>> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
@@ -500,7 +500,8 @@ async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<ClientToRela
     recv.read_exact(&mut payload)
         .await
         .context("control stream closed mid-frame")?;
-    let msg = decode_payload(&payload).context("decoding control frame")?;
+    // Only the handshake reads here, so the optional client-info trailer of a `Join` (spec §4.1.1) comes with it.
+    let msg = decode_client_payload(&payload).context("decoding control frame")?;
     Ok(Some(msg))
 }
 
@@ -577,6 +578,7 @@ struct Joined {
     room: Arc<Mutex<RoomState>>,
     room_id: RoomId,
     conn_id: ConnId,
+    client: Option<ClientInfo>,
 }
 
 /// Application close code: the first control frame was not a valid `Join`
@@ -644,7 +646,7 @@ async fn perform_join(
     control_tx: mpsc::UnboundedSender<RelayToClient>,
 ) -> Result<Option<Joined>> {
     loop {
-        let frame = match read_control_frame(ctrl_recv).await? {
+        let (frame, client) = match read_control_frame(ctrl_recv).await? {
             Some(f) => f,
             None => return Ok(None), // hung up before ever joining
         };
@@ -710,6 +712,7 @@ async fn perform_join(
                 viewers: false,
                 avatars: false,
                 avatar: String::new(),
+                client: client.clone(),
             },
         );
 
@@ -741,9 +744,11 @@ async fn perform_join(
             .collect();
 
         guard.log.push(format!(
-            "{display_name} joined ({conn_id:016x}) via {}",
-            transport_label(transport)
+            "{display_name} joined ({conn_id:016x}) via {} [{}]",
+            transport_label(transport),
+            ClientInfo::display(client.as_ref())
         ));
+
 
         // §8: snapshot MUST precede the MemberJoined delta to others.
         let _ = control_tx.send(RelayToClient::PresenceSnapshot { members, streams });
@@ -778,6 +783,7 @@ async fn perform_join(
             room,
             room_id,
             conn_id,
+            client,
         }));
     }
 }
@@ -891,9 +897,10 @@ async fn handle_connection(registry: Arc<Registry>, incoming: quinn::Incoming) -
         room,
         room_id,
         conn_id,
+        client,
     } = joined;
 
-    tracing::info!(%remote, transport = transport_label(transport), conn_id = format!("{conn_id:016x}"), room_id = %hex_room(&room_id), "member joined");
+    tracing::info!(%remote, transport = transport_label(transport), conn_id = format!("{conn_id:016x}"), room_id = %hex_room(&room_id), client = ClientInfo::display(client.as_ref()), "member joined");
 
     let writer = tokio::spawn(control_writer_task(ctrl_send, control_rx));
 

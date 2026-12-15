@@ -348,3 +348,36 @@ async fn certificate_rotates_without_dropping_existing_connections() {
         other => panic!("expected PresenceSnapshot, got {other:?}"),
     }
 }
+
+/// Client info in the `Join` trailer (spec §4.1.1): stored per connection; no trailer, a garbage trailer and an
+/// oversized one all still join (unknown / sanitized).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_trailer_is_stored_and_never_fails_a_join() {
+    use crate::protocol::{ClientInfo, encode_control_frame_with_trailer};
+    let room_id: RoomId = [0x44; 16];
+    let relay = start_relay(CertSource::ephemeral());
+    let ep = crate::relay::tests::insecure_client_endpoint();
+    let trailers: [(ConnId, Vec<u8>); 4] = [
+        (1, ClientInfo { platform: "linux".into(), version: "0.1.0+abc".into() }.trailer()),
+        (2, vec![]),
+        (3, vec![0xff; 50]),
+        (4, postcard::to_stdvec(&"w\x1b[2Jeb".repeat(1000)).unwrap()),
+    ];
+    let mut keep = Vec::new();
+    for (id, trailer) in &trailers {
+        let c = ep.connect(relay.addr, "localhost").unwrap().await.unwrap();
+        let (mut send, mut recv) = c.open_bi().await.unwrap();
+        let join = ClientToRelay::Join { conn_id: *id, room_id, display_name: format!("c{id}") };
+        send.write_all(&encode_control_frame_with_trailer(&join, trailer).unwrap()).await.unwrap();
+        assert!(matches!(recv_ctrl(&mut recv).await, RelayToClient::PresenceSnapshot { .. }), "join {id} must succeed");
+        keep.push((c, send, recv));
+    }
+    await_room_state(&relay.registry, room_id, "four members with their info", |r| {
+        let shown = |id: ConnId| r.connections.get(&id).map(|c| ClientInfo::display(c.client.as_ref()));
+        shown(1).as_deref() == Some("linux 0.1.0+abc")
+            && shown(2).as_deref() == Some("older")
+            && shown(3).as_deref() == Some("older")
+            && shown(4).is_some_and(|s| s.len() <= 16 + 1 + 48 && s.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+    })
+    .await;
+}

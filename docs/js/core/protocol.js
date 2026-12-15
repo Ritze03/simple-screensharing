@@ -62,7 +62,7 @@ export function clampUtf8(s, max = MAX_NAME_LEN) {
 // ---------------------------------------------------------------------
 // ClientToRelay
 // ---------------------------------------------------------------------
-// { type: "Join", connId, roomId, displayName }
+// { type: "Join", connId, roomId, displayName, client?: { platform, version } }  (client = the optional trailer, spec §4.1.1)
 // { type: "Leave" }
 // { type: "AnnounceStream", streamId, kind, label, width, height }
 // { type: "StopStream", streamId }
@@ -79,6 +79,8 @@ export function encodeClientToRelay(m) {
     case "Join":
       if (!(m.roomId instanceof Uint8Array) || m.roomId.length !== 16) throw new Error("roomId must be 16 bytes");
       w.varint(m.connId).bytesFixed(m.roomId).string(m.displayName);
+      // Trailer after the Join fields, inside the same frame: an older relay's decoder ignores it.
+      if (m.client) w.string(m.client.platform).string(m.client.version ?? "");
       break;
     case "Leave":
       break;
