@@ -2,9 +2,10 @@
 
 use std::fmt;
 
-/// Highest frame rate a share may offer motion data at: the estimator needs about 2 ms of GPU time per pair at 1080p and keeps up with
-/// 75 pairs per second with room to spare; above that frames would be skipped and every second pair lost.
-pub const MAX_FPS: u32 = 75;
+/// Highest frame rate a share may offer motion data at. A pair takes 1 to 3 ms with the interface search, single ones up to about 8 while a game loads the
+/// GPU, against 8.3 ms between two frames: the average fits, and `dest::frame_slots` holds what a slow pair delays. A GPU that cannot keep up skips
+/// frames (two pairs are lost per frame, the viewer shows the real ones there); the video never waits.
+pub const MAX_FPS: u32 = 120;
 
 /// Whether the relay carries Motion streams (it answered our hello, spec §4.1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -160,10 +161,10 @@ mod tests {
     #[test]
     fn every_blocker_has_a_reason_and_wins_over_the_announcement() {
         let mut i = Inputs { announced: true, subscribers: 3, ..ok() };
-        i.fps = 76;
-        assert_eq!(offer_state(&i), OfferState::NotPossible(Blocker::FpsTooHigh { fps: 76 }));
-        i.fps = 75;
-        assert!(wants_estimation(&i), "75 fps is the highest allowed");
+        i.fps = 121;
+        assert_eq!(offer_state(&i), OfferState::NotPossible(Blocker::FpsTooHigh { fps: 121 }));
+        i.fps = 120;
+        assert!(wants_estimation(&i), "120 fps is the highest allowed");
         i.no_dmabuf = Some("software encoder".into());
         assert!(matches!(offer_state(&i), OfferState::NotPossible(Blocker::NoDmabufPath(_))));
         i.no_dmabuf = None;

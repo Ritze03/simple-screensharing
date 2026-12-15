@@ -195,6 +195,33 @@ fn wrong_masks_are_refused() {
     assert!(matches!(res, Err(Error::InvalidField(_))));
 }
 
+/// 120 frames per second at 1080p, as they would come from a 120 fps share, with the interface search: how long each takes, and that the mean fits.
+#[test]
+fn it_keeps_up_with_120_pairs_per_second() {
+    let (w, h) = (1920u32, 1080u32);
+    let Ok(mut s) = Sender::new(&SenderConfig { validation: validation(), ..Default::default() }) else { return eprintln!("SKIP: no sender") };
+    let frames: Vec<_> = (0..6).map(|i| rgba_to_nv12(w, h, &picture(w, h, i, 8))).collect();
+    let tick = std::time::Duration::from_micros(8333);
+    let t0 = std::time::Instant::now();
+    let mut ms = vec![];
+    for i in 0..360u32 {
+        std::thread::sleep((tick * i).saturating_sub(t0.elapsed()));
+        let (y, uv) = &frames[i as usize % 6];
+        let t = std::time::Instant::now();
+        let pair = s.estimate_memory(w, h, y, w as usize, uv, w as usize).unwrap();
+        if i > 0 {
+            assert!(pair.is_some());
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    ms.sort_by(f64::total_cmp);
+    let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+    eprintln!("{} pairs in {secs:.2} s; wall per pair incl. upload and readback: mean {mean:.2} ms, 99 % {:.2}, max {:.2}", ms.len(), ms[ms.len() * 99 / 100], ms[ms.len() - 1]);
+    assert!(cfg!(debug_assertions) || mean < 8.3, "{mean} ms per pair");
+    checked();
+}
+
 /// Prints what it costs, at 1080p and 1440p. Short: 24 frames each.
 #[test]
 fn cost() {

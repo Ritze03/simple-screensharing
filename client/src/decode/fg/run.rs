@@ -68,8 +68,18 @@ const HIDDEN_RELEASE: Duration = Duration::from_secs(30);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 /// Consecutive failed records before frame generation gives up.
 const MAX_ERRORS: u32 = 8;
-/// Real frames waiting for their time (beside the decoder's FIFO). More than this: the oldest goes to the pacer early.
-const WAITING_CAP: usize = 4;
+/// Real frames waiting for their time (beside the decoder's FIFO), the frames of about 70 ms. More than this: the oldest goes to the pacer early. `Why by
+/// time:` the stream's clock may run up to 90 ms behind (`media.rs`), which is twice the frames at 120 fps. Never more than 8 pictures in memory.
+fn waiting_cap(fps: f64) -> usize {
+    ((fps / 15.0).round() as usize).clamp(4, 8)
+}
+
+/// Is the display no faster than the stream, so that there is nothing to generate? The two limits keep a display near 1.1 times the stream's rate from
+/// flipping between both. The refresh rate is unknown (0) at first: that says nothing, and must not pull in the stricter limit, or a 144 Hz display would
+/// never start to generate for a 120 fps stream.
+fn too_slow(refresh_hz: f64, fps: f64, was: bool) -> bool {
+    refresh_hz > 0.0 && refresh_hz < fps * if was { 1.15 } else { 1.1 }
+}
 /// Pairs between two measurements of the library's GPU time.
 const COST_EVERY: u32 = 120;
 /// `SSS_FG_SOURCE=local`: how much a still pixel may change between two DECODED frames, in 8-bit levels. The library's 3.5 is for clean frames. Chosen,
@@ -582,7 +592,7 @@ impl FgManager {
         let lead = (1e9 / run.refresh_hz.max(30.0)) as i64;
         let needed = |before: Option<u64>, a: &Active| before.is_none_or(|pts| pts as i64 * 1000 + a.media.offset_ns() - lead <= ns_since_epoch(at) as i64);
         while !a.waiting.is_empty()
-            && (a.too_slow || a.waiting.len() > WAITING_CAP || (needed(a.taken_pts, a) && (new_frames == 0 || a.waiting.len() > 2)))
+            && (a.too_slow || a.waiting.len() > waiting_cap(a.media.fps()) || (needed(a.taken_pts, a) && (new_frames == 0 || a.waiting.len() > 2)))
         {
             let f = a.waiting.pop_front().expect("just seen");
             a.taken_pts = Some(f.pts_us);
@@ -611,9 +621,8 @@ impl FgManager {
         let mut t = 0.5f32;
         let mut field: Option<(framegen::Field, Option<Arc<Vec<u32>>>)> = None;
         let mut out_id = 0u64;
-        // A display no faster than the stream: nothing to generate, the newest frame at once and no delay. (The two limits keep a display
-        // near the stream's rate from flipping between both.)
-        a.too_slow = run.refresh_hz < a.media.fps() * if a.too_slow { 1.2 } else { 1.1 };
+        // A display no faster than the stream: the newest frame at once and no delay.
+        a.too_slow = too_slow(run.refresh_hz, a.media.fps(), a.too_slow);
         if a.too_slow || calibrating {
             new_output = new_frames > 0;
             a.pacer_idle = true;
@@ -964,5 +973,22 @@ impl Dump {
         );
         self.pending.push(PendingDump { buf, w: size.0, h: size.1, padded, name: format!("{:04}-{name}", self.n) });
         self.n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_display_must_be_a_tenth_faster_than_the_stream() {
+        // 120 fps: a 120 Hz display has nothing to show between the frames, 144 Hz has, also when the rate was not known at first
+        assert!(too_slow(120.0, 120.0, false));
+        assert!(!too_slow(0.0, 120.0, false));
+        assert!(!too_slow(143.9, 120.1, false) && !too_slow(143.9, 120.1, true));
+        // around the limit it keeps what it had
+        assert!(too_slow(134.0, 120.0, true) && !too_slow(134.0, 120.0, false));
+        assert!(!too_slow(120.0, 60.0, true) && too_slow(60.0, 60.0, true));
+        assert_eq!([0.0, 30.0, 60.0, 120.0, 500.0].map(waiting_cap), [4, 4, 4, 8, 8]);
     }
 }

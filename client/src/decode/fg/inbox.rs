@@ -28,8 +28,9 @@ use super::framegen;
 use crate::protocol::motion;
 use crate::protocol::motion::ui::UiView;
 
-/// Packets kept: about 1.5 s at 60 fps, far more than the pacer ever looks back.
-const CAPACITY: usize = 96;
+/// Packets kept: about 2 s at 120 fps. `Why so many:` motion arrives without the video's playout delay (Settings > Playback, up to 2 s), so a packet waits
+/// for its frames that long. About 35 kB each at 1080p.
+const CAPACITY: usize = 256;
 
 /// Counters for the stats line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,7 +241,8 @@ mod tests {
         }
         assert_eq!(inbox.len(), CAPACITY);
         assert!(!inbox.peek(1000 - 10, 1000)); // gone (and was never for this prev anyway)
-        assert!(inbox.peek(1000 + 115 * 10 - 10, 1000 + 115 * 10));
+        let newest = 1000 + (CAPACITY as u64 + 19) * 10;
+        assert!(inbox.peek(newest - 10, newest));
         assert!(!inbox.peek(1000 + 10 * 10 - 10, 1000 + 10 * 10));
     }
 

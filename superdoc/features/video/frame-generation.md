@@ -72,7 +72,7 @@ taken from the newer real frame instead of being moved, and the motion of the sc
 ```text
 SHARER                                                         RELAY                     VIEWER
 capture tee -> encoder (VA, helper process)  --video-->        forwards  --video-->      decode -> latest-only slot (always)
-                 |  enc_helper.rs send_frame                                                       \-> FrameFifo (cap 3, only with FG on)
+                 |  enc_helper.rs send_frame                                                       \-> FrameFifo (cap 6, only with FG on)
                  v  tap (exactly the encoder's frames, NV12 DMA-BUF)                              decode/fg/run.rs (paint time, UI thread)
         motion/tap.rs -> motion/estimator.rs (own Vulkan device,                                   NV12->RGBA, MediaClock, Pacer, Viewer
           framegen::Sender: motion search only) -> Field                                           synth(prev, curr, t) on wgpu's device
@@ -160,16 +160,21 @@ of each other merge, as on the normal path) and +16 ms. The user can leave the s
 
 ## Limits
 
-- **Streamer:** 75 fps or less (`motion::state::MAX_FPS`: above that frames would be skipped and every second pair lost); the DMA-BUF
+- **Streamer:** 120 fps or less (`motion::state::MAX_FPS`; it was 75 until the user asked for 120). A frame comes every 8.3 ms then and a pair takes 1 to 3 ms,
+  single ones up to about 8 under a game's load: two frames may wait above 75 fps (`dest::frame_slots`), so a slow pair costs nothing. An estimator that
+  cannot keep up skips frames, then takes frames in a row again (a pair needs two), and the viewer shows real ones in the holes; the encoder never waits.
+  GPU time, CPU time and upload per second are about twice those at 60 fps. The DMA-BUF
   helper path must be in use (hardware encoder in the helper process; the software encoder, the system-memory capture and the
   in-process encoder give `Blocker::NoDmabufPath`); a relay that acked (`RelayUnsupported` otherwise). The streamer's switch can be
   flipped while something blocks it; the reason is shown under it and the offer starts when the blocker goes away.
+- **The display must be at least 1.1 x the stream's rate:** about 132 Hz for a 120 fps stream. Below that (120 fps on a 120 Hz display) there is nothing to
+  generate: real frames, as without it, plus about one refresh of delay. Once it decided so, it needs 1.15 x to start again (`run.rs` `too_slow`).
 - **Viewer:** the Vulkan device must allow it (`FgReason::NotVulkan | CreateFailed | Unsupported`), the picture must not be tiny
   (`TooSmall`), Vsync presentation (`NeedsVsync`), one stream at a time (`InUse`). Stream sizes and grids that differ from the
   motion packet's give real frames for that pair and one warning.
 - Not generated for a pair whose motion packet is late or lost (the next real frame is shown at its time, never a wait that would judder);
   motion packets have no NACK, so loss shows as a few real-only pairs (2.2 % of pairs at 2 % loss).
-- A paused or hidden window drops queued frames (FIFO cap 3, oldest out) and resumes; the library is released after 30 s of no painting.
+- A paused or hidden window drops queued frames (FIFO cap 6, oldest out) and resumes; the library is released after 30 s of no painting.
 
 ## Failure behaviour
 

@@ -30,8 +30,11 @@ use crate::protocol::motion as protocol_motion;
 pub const IDLE_DROP: Duration = Duration::from_secs(20);
 /// How often an active destination logs its evidence line.
 pub const STATS_EVERY: Duration = Duration::from_secs(5);
-/// Frames waiting for the estimator (the hand-over slot): 1 = never more than one extra buffer held beside the one being estimated.
-const FRAME_SLOTS: usize = 1;
+/// Frames waiting for the estimator beside the one being estimated, each holding one of the encoder's buffers: the frames of about 17 ms, so one slow pair
+/// costs none at any rate. (The encoder's pool has no upper limit, so a held buffer never stops the video.)
+fn frame_slots(fps: u32) -> usize {
+    if fps > 75 { 2 } else { 1 }
+}
 /// Stamps waiting for the worker (they are 16 bytes each; a stalled worker loses the oldest).
 const STAMP_CAP: usize = 256;
 
@@ -410,8 +413,12 @@ impl MotionDest {
             return;
         }
         c.stats.tapped.fetch_add(1, Ordering::Relaxed);
-        // The slot is full (the estimator is still on the previous frame): skip before doing any work or taking a buffer reference.
-        if c.queue.lock().unwrap().frames.len() >= FRAME_SLOTS {
+        let slots = frame_slots(c.fps.load(Ordering::Relaxed));
+        // The slots are full (the estimator is still on the previous frame): skip before doing any work or taking a buffer reference.
+        // After a skip, frames are taken again only once the queue is empty. `Why:` a pair needs two frames in a row; an estimator that cannot keep up would
+        // otherwise get single frames with holes between them and make no pair at all.
+        let waiting = c.queue.lock().unwrap().frames.len();
+        if waiting >= slots || (waiting > 0 && c.gap.load(Ordering::Relaxed)) {
             c.stats.skipped_busy.fetch_add(1, Ordering::Relaxed);
             c.gap.store(true, Ordering::Relaxed);
             return;
@@ -422,7 +429,7 @@ impl MotionDest {
             return;
         };
         let mut q = c.queue.lock().unwrap();
-        if q.frames.len() >= FRAME_SLOTS {
+        if q.frames.len() >= slots {
             drop(q);
             c.stats.skipped_busy.fetch_add(1, Ordering::Relaxed);
             c.gap.store(true, Ordering::Relaxed);
@@ -870,6 +877,51 @@ mod tests {
         d.shutdown();
     }
 
+    /// 120 frames per second, most pairs 2 to 5 ms and every 20th 14 ms (a loaded GPU): no frame is skipped and every pair goes out. A GPU that needs
+    /// 20 ms per pair skips frames but still makes pairs, and the tap never waits for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn at_120_fps_a_slow_pair_costs_nothing_and_a_slow_gpu_never_holds_the_video() {
+        struct Timed(u64, u64, bool);
+        impl Engine for Timed {
+            fn estimate(&mut self, _: &TapFrame) -> Result<EngineOut, String> {
+                self.0 += 1;
+                let ms = if self.1 > 0 { self.1 } else if self.0 % 20 == 0 { 14 } else { 2 + self.0 % 4 };
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(if std::mem::replace(&mut self.2, true) { EngineOut::Pair(Box::new(Estimated { field: Field::zeroed(1920, 1080), ui: Some(vec![1; 60 * 1080]) })) } else { EngineOut::NoPair })
+            }
+            fn reset(&mut self) {
+                self.2 = false;
+            }
+        }
+        for (fixed, frames) in [(0, 240u64), (20, 60)] {
+            let log = Arc::new(Log::default());
+            let d = MotionDest::new("Screen", 3, true, Arc::new(FakeSink(log.clone())), Box::new(move || Ok(Box::new(Timed(0, fixed, false)))), false);
+            let g = activate(&d, 1);
+            d.set_fps(120);
+            let t0 = Instant::now();
+            let mut longest = Duration::ZERO;
+            for n in 1..=frames {
+                std::thread::sleep((Duration::from_micros(8333) * n as u32).saturating_sub(t0.elapsed()));
+                let t = Instant::now();
+                d.tap(g, |gap| Some(TapFrame { after_gap: gap, ..frame(n * 8333, g, gap) }));
+                d.note_stamped(n * 8333, n * 8333 + 7);
+                longest = longest.max(t.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            let (s, sent) = (d.stats(), log.sent.lock().unwrap().len() as u64);
+            eprintln!("120 fps, pair time {fixed} (0 = 2 to 5, some 14) ms: {s:?}, longest hand-over {longest:?}");
+            assert!(longest < Duration::from_millis(6), "the tap waited {longest:?}");
+            if fixed == 0 {
+                // (a busy test machine may oversleep once)
+                assert!(s.skipped_busy <= 2 && sent >= frames - 6, "{s:?}, {sent} sent");
+            } else {
+                assert!(s.skipped_busy > 10 && sent >= 10, "{s:?}");
+            }
+            d.shutdown();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn nothing_is_tapped_or_estimated_without_subscribers() {
@@ -960,7 +1012,7 @@ mod tests {
         assert_eq!(d.state(), OfferState::Offered);
         d.set_fps(144);
         assert_eq!(d.state(), OfferState::NotPossible(state::Blocker::FpsTooHigh { fps: 144 }));
-        assert_eq!(d.reconcile(), Action::Stop(200), "the stream is taken down while the share is above 75 fps");
+        assert_eq!(d.reconcile(), Action::Stop(200), "the stream is taken down while the share is above 120 fps");
         d.set_announced(None);
         d.set_fps(60);
         d.set_branch(Some("software encoder".into()));

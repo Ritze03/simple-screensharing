@@ -2,14 +2,14 @@
 //!
 //! `Why a queue at all:` the slot keeps the newest decoded frame and drops the older ones, which is right for a
 //! viewer that shows the newest frame. Frame generation needs the frames in order, each once (a pair is two
-//! consecutive real frames), so the decoder also pushes every published frame here. `Why capped at 3:` the pacer
-//! consumes frames at every paint (a few ms apart); more than three waiting means the paint loop is stalled, and an
+//! consecutive real frames), so the decoder also pushes every published frame here. `Why capped at 6:` the pacer
+//! consumes frames at every paint (a few ms apart); more than that waiting (50 ms at 120 fps) means the paint loop is stalled, and an
 //! older frame is then worth less than a newer one (the oldest is dropped, like the slot does).
 
 use std::collections::VecDeque;
 
 /// Frames waiting for the paint loop.
-pub const FIFO_CAP: usize = 3;
+pub const FIFO_CAP: usize = 6;
 
 /// A bounded FIFO that drops its oldest entry when full.
 #[derive(Debug)]
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn keeps_order_and_each_item_once() {
-        let mut f = FrameFifo::new(FIFO_CAP);
+        let mut f = FrameFifo::new(3);
         for i in 1..=3 {
             assert_eq!(f.push(i), 0);
         }
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn full_queue_drops_the_oldest() {
-        let mut f = FrameFifo::new(FIFO_CAP);
+        let mut f = FrameFifo::new(3);
         for i in 1..=5 {
             f.push(i);
         }

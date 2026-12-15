@@ -29,7 +29,7 @@ const MS: i64 = 1_000_000;
 /// How far back the clock looks, by PTS. `Why by time and not a number of frames:` 120 frames are 8 s at 15 fps.
 const WINDOW: i64 = 2000 * MS;
 /// ... and at most this many frames.
-const WINDOW_FRAMES: usize = 160;
+const WINDOW_FRAMES: usize = 256;
 /// The offset moves by at most this share of the time between two frames (a change of speed of 1.5 %, which nobody sees) ...
 const SLEW: f64 = 0.015;
 /// ... by this towards less delay when it is more than [`EXCESS`] above what is needed ...

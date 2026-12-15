@@ -27,6 +27,11 @@ const TICK: Duration = Duration::from_micros(8333); // 120 Hz paint loop, 60 fps
 
 /// One NV12 test frame: a gradient, with a bright patchy square at `x`.
 fn frame(w: u32, h: u32, seq: u64, x: u32) -> DecodedFrame {
+    // The decoder stamps whole microseconds: use a value that is not a multiple of a frame interval on purpose.
+    frame_at(w, h, seq, x, 1_000_000 + seq * 16_667 + 3)
+}
+
+fn frame_at(w: u32, h: u32, seq: u64, x: u32, pts: u64) -> DecodedFrame {
     gstreamer::init().unwrap();
     let info = gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::Nv12, w, h).build().unwrap();
     let mut buf = gstreamer::Buffer::with_size(info.size()).unwrap();
@@ -60,8 +65,6 @@ fn frame(w: u32, h: u32, seq: u64, x: u32) -> DecodedFrame {
         }
     }
     let vf = gstreamer_video::VideoFrame::from_buffer_readable(buf, &info).unwrap();
-    // The decoder stamps whole microseconds: use a value that is not a multiple of a frame interval on purpose.
-    let pts = 1_000_000 + seq * 16_667 + 3;
     DecodedFrame::new(vf, &info, Some(pts), seq, VideoCodec::H264, None).unwrap()
 }
 
@@ -328,6 +331,36 @@ fn library_on_the_wgpu_device_is_valid_and_generates_between_real_frames() {
     c2.set_frame_generation(true);
     assert_eq!(c2.frame_generation_status(), FgStatus::Unavailable(super::FgReason::InUse));
 
+    // ---- D2. a 120 fps stream on a 240 Hz loop: every pair is found and generated ----
+    b.set_frame_generation(false);
+    (0..4).for_each(|_| drop(rig.paint(&b, false)));
+    rig.renderer().fg.hooks.refresh_hz = Some(240.0);
+    b.set_frame_generation(true);
+    for k in 0.. {
+        if b.frame_generation_status() == FgStatus::Running {
+            break;
+        }
+        assert!(k < 8000);
+        b.0.publish(frame_at(W, H, 39_000 + k, 40, 390_000_000 + k * 8_333));
+        rig.paint(&b, false);
+        std::thread::sleep(TICK / 2);
+    }
+    let before = rig.renderer().fg.counters().unwrap();
+    let missing = rig.renderer().fg.missing_pairs();
+    let t0 = Instant::now();
+    for tick in 0..720u32 {
+        std::thread::sleep((TICK / 2 * tick).saturating_sub(t0.elapsed()));
+        if tick % 2 == 0 {
+            let k = u64::from(tick / 2);
+            b.0.publish(frame_at(W, H, 40_000 + k, 40 + (k as u32 * SPEED) % 240, 400_000_000 + k * 8_333));
+        }
+        rig.paint(&b, false);
+    }
+    let now = rig.renderer().fg.counters().unwrap();
+    let missing = rig.renderer().fg.missing_pairs() - missing;
+    eprintln!("D2: 120 fps in {:.2} s: real in {}, outputs {}, generated {}, pairs without motion {missing}", t0.elapsed().as_secs_f32(), now.0 - before.0, now.1 - before.1, now.2 - before.2);
+    assert_eq!((now.3, missing), (0, 0));
+    assert!(now.0 - before.0 == 360 && now.2 - before.2 >= 600, "{before:?} -> {now:?}");
     // ---- E. the picture changes size: the library is re-created, real frames keep showing ----
     b.0.publish(frame(256, 144, 30_000, 20));
     let img = rig.paint(&b, true).unwrap();

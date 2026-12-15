@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! decoder thread:  publish(frame) --> latest-only slot (always)      \  the existing path, unchanged
-//!                               \-> FrameFifo (cap 3, only when on)   >-- ordered, each frame once
+//!                               \-> FrameFifo (cap 6, only when on)   >-- ordered, each frame once
 //! UI thread, CallbackTrait::prepare of the DRIVER viewport, once per paint:
 //!   drain FIFO -> when due (PTS on our clock, `media.rs`): NV12->RGBA compute into a ring of 3 -> Pacer::on_arrival(due)
 //!   Pacer::on_paint(display clock, `refresh.rs`) -> Decision { show real frame | synth(prev, curr, t) }
