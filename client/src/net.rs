@@ -111,7 +111,7 @@ use tokio::sync::{mpsc, Mutex};
 use crate::fragment::Reassembler;
 use crate::nack::{hello_loop, SendRing};
 use crate::protocol::{
-    cert_hash_of_der, decode_cert_hash, decode_control_payload, encode_cert_hash, encode_control_frame, ClientToRelay, ConnId, CertHash, MediaHeader, Member,
+    cert_hash_of_der, decode_cert_hash, decode_control_payload, encode_cert_hash, encode_control_frame, encode_control_frame_with_trailer, ClientInfo, ClientToRelay, ConnId, CertHash, MediaHeader, Member,
     PresenceEvent, PreviewHeader, RejectReason, RelayToClient, RoomId, StreamId, StreamInfo,
     StreamKind, is_nack_datagram, unpack_avatars, unpack_viewers, NackRange, pack_avatar_set, AVATAR_TAG_ACK, AVATAR_TAG_HELLO, AVATAR_TAG_LIST, DIAG_TAG_ACK, VIEWERS_TAG_ACK, VIEWERS_TAG_HELLO, VIEWERS_TAG_LIST, MAX_CONTROL_FRAME_LEN, NACK_TAG_HELLO_ACK, NACK_TAG_MISS, NACK_TAG_REQUEST,
     PROTOCOL_VERSION, STREAM_TYPE_PREVIEW,
@@ -689,7 +689,7 @@ impl ScreenshareClient {
 
         let mut conn_id: ConnId = rand::random();
         let snapshot = loop {
-            write_control_message(
+            write_join(
                 &mut send,
                 &ClientToRelay::Join {
                     conn_id,
@@ -905,6 +905,31 @@ impl ScreenshareClient {
 async fn write_control_message(send: &mut quinn::SendStream, msg: &ClientToRelay) -> Result<()> {
     let framed = encode_control_frame(msg)?;
     send.write_all(&framed).await.context("control stream write failed")
+}
+
+/// Send a `Join` with the client-info trailer (spec §4.1.1): platform and "version+commit".
+async fn write_join(send: &mut quinn::SendStream, msg: &ClientToRelay) -> Result<()> {
+    let framed = encode_control_frame_with_trailer(msg, &own_client_info().trailer())?;
+    send.write_all(&framed).await.context("control stream write failed")
+}
+
+/// What this client tells the relay about itself: `"linux"` / `"windows"` (else the OS name) and
+/// `CARGO_PKG_VERSION` plus the git commit when the build knew it (`0.1.0+abc123456`).
+pub(crate) fn own_client_info() -> ClientInfo {
+    let platform = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        std::env::consts::OS
+    };
+    let commit = env!("SSS_GIT_COMMIT");
+    let version = if commit.is_empty() {
+        env!("CARGO_PKG_VERSION").to_owned()
+    } else {
+        format!("{}+{commit}", env!("CARGO_PKG_VERSION"))
+    };
+    ClientInfo { platform: platform.to_owned(), version }
 }
 
 async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<RelayToClient> {

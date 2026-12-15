@@ -249,6 +249,7 @@ Behaviour that matches the native sender:
 | `index.js` | public re-exports |
 | `room-client.js` | `RoomClient`, `WatchHandle`, `ShareHandle`, `capabilities`, `probeEncoders`, `streamKey`, `isWebcamLabel`, `WEBCAM_LABEL` |
 | `session.js` | `RelaySession`: one WebTransport connection (control stream + framing, datagram writer with backpressure counter, uni streams, join handshake incl. ConnId collision retry, `ConnectError`, `JoinRejectedError`) |
+| `version.js` | `CLIENT_VERSION` / `CLIENT_PLATFORM` sent in the Join trailer (protocol-spec §4.1.1); must equal the Cargo version (Rust test `web_version_matches_cargo`) |
 | `protocol.js` | port of `protocol/src/lib.rs`: every `ClientToRelay`/`RelayToClient` encode+decode, control framing (`ControlFrameReader`, 64 KiB cap), 19-byte media header, 15-byte preview header, constants |
 | `postcard.js` | the postcard subset used (varints, strings, fixed arrays) |
 | `crypto.js` | AES-256-GCM via WebCrypto; `NonceSequence` (ONE u32 counter per connection shared by video, audio and previews, never wraps: the last legal value is `0xFFFFFFFF`, then `NonceSpaceExhausted` and the room client reconnects with a fresh ConnId); AAD `[version, stream_id]` |

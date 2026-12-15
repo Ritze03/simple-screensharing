@@ -5,6 +5,7 @@ import {
   ControlFrameReader, MAX_MEDIA_DATAGRAM_LEN, WEBTRANSPORT_PATH, decodeRelayToClient, encodeClientToRelay, frameControl, randomConnId,
 } from "./protocol.js";
 import { NonceSequence } from "./crypto.js";
+import { CLIENT_PLATFORM, CLIENT_VERSION } from "./version.js";
 import { parseServerAddr } from "./joinlink.js";
 
 /**
@@ -246,7 +247,7 @@ export class RelaySession {
       // The relay only notices the stream once data arrives, so Join goes out immediately.
       let msg;
       try {
-        await this.#write(encodeClientToRelay({ type: "Join", connId: this.connId, roomId, displayName }));
+        await this.#write(encodeClientToRelay({ type: "Join", connId: this.connId, roomId, displayName, client: { platform: CLIENT_PLATFORM, version: CLIENT_VERSION } }));
         msg = await this.#readOne();
       } catch (e) {
         // The relay delivers JoinRejected on the control stream before it closes, so a normal refusal never lands here.

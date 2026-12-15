@@ -170,6 +170,46 @@ enum ClientToRelay {
   stream alongside their video and to unsubscribe both together, but the protocol treats
   them as independent (no coupling is wired into the relay).
 
+#### 4.1.1 Client info trailer on `Join` (2026-12-15)
+
+Every client says, at join, what it is: `platform` (`"linux"`, `"windows"`, `"web"`, or any later name) and
+`version`. The relay keeps it per connection (`ConnState::client`), shows it in the TUI (Tree and Participants,
+e.g. `linux 0.1.0+abc123456`, `web`, `older`) and in the join log line, and sends it to nobody. A client that sends
+nothing is **older / unknown**. It is sent always, not tied to the diagnostics checkbox, and carries nothing
+else about the machine (no hostname, distro, GPU, user agent).
+
+**Layout.** The `Join` payload is unchanged; the trailer follows it **inside the same length-prefixed frame**:
+
+```
+frame   = u32 BE len ‖ postcard(Join) ‖ postcard(platform: String) ‖ postcard(version: String) ‖ (future fields)
+example = 00888e98a8c0e08081 01 07*16 05 "alice"  ‖ 05 "linux" ‖ 05 "0.1.0"
+          (hex: ...616c696365 056c696e7578 05302e312e30)
+```
+
+The Rust test `join_trailer_wire_bytes` (`protocol/src/lib.rs`) and the JS test "Join trailer bytes" (`docs/dev/tests.js`)
+assert the same hex. `version` is `CARGO_PKG_VERSION`, plus `+<git commit>` for the native client (the same
+`SSS_GIT_COMMIT` as the diagnostics header; all crate versions are one workspace version); the website sends
+the constant in `docs/js/core/version.js` (an empty version would show as just `web`); `web_version_matches_cargo` fails when that constant and the Cargo version differ, so a bump must edit it.
+
+**Why a trailer.** A new `ClientToRelay` variant is impossible: an older relay fails to decode it and closes the
+connection (§6.6/§6.7). New fields on `Join` would break older clients joining a new relay and the reverse.
+`postcard::from_bytes` (what every deployed relay uses, `server/src/protocol.rs:decode_payload`) ignores bytes after the
+value and there is no length check beyond the frame cap, so an older relay decodes the trailer-carrying `Join`
+as before; verified against a relay built from the commit before this change. A new relay uses
+`postcard::take_from_bytes` (`protocol::decode_client_payload`) and parses the rest only for a `Join`.
+
+**Robustness.** The trailer can never fail a join: anything missing, malformed or oversized is "unknown"
+(`ClientInfo::from_trailer` returns `None`; a missing version string is just empty). The strings are untrusted
+(they reach a terminal TUI and logs): only printable ASCII is kept, `platform` capped at 16 bytes, `version` at 48.
+Bytes after the two strings are ignored, so a later client can append fields (a capabilities field, say) the same
+way without a relay that does not know them objecting. *Why strings and not an enum:* a platform the relay has
+never heard of must not break a join.
+
+| client \ relay | before this change | with this change |
+| --- | --- | --- |
+| before (no trailer) | as always | joins, shown as `older` |
+| with trailer | joins, trailer ignored | joins, info stored and shown |
+
 ### 4.2 `RelayToClient`
 
 ```
