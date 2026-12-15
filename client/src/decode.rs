@@ -303,6 +303,7 @@ use crate::protocol::{ConnId, StreamId};
 
 mod avsync;
 mod codec;
+pub mod fg;
 mod frame;
 #[cfg(target_os = "linux")]
 pub mod helper;
@@ -321,6 +322,7 @@ mod video_tests;
 pub use codec::{sniff, VideoCodec};
 pub use recovery::{RecoveryAction, ViewState};
 use recovery::{FrameObs, Recovery};
+pub use fg::{set_vsync_presentation, FgReason, FgStats, FgStatus, MotionInbox};
 pub use frame::{DecodedFrame, DecoderInfo, DecoderStats, FrameSource, YuvMatrix};
 use video::PipelineMsg;
 
@@ -921,7 +923,9 @@ impl StreamDecoder {
         });
         // The playout buffer holds the picture back by its delay (`decode/playout.rs`): the audio
         // has to be delayed to match what is *shown*, not what arrived.
-        sync.note_video(now + Duration::from_micros(self.frames.playout_delay_us()), frame.pts, frame.stalled);
+        // Frame generation holds the picture back a little more (smoothed, 0 when off); the audio follows.
+        let picture_delay = self.frames.playout_delay_us() + self.frames.fg_delay_us(now);
+        sync.note_video(now + Duration::from_micros(picture_delay), frame.pts, frame.stalled);
         // Counted here, ahead of the pre-keyframe gate below, so the bitrate
         // readout reflects real received network throughput even during the
         // brief pre-keyframe window where frames are being dropped rather

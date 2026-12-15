@@ -727,6 +727,7 @@ impl Worker {
     /// nothing since the previous reset either, is the problem itself: demoted to software
     /// (the existing fallback) so a wedged VA decoder cannot keep eating resets.
     pub(super) fn reset(&mut self) {
+        self.shared.fg.note_discontinuity();
         let codec = self.active.as_ref().map(|a| a.codec).or(self.last_codec);
         let decoded = self.shared.decoded_total();
         let keyframe_was_fed = !self.need_keyframe;
@@ -747,6 +748,8 @@ impl Worker {
     /// already failed for this codec.
     fn start(&mut self, codec: VideoCodec) {
         self.active = None; // tears the old pipeline down
+        // Frame generation must not pair frames from before and after a pipeline change.
+        self.shared.fg.note_discontinuity();
         self.last_codec = Some(codec);
         if !self.hw_failed.contains(&codec) && !decoder_crashed(codec) {
             match build(codec, Backend::Hardware, &self.shared) {

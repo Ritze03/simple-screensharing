@@ -255,6 +255,8 @@ fn run() -> anyhow::Result<()> {
     } else {
         simple_screensharing_client::rooms::AppSettings::load().presentation_mode
     };
+    // Frame generation (decode/fg) needs a vsync-locked paint loop: tell it what the surface will run.
+    simple_screensharing_client::decode::set_vsync_presentation(presentation_mode == PresentationMode::AutoVsync);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([800.0, 600.0])

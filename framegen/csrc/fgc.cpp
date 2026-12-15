@@ -22,6 +22,7 @@ static Settings preset() {
     s.v3Motion = kV3MotionV35;
     s.v3Blend = kV3BlendFluidity;
     s.flowScale = 4;       // Performance
+    s.hudBonus = 2.5f;     // static HUD protection "Strong" (the gamescope host maps Strong to 2.5; the library default is 1.0)
     s.subpixel = false;
     s.v3Guard = V3Guard::Off;
     s.uiProtection = UiProtection::Off;

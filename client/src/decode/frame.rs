@@ -381,6 +381,8 @@ pub(super) struct Shared {
     /// The playout buffer's current delay in microseconds (`decode/playout.rs`), set by the pipeline
     /// thread; read by `feed` so the audio is delayed to match the picture.
     playout_us: AtomicU64,
+    /// Frame generation state (`decode/fg`): the switch, the ordered frame queue, the motion inbox, the audio delay.
+    pub(super) fg: super::fg::FgControl,
 }
 
 impl Shared {
@@ -400,6 +402,7 @@ impl Shared {
             timeline: Mutex::new(Timeline::default()),
             timeline_stream: AtomicU64::new(0),
             playout_us: AtomicU64::new(0),
+            fg: super::fg::FgControl::new(),
         })
     }
 
@@ -456,8 +459,11 @@ impl Shared {
     /// Replace the latest frame. Overwrites an unread one (latest-only).
     pub(super) fn publish(&self, frame: DecodedFrame) {
         let seq = frame.seq;
+        let frame = Arc::new(frame);
+        // Frame generation needs every frame in order, once (one relaxed load when it is off).
+        self.fg.offer(&frame);
         let mut slot = self.slot.lock().unwrap();
-        *slot = Some(Arc::new(frame));
+        *slot = Some(frame);
         // Stored under the lock so a `wait_for_newer` that checked the
         // counter under the same lock can't miss the wake-up.
         self.published.store(seq, Ordering::Release);
