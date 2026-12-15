@@ -38,6 +38,7 @@ pub mod fragment;
 pub mod leveller;
 pub mod logbuf;
 pub mod logfile;
+pub mod motion;
 pub mod net;
 pub mod nack;
 pub mod presets;
