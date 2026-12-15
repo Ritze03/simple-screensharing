@@ -23,6 +23,9 @@ fn main() {
         .file("csrc/fgc.cpp")
         .opt_level(2) // the library's own passes are GPU work, but record() is hot enough that an unoptimised debug build is noticeable
         .define("NDEBUG", None) // asserts abort; the library reports every failure as `false`, and so do we
+        // makepkg's LTO (-flto=auto in CXXFLAGS/LDFLAGS) makes GCC emit slim LTO bytecode objects, which rustc's linker (rust-lld) cannot read: every fgc_* symbol is then undefined at link time.
+        // cc appends CXXFLAGS after our flags, so -fno-lto would lose against -flto=auto; fat objects also carry normal machine code, which any linker can use.
+        .flag_if_supported("-ffat-lto-objects")
         .flag_if_supported("-Wno-missing-field-initializers")
         .warnings(false)
         .compile("framegen_c");
