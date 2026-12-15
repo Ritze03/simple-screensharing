@@ -65,6 +65,10 @@ use std::time::{Duration, Instant};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, Rect, Response, Sense, Ui, Vec2, ViewportId};
 
+#[cfg(target_os = "linux")]
+use super::fg::gpu::ShowKit;
+#[cfg(target_os = "linux")]
+use super::fg::run::{encoder_id, FgManager, Outcome, Prep};
 use super::frame::{matrix_coefficients, Shared};
 use super::{DecodedFrame, FrameSource, YuvMatrix};
 
@@ -158,6 +162,14 @@ pub struct VideoRenderer {
     sampler: wgpu::Sampler,
     srgb_target: bool,
     streams: Vec<StreamGpu>,
+    /// Frame generation (`decode/fg`): serves the one stream that has it, nothing otherwise.
+    #[cfg(target_os = "linux")]
+    pub(in crate::decode) fg: FgManager,
+    /// Display of the RGBA pictures frame generation produces (same quad, same sRGB rule as `pipeline`).
+    #[cfg(target_os = "linux")]
+    rgba_pipeline: wgpu::RenderPipeline,
+    #[cfg(target_os = "linux")]
+    kit: ShowKit,
 }
 
 struct StreamGpu {
@@ -193,12 +205,13 @@ impl VideoRenderer {
         msaa_samples: u32,
         depth_format: Option<wgpu::TextureFormat>,
     ) {
-        let renderer = Self::new(&render_state.device, render_state.target_format, msaa_samples, depth_format);
+        let renderer = Self::new(&render_state.device, &render_state.queue, render_state.target_format, msaa_samples, depth_format);
         render_state.renderer.write().callback_resources.insert(renderer);
     }
 
-    fn new(
+    pub(in crate::decode) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         msaa_samples: u32,
         depth_format: Option<wgpu::TextureFormat>,
@@ -282,11 +295,83 @@ impl VideoRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { pipeline, layout, sampler, srgb_target: target_format.is_srgb(), streams: Vec::new() }
+        let _ = queue;
+        #[cfg(target_os = "linux")]
+        let (kit, rgba_pipeline) = {
+            let kit = ShowKit::new(device, queue, target_format.is_srgb());
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("video rgba"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("render_rgba.wgsl").into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("video rgba"),
+                bind_group_layouts: &[&kit.layout],
+                push_constant_ranges: &[],
+            });
+            let rgba = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("video rgba"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: msaa_samples.max(1), ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: target_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview: None,
+                cache: None,
+            });
+            (kit, rgba)
+        };
+        Self {
+            pipeline,
+            layout,
+            sampler,
+            srgb_target: target_format.is_srgb(),
+            streams: Vec::new(),
+            #[cfg(target_os = "linux")]
+            fg: FgManager::default(),
+            #[cfg(target_os = "linux")]
+            rgba_pipeline,
+            #[cfg(target_os = "linux")]
+            kit,
+        }
     }
 
-    /// Upload `source`'s newest frame if it is newer than what's on the GPU.
-    fn prepare_source(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: &FrameSource) {
+    /// Upload `source`'s newest frame if it is newer than what's on the GPU. A stream that has frame generation is
+    /// taken over by `decode/fg` instead (it converts and paces its own frames); everything else, and every stream
+    /// while frame generation is off, runs exactly the code below.
+    pub(in crate::decode) fn prepare_source(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &FrameSource,
+        ctx: &egui::Context,
+        viewport: ViewportId,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            // Frame generation is rare: with it off for this stream, and not requested anywhere, this is two loads.
+            if source.fg().wanted() || self.fg.active() || super::fg::local_source() {
+                let enc = encoder_id(encoder);
+                let mut prep = Prep { device, queue, encoder, kit: &self.kit, ctx, viewport, now: Instant::now(), enc };
+                if let Outcome::Handled = self.fg.prepare(&mut prep, source) {
+                    return;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (encoder, ctx, viewport);
         let now = Instant::now();
         self.streams.retain(|s| s.source.strong_count() > 0 && now.duration_since(s.last_used) < STREAM_IDLE_EVICT);
         let key = Arc::as_ptr(&source.0);
@@ -411,8 +496,11 @@ fn params_bytes(frame: &DecodedFrame, srgb_target: bool) -> [u8; PARAMS_SIZE as 
 }
 
 /// The paint callback one [`VideoView`] adds per frame.
-struct VideoCallback {
-    source: FrameSource,
+pub(in crate::decode) struct VideoCallback {
+    pub(in crate::decode) source: FrameSource,
+    /// For frame generation's repaint requests (its paint loop runs at the display's refresh).
+    pub(in crate::decode) ctx: egui::Context,
+    pub(in crate::decode) viewport: ViewportId,
 }
 
 impl egui_wgpu::CallbackTrait for VideoCallback {
@@ -421,11 +509,11 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
+        egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         match resources.get_mut::<VideoRenderer>() {
-            Some(renderer) => renderer.prepare_source(device, queue, &self.source),
+            Some(renderer) => renderer.prepare_source(device, queue, egui_encoder, &self.source, &self.ctx, self.viewport),
             None => warn_unregistered(),
         }
         Vec::new()
@@ -438,7 +526,11 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
         resources: &egui_wgpu::CallbackResources,
     ) {
         let Some(renderer) = resources.get::<VideoRenderer>() else { return };
-        let Some(bind_group) = renderer.bind_group_for(&self.source) else { return };
+        #[cfg(target_os = "linux")]
+        let fg_group = renderer.fg.show_group(&self.source);
+        #[cfg(not(target_os = "linux"))]
+        let fg_group: Option<&wgpu::BindGroup> = None;
+        let Some(bind_group) = fg_group.or_else(|| renderer.bind_group_for(&self.source)) else { return };
         // Unclamped viewport (egui's default is clamped to the screen, which
         // would squash a partially off-screen video); egui's scissor clips.
         let ppp = info.pixels_per_point;
@@ -449,6 +541,13 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
             return;
         }
         render_pass.set_viewport(x, y, w, h, 0.0, 1.0);
+        #[cfg(target_os = "linux")]
+        if fg_group.is_some() {
+            render_pass.set_pipeline(&renderer.rgba_pipeline);
+            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.draw(0..4, 0..1);
+            return;
+        }
         render_pass.set_pipeline(&renderer.pipeline);
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.draw(0..4, 0..1);
@@ -564,7 +663,7 @@ impl VideoView {
         let pan = egui::vec2((pan.x * ppp).round() / ppp, (pan.y * ppp).round() / ppp);
         let video = fit_rect(rect, egui::vec2(w as f32, h as f32), fit, ui.ctx().pixels_per_point()).translate(pan);
         if video.width() > 0.0 && video.height() > 0.0 {
-            painter.add(egui_wgpu::Callback::new_paint_callback(video, VideoCallback { source: self.source.clone() }));
+            painter.add(egui_wgpu::Callback::new_paint_callback(video, VideoCallback { source: self.source.clone(), ctx: ui.ctx().clone(), viewport: ui.ctx().viewport_id() }));
         }
         video
     }
