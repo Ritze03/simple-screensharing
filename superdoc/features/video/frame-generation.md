@@ -4,7 +4,7 @@ A Linux viewer adds pictures between the real ones of a stream so that a 60 fps 
 The sharer helps by sending *motion data* (the block motion of every pair of consecutive streamed frames); the viewer's GPU
 synthesises the in-between pictures from it. Part of the video pipeline hub (`superdoc/features/video-pipeline.md`). Wire format:
 `architecture/protocol-spec.md` §4.1.2 (capability and handshake) and §6.8 (payload). Row 241 (sharer, wire), row 242 (viewer, UI,
-presentation mode), 2026-12-15, on branch `dev-test-framegen`.
+presentation mode), 2026-12-15.
 
 ## What it is, in one paragraph
 
