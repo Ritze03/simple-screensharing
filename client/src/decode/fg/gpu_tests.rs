@@ -278,16 +278,19 @@ fn library_on_the_wgpu_device_is_valid_and_generates_between_real_frames() {
     eprintln!("B: {} steps, {} within 2 +- 1.2 px; first steps {:?}", steps.len(), smooth, &steps[..steps.len().min(12)]);
     assert!(smooth * 10 >= steps.len() * 9, "output moves evenly (generated frames sit between the real ones)");
 
-    // generated frames differ from both neighbours: three consecutive captures
+    // consecutive outputs differ from each other (the generated ones from both real neighbours): paint 8 in a row at
+    // the stream's pace and count the neighbours that differ clearly (a paint can legitimately show the same output)
     let mut imgs = Vec::new();
-    for tick in 0..3 {
+    for tick in 0..8u32 {
         std::thread::sleep(TICK);
         if tick % 2 == 0 {
-            a.0.publish(frame(W, H, 5000 + tick as u64, 60 + tick as u32 * SPEED));
+            a.0.publish(frame(W, H, 5000 + u64::from(tick), 60 + tick * SPEED));
         }
         imgs.push(rig.paint(&a, true).unwrap());
     }
-    assert!(max_diff(&imgs[0], &imgs[1]) > 20 && max_diff(&imgs[1], &imgs[2]) > 20, "consecutive outputs differ");
+    let differing = imgs.windows(2).filter(|w| max_diff(&w[0], &w[1]) > 20).count();
+    eprintln!("B: {differing} of 7 consecutive output pairs differ");
+    assert!(differing >= 5, "consecutive outputs differ ({differing} of 7)");
 
     // ---- C. the sender's motion path (zero-motion fake packets: the import path and the exact-PTS pairing) ----
     a.set_frame_generation(false);

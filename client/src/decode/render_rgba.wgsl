@@ -19,10 +19,8 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     let x = f32(i & 1u);
     let y = f32((i >> 1u) & 1u);
-    var out: VsOut;
-    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    out.tc = vec2<f32>(x, y);
-    return out;
+    // (built in one expression: a local `var` of this struct trips the Vulkan validation layer's spirv-val)
+    return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
 }
 
 fn linear_from_srgb(c: vec3<f32>) -> vec3<f32> {

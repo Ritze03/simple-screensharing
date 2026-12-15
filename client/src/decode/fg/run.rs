@@ -259,6 +259,11 @@ impl FgManager {
         self.run.as_ref().map_or(0, |r| r.c.missing_pairs)
     }
 
+    /// A dev switch turns frame generation on by itself (`SSS_FG_SOURCE=local`, `SSS_FG_FAKE_MOTION`).
+    pub(in crate::decode) fn auto(&self) -> bool {
+        self.hooks.local || self.hooks.fake_motion
+    }
+
     /// A stream currently has (or is getting) frame generation.
     pub(in crate::decode) fn active(&self) -> bool {
         self.run.is_some() || !self.retired.is_empty()
@@ -278,7 +283,7 @@ impl FgManager {
     pub(in crate::decode) fn prepare(&mut self, p: &mut Prep<'_>, source: &FrameSource) -> Outcome {
         self.sweep(p);
         let fg = source.fg();
-        if self.hooks.local && self.run.is_none() && !fg.wanted() && vsync_presentation() && source.latest().is_some() && !fg.auto_tried() {
+        if (self.hooks.local || self.hooks.fake_motion) && self.run.is_none() && !fg.wanted() && vsync_presentation() && source.latest().is_some() && !fg.auto_tried() {
             tracing::info!("frame generation: SSS_FG_SOURCE=local, switching it on for the first stream that is painted");
             source.set_frame_generation(true);
         }
@@ -720,7 +725,8 @@ impl Run {
             shared: source.shared_weak(),
             key: key_of(source),
             phase: Phase::Waiting,
-            local: hooks.local,
+            // SSS_FG_FAKE_MOTION wins: it exists to run the sender-motion path (import, pairing) without a sender
+            local: hooks.local && !hooks.fake_motion,
             driver: None,
             last_drive: None,
             last_seen: now,

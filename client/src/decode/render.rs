@@ -362,7 +362,7 @@ impl VideoRenderer {
         #[cfg(target_os = "linux")]
         {
             // Frame generation is rare: with it off for this stream, and not requested anywhere, this is two loads.
-            if source.fg().wanted() || self.fg.active() || super::fg::local_source() {
+            if source.fg().wanted() || self.fg.active() || self.fg.auto() {
                 let enc = encoder_id(encoder);
                 let mut prep = Prep { device, queue, encoder, kit: &self.kit, ctx, viewport, now: Instant::now(), enc };
                 if let Outcome::Handled = self.fg.prepare(&mut prep, source) {
