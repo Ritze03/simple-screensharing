@@ -11,7 +11,7 @@
 //! to change it, that a restart is needed) is the item's tooltip.
 
 use egui::Ui;
-use simple_screensharing_client::decode::{FgReason, FgStatus};
+use simple_screensharing_client::decode::{FgReason, FgStats, FgStatus};
 use simple_screensharing_client::motion::{Blocker, OfferState};
 use simple_screensharing_client::session::{CaptureSourceId, FgBlock, FgView};
 
@@ -24,6 +24,9 @@ pub const SUPPORTED: bool = cfg!(target_os = "linux");
 
 // ---------------------------------------------------------------------------------------------------------------- streamer
 
+/// The streamer's tip (`ui.framegen.offer_tip`): what it does, the limits, the upload, and what the viewer's display needs.
+const OFFER_TIP: &str = "Lets viewers on Linux turn on frame generation: their app makes the picture smoother.\nWorks up to %{max} fps and needs your graphics card to encode the video. Higher fps needs more of your graphics card; if it cannot keep up, some generated pictures are left out, the video itself is not slowed down.\nWhile at least one viewer uses it, you upload extra, once however many viewers use it, on top of your bitrate limit: about 2 Mbit/s at 60 fps, about 4 Mbit/s at 120 fps.\nThe viewer's display must run at least 10 % faster than your stream (a 120 fps stream needs about 132 Hz or more), otherwise they see the normal stream.";
+
 /// A banner line under the switch: (is it a warning, text).
 pub(super) type Line = (bool, String);
 
@@ -33,7 +36,7 @@ pub(super) fn blocker_text(b: &Blocker) -> String {
         Blocker::NotLinux => tr("ui.framegen.blk_not_linux", "Only available on Linux."),
         Blocker::FpsTooHigh { fps } => tr_with(
             "ui.framegen.blk_fps",
-            "Not possible at %{fps} fps. Choose 75 fps or less.",
+            "Not possible at %{fps} fps. Choose %{max} fps or less.",
             &[("fps", &fps.to_string()), ("max", &simple_screensharing_client::motion::MAX_FPS.to_string())],
         ),
         Blocker::NoDmabufPath(_) => tr(
@@ -65,9 +68,9 @@ pub(super) fn offer_line(on: bool, live: bool, state: Option<&OfferState>, block
         (Some(OfferState::Active { viewers }), _) => Some((
             false,
             if *viewers == 1 {
-                tr("ui.framegen.active_one", "1 viewer uses it. About 2 Mbit/s of extra upload.")
+                tr("ui.framegen.active_one", "1 viewer uses it. About 2 Mbit/s of extra upload at 60 fps, up to about double at 120.")
             } else {
-                tr_with("ui.framegen.active_many", "%{n} viewers use it. About 2 Mbit/s of extra upload.", &[("n", &viewers.to_string())])
+                tr_with("ui.framegen.active_many", "%{n} viewers use it. About 2 Mbit/s of extra upload at 60 fps, up to about double at 120.", &[("n", &viewers.to_string())])
             },
         )),
         // Off: say it, and what would stop it, so the reason is known before the switch is flipped.
@@ -88,10 +91,7 @@ pub(super) fn offer_card(ui: &mut Ui, cx: &Cx, capture: CaptureSourceId, target:
     };
     widgets::card(ui, &tr("ui.framegen.card", "Frame generation"), None, |ui| {
         let mut v = on;
-        let tip = tr(
-            "ui.framegen.offer_tip",
-            "Lets viewers on Linux turn on frame generation: their app makes the picture smoother. While at least one viewer uses it, you upload about 2 Mbit/s extra, once however many viewers use it, on top of your bitrate limit. Works up to 75 fps and needs your graphics card to encode the video.",
-        );
+        let tip = tr_with("ui.framegen.offer_tip", OFFER_TIP, &[("max", &simple_screensharing_client::motion::MAX_FPS.to_string())]);
         let label = tr("ui.framegen.offer_check", "Offer motion data");
         let r = widgets::ctrl_row(ui, &tr("ui.framegen.offer_label", "Motion data"), Some(&tip), |ui| widgets::checkbox(ui, &mut v, &label));
         drive_dump::rect(|| "motion.offer".into(), r.rect);
@@ -168,6 +168,12 @@ pub(super) fn viewer_texts(v: &FgView) -> (String, String) {
         }
         return match v.status {
             // The numbers come once per stats window (about 5 s): until the first one is in, "0 -> 0 fps +0 ms" would be a lie.
+            // Running but nothing to add: the display is not 10 % faster than the stream (the pacer's `too_slow`). Said plainly
+            // instead of an "On" that does nothing; derived from the numbers the UI already has (`refresh_hz`, `real_in_fps`).
+            FgStatus::Running if display_too_slow(&v.stats) => (
+                tr("ui.framegen.v_slow", "Your display is too slow for it"),
+                tr("ui.framegen.v_slow_tip", "Your display runs less than 10 % faster than this stream, so there is nothing to add and you see the normal stream. A 120 fps stream needs a display of about 132 Hz or more."),
+            ),
             FgStatus::Running if v.stats.out_fps > 0.0 => {
                 let line = stats_text(v);
                 (line.clone(), line)
@@ -179,9 +185,18 @@ pub(super) fn viewer_texts(v: &FgView) -> (String, String) {
         Some(b) => block_texts(b),
         None => (
             tr("ui.framegen.v_off", "Makes the picture smoother"),
-            tr("ui.framegen.v_off_tip", "Makes this stream look smoother by adding pictures in between. Adds a little delay."),
+            tr(
+                "ui.framegen.v_off_tip",
+                "Makes this stream look smoother by adding pictures in between. Adds a little delay.\nYour display must run at least 10 % faster than the stream (a 120 fps stream needs about 132 Hz or more), otherwise you see the normal stream.\nYour choice is remembered: streams you watch later start with it.",
+            ),
         ),
     }
+}
+
+/// The measured display refresh is under 1.1 x the stream's frame rate (as the pacer decides it, `decode/fg/run.rs`), so no picture is
+/// generated. Needs a first stats window (`real_in_fps`, `refresh_hz` both known).
+pub(super) fn display_too_slow(s: &FgStats) -> bool {
+    s.real_in_fps > 0.0 && s.refresh_hz > 0.0 && s.refresh_hz < s.real_in_fps * 1.1
 }
 
 /// "On · 60 → 120 fps · +20 ms" (the numbers of a running stream).
@@ -195,6 +210,27 @@ pub(super) fn stats_text(v: &FgView) -> String {
             ("ms", &format!("{:.0}", v.stats.delay_ms)),
         ],
     )
+}
+
+/// Whether frame generation really runs with numbers in (the overlay shows them only then: before the first stats window "0 → 0 fps"
+/// would be a lie). Pure, for tests.
+pub(super) fn running(v: &FgView) -> bool {
+    v.wish && !v.waiting_for_motion && v.status == FgStatus::Running && v.stats.out_fps > 0.0
+}
+
+/// "60 → 120 fps": the real frame rate next to the rate shown, the overlay's short form of [`stats_text`] (no delay).
+pub(super) fn fps_pair(real: f64, shown: f64) -> String {
+    format!("{real:.0} → {shown:.0} fps")
+}
+
+/// The overlay's fps text while frame generation runs on `key` (`real` = decoded, `shown` = presented fps, both live counters;
+/// the latter counts every generated picture). `None` when it is off, starting or not supported: the overlay is then as before.
+pub(super) fn overlay_fps(cx: &Cx, key: StreamKey, real: f64, shown: f64) -> Option<String> {
+    if !SUPPORTED {
+        return None;
+    }
+    let v = cx.state.frame_generation_view(key.0, key.1, key.2)?;
+    running(&v).then(|| fps_pair(real, shown))
 }
 
 /// The "Frame generation" item of a watched stream's `⋯` menu (Linux). The menu stays open on a click so the state it
@@ -274,6 +310,29 @@ mod tests {
         // Off with a blocker says why it would not work, without alarm.
         let (warn, t) = line(false, true, Some(OfferState::Off), Some(Blocker::FpsTooHigh { fps: 120 }));
         assert!(!warn && t.starts_with("Off.") && t.contains("120"));
+    }
+
+    #[test]
+    fn a_display_that_is_too_slow_says_so_instead_of_on() {
+        let mut v = view(true, None, FgStatus::Running, false);
+        v.stats.refresh_hz = 60.0;
+        let (s, t) = viewer_texts(&v);
+        assert!(s.contains("too slow") && t.contains("132 Hz"), "{s} / {t}");
+        v.stats.refresh_hz = 144.0;
+        assert!(viewer_texts(&v).0.starts_with("On"));
+        assert!(!display_too_slow(&FgStats::default()), "no numbers yet: not too slow");
+    }
+
+    #[test]
+    fn the_overlay_pair_shows_only_while_it_runs() {
+        assert_eq!(fps_pair(60.2, 119.6), "60 → 120 fps");
+        assert!(running(&view(true, None, FgStatus::Running, false)));
+        assert!(!running(&view(false, None, FgStatus::Running, false)), "off");
+        assert!(!running(&view(true, None, FgStatus::Starting, false)), "starting");
+        assert!(!running(&view(true, None, FgStatus::Running, true)), "waiting for motion data");
+        let mut early = view(true, None, FgStatus::Running, false);
+        early.stats = FgStats::default();
+        assert!(!running(&early), "no numbers yet");
     }
 
     #[test]

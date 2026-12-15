@@ -89,7 +89,24 @@ pub(super) struct Nums {
     pub res: String,
     pub fps: String,
     pub rate: String,
+    /// Frame generation runs: `fps` is the pair "60 → 120 fps" ([`crate::ui::framegen::fps_pair`]) and gets a wider slot; `fps_short`
+    /// ("→ 120 fps") is what is left of it when even the fps slot does not fit as a pair.
+    pub fg: bool,
+    pub fps_short: String,
+    /// Only the fps (no resolution, no bitrate): "Show stats" is off but frame generation runs, whose numbers show by themselves.
+    pub fps_only: bool,
 }
+
+impl Nums {
+    fn empty() -> Self {
+        Nums { res: String::new(), fps: String::new(), rate: String::new(), fg: false, fps_short: String::new(), fps_only: false }
+    }
+}
+
+/// What the fps slot reserves room for while frame generation runs.
+const RESERVE_FG_FPS: &str = "999 → 999 fps";
+/// And its short form.
+const RESERVE_FG_SHORT: &str = "→ 999 fps";
 
 /// What the stats slots reserve room for: the biggest resolution, a 3-digit frame rate, 10+ Mbps. The pill is
 /// as wide as these, not as the current values, so it never jitters as a number gains a digit (D1).
@@ -121,8 +138,26 @@ pub(super) fn name_tag(ui: &Ui, rect: Rect, max_w: f32, icon: &str, icon_col: Co
     let (nw, lw) = (text_width(ui, name, nf.clone(), 0.0).ceil(), text_width(ui, &label, lf.clone(), 0.0).ceil());
     let lead = 7.0 + 15.0 + 6.0;
     let base = lead + nw + if lw > 0.0 { 6.0 + lw } else { 0.0 } + 9.0;
-    let widths = (text_width(ui, RESERVE.0, mf.clone(), 0.0).ceil(), text_width(ui, RESERVE.1, mf.clone(), 0.0).ceil(), text_width(ui, RESERVE.2, mf.clone(), 0.0).ceil());
-    let fields = nums.and_then(|_| stats_fields(max_w - base, widths));
+    let mut widths = (text_width(ui, RESERVE.0, mf.clone(), 0.0).ceil(), text_width(ui, RESERVE.1, mf.clone(), 0.0).ceil(), text_width(ui, RESERVE.2, mf.clone(), 0.0).ceil());
+    // Shortening order with frame generation: the pair first keeps its room (resolution and bitrate go before it, as always), then
+    // "→ 120 fps", then nothing.
+    let mut short_fps = false;
+    let mut fields = None;
+    if let Some(n) = nums {
+        if n.fg {
+            let (long, short) = (text_width(ui, RESERVE_FG_FPS, mf.clone(), 0.0).ceil(), text_width(ui, RESERVE_FG_SHORT, mf.clone(), 0.0).ceil());
+            let fit = |w: (f32, f32, f32)| if n.fps_only { (theme::S2 + w.1 <= max_w - base).then_some((false, false)) } else { stats_fields(max_w - base, w) };
+            widths.1 = long;
+            fields = fit(widths);
+            if fields.is_none() {
+                widths.1 = short;
+                short_fps = true;
+                fields = fit(widths);
+            }
+        } else {
+            fields = if n.fps_only { (theme::S2 + widths.1 <= max_w - base).then_some((false, false)) } else { stats_fields(max_w - base, widths) };
+        }
+    }
     let num_w = fields.map_or(0.0, |(res, rate)| {
         theme::S2 * (1.0 + f32::from(res) + f32::from(rate)) + widths.1 + if res { widths.0 } else { 0.0 } + if rate { widths.2 } else { 0.0 }
     });
@@ -150,7 +185,7 @@ pub(super) fn name_tag(ui: &Ui, rect: Rect, max_w: f32, icon: &str, icon_col: Co
         if res {
             slot(&n.res, widths.0);
         }
-        slot(&n.fps, widths.1);
+        slot(if short_fps { &n.fps_short } else { &n.fps }, widths.1);
         if rate {
             slot(&n.rate, widths.2);
         }
@@ -182,7 +217,18 @@ pub(super) fn video_tile(ui: &mut Ui, cx: &Cx, key: StreamKey, s: &Spot, between
             (_, true, false) => ("volume_off", theme::DANGER),
             (_, true, true) => ("volume_up", theme::TEXT_DIM),
         };
-        let nums = (s.stats && s.hovered).then(|| stream_nums(cx, key));
+        // The numbers show on hover with "Show stats"; while frame generation runs, the fps pair shows on hover without it too.
+        let fg_wish = crate::ui::framegen::SUPPORTED && cx.session(key.0).is_some_and(|r| r.frame_generation_wish(key.1, key.2));
+        let nums = (s.hovered && (s.stats || fg_wish)).then(|| stream_nums(cx, key)).and_then(|(mut n, tip)| {
+            if s.stats {
+                Some((n, tip))
+            } else if n.fg {
+                n.fps_only = true;
+                Some((n, tip))
+            } else {
+                None
+            }
+        });
         let max_w = s.rect.width() - 2.0 * theme::S2 - if s.hovered { TOOLS_RESERVE } else { 0.0 };
         let tag = name_tag(ui, s.rect, max_w, icon, col, &name, &label, nums.as_ref().map(|n| &n.0));
         drive_dump::rect(|| format!("tag.{}", s.n), tag);
@@ -195,11 +241,16 @@ pub(super) fn video_tile(ui: &mut Ui, cx: &Cx, key: StreamKey, s: &Spot, between
 
 /// The numbers of a watched stream and the tooltip that adds what the pill has no room for.
 fn stream_nums(cx: &Cx, key: StreamKey) -> (Nums, String) {
-    let Some(entry) = cx.videos.get(key) else { return (Nums { res: String::new(), fps: String::new(), rate: String::new() }, String::new()) };
+    let Some(entry) = cx.videos.get(key) else { return (Nums::empty(), String::new()) };
     let stats = entry.view.lock().unwrap().source().stats();
     let kbps = cx.session(key.0).and_then(|s| s.watches.lock().unwrap().get(&(key.1, key.2)).map(|w| w.decoder.lock().unwrap().received_bitrate_kbps())).unwrap_or(0.0);
     let res = cx.videos.frame_size(key).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
-    let nums = Nums { res: res.clone(), fps: format!("{:.0} fps", stats.decoded_fps), rate: fmt_kbps(kbps) };
+    // With frame generation running the fps slot reads "60 → 120 fps" (real → shown), in every state of "Show stats".
+    let pair = crate::ui::framegen::overlay_fps(cx, key, stats.decoded_fps, stats.presented_fps);
+    let nums = match pair {
+        Some(pair) => Nums { res: res.clone(), fps: pair, rate: fmt_kbps(kbps), fg: true, fps_short: format!("→ {:.0} fps", stats.presented_fps), fps_only: false },
+        None => Nums { res: res.clone(), fps: format!("{:.0} fps", stats.decoded_fps), rate: fmt_kbps(kbps), ..Nums::empty() },
+    };
     let codec = stats.info.codec.map(|c| c.name()).unwrap_or("—");
     let dec = stats.info.decoder_name.as_deref().unwrap_or("—");
     let tip = tr_with(
@@ -647,8 +698,8 @@ mod tests {
                 assert!((reserve("1920×1080") - reserve("9999×9999")).abs() < 0.01, "a tabular font: the resolution slot is the same width for any digits");
                 // The pill's width does not depend on the numbers.
                 let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 300.0));
-                let small = Nums { res: "640×360".into(), fps: "5 fps".into(), rate: "640 kbps".into() };
-                let big = Nums { res: "9999×9999".into(), fps: "999 fps".into(), rate: "99.9 Mbps".into() };
+                let small = Nums { res: "640×360".into(), fps: "5 fps".into(), rate: "640 kbps".into(), ..Nums::empty() };
+                let big = Nums { res: "9999×9999".into(), fps: "999 fps".into(), rate: "99.9 Mbps".into(), ..Nums::empty() };
                 let a = name_tag(ui, rect, 800.0, "volume_up", theme::TEXT, "Ritze", "Screen", Some(&small));
                 let b = name_tag(ui, rect, 800.0, "volume_up", theme::TEXT, "Ritze", "Screen", Some(&big));
                 assert_eq!(a.width(), b.width(), "same pill for small and big numbers");
