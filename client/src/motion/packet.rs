@@ -35,6 +35,8 @@ pub fn to_wire(f: &fg::Field, width: u32, height: u32) -> Option<wire::Field> {
         // HUD evidence is not sent (the viewer assumes every block); the plane stays absent
         hud: [Vec::new(), Vec::new()],
         camera: f.camera.valid.then_some(f.camera.aff),
+        // (the caller adds what changed in the interface mask, in sending order)
+        ui: None,
     })
 }
 

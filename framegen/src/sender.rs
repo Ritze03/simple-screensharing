@@ -2,6 +2,7 @@ use crate::error::{Error, vk_err};
 use crate::ffi::*;
 use crate::field::Field;
 use crate::gpu::Context;
+use crate::ui::ui_stride;
 pub use crate::gpu::GpuSelector;
 use ash::vk::{self, Handle};
 use std::os::fd::{AsRawFd, RawFd};
@@ -17,13 +18,15 @@ pub struct SenderConfig {
     /// A file the Vulkan pipeline cache is loaded from and saved to (creating all pipelines takes hundreds of ms without it). Missing / corrupt = a
     /// cold start; written once after the pipelines exist. Atomic (temp file + rename).
     pub pipeline_cache: Option<PathBuf>,
+    /// Also search every frame for the interface (HUD, crosshair): see [`Sender::ui_mask`]. Costs 16 bytes of GPU memory per pixel.
+    pub ui: bool,
     /// Enable the validation layer if installed (tests).
     pub validation: bool,
 }
 
 impl Default for SenderConfig {
     fn default() -> Self {
-        SenderConfig { gpu: GpuSelector::Any, pipeline_cache: None, validation: false }
+        SenderConfig { gpu: GpuSelector::Any, pipeline_cache: None, ui: true, validation: false }
     }
 }
 
@@ -98,6 +101,9 @@ pub struct Sender {
     cur: usize,
     have_prev: bool,
     out: Option<HostBuf>,
+    ui: bool,
+    ui_out: Option<HostBuf>,
+    mask: Vec<u32>,
     staging: Option<HostBuf>,
     field_words: usize,
     grid: (u16, u16),
@@ -152,6 +158,9 @@ impl Sender {
             cur: 0,
             have_prev: false,
             out: None,
+            ui: cfg.ui,
+            ui_out: None,
+            mask: Vec::new(),
             staging: None,
             field_words: 0,
             grid: (0, 0),
@@ -187,6 +196,12 @@ impl Sender {
     /// Forgets the previous frame: the next call returns `Ok(None)`.
     pub fn reset(&mut self) {
         self.have_prev = false;
+    }
+
+    /// The interface pixels of the newest frame, found on every frame given so far (`None` without [`SenderConfig::ui`] or before the first frame).
+    /// One bit per pixel ([`ui_stride`]). A pixel counts after 8 still frames and stops after 4 that changed; one that changed against the frame before is left out.
+    pub fn ui_mask(&self) -> Option<&[u32]> {
+        self.ui_out.is_some().then_some(&self.mask[..])
     }
 
     /// Turns the library's GPU timestamps on (the next estimate is profiled).
@@ -232,7 +247,7 @@ impl Sender {
         if self.h.is_null() {
             let table = self.ctx.lib_table(self.cache);
             let mut err = [0 as c_char; 256];
-            let hh = unsafe { fgc_create(&table, w, h, fmt, err.as_mut_ptr(), err.len()) };
+            let hh = unsafe { fgc_create(&table, w, h, fmt, self.ui as i32, 0.0, err.as_mut_ptr(), err.len()) };
             if hh.is_null() {
                 let b: Vec<u8> = err.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
                 return Err(Error::Library(String::from_utf8_lossy(&b).into_owned()));
@@ -248,6 +263,11 @@ impl Sender {
         }
         self.free_host_bufs();
         self.out = Some(self.alloc_host(bytes.max(64), vk::BufferUsageFlags::TRANSFER_DST)?);
+        if self.ui {
+            let bytes = unsafe { fgc_ui_plane_bytes(self.h) };
+            self.ui_out = Some(self.alloc_host(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?);
+            self.mask = vec![0; ui_stride(w) * h as usize];
+        }
         self.field_words = (bytes / 4) as usize;
         self.grid = (gw as u16, gh as u16);
         for _ in 0..2 {
@@ -317,6 +337,9 @@ impl Sender {
 
     fn free_host_bufs(&mut self) {
         if let Some(b) = self.out.take() {
+            self.free_host(b);
+        }
+        if let Some(b) = self.ui_out.take() {
             self.free_host(b);
         }
         if let Some(b) = self.staging.take() {
@@ -628,9 +651,13 @@ impl Sender {
                 .collect();
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &post);
             let mut estimated = true;
-            if have_prev {
+            fgc_begin_frame(self.h);
+            if let Some(o) = &self.ui_out {
+                // every frame, also the first after a gap: a pixel that looks the same on both sides of the gap is still
+                estimated = fgc_ui_export(self.h, cb.as_raw(), frame(&self.slots[cur]), o.buf.as_raw()) != 0;
+            }
+            if have_prev && estimated {
                 let prev = &self.slots[1 - cur];
-                fgc_begin_frame(self.h);
                 let out = self.out.as_ref().unwrap();
                 estimated = fgc_estimate_export(self.h, cb.as_raw(), frame(prev), frame(&self.slots[cur]), out.buf.as_raw(), 0, 1) != 0;
             }
@@ -658,6 +685,10 @@ impl Sender {
             }
         }
         self.slots[cur].fresh = false;
+        if let Some(o) = &self.ui_out {
+            let n = self.mask.len();
+            self.mask.copy_from_slice(unsafe { std::slice::from_raw_parts(o.ptr as *const u32, n) });
+        }
         self.cur = 1 - cur;
         let was_prev = self.have_prev;
         self.have_prev = true;

@@ -1,6 +1,7 @@
 use crate::error::{Error, vk_err};
 use crate::ffi::*;
 use crate::field::Field;
+use crate::ui::{UiSource, ui_stride};
 use ash::vk::{self, Handle};
 use std::os::raw::c_char;
 
@@ -22,7 +23,7 @@ struct Staging {
 
 /// The frame-generation library recorded on a Vulkan device that belongs to somebody else (the client's wgpu device).
 ///
-/// The preset is fixed: V3.5, Fluidity blend, flow scale 4, no UI protection, library-default HUD protection; views are `R8G8B8A8_UNORM`.
+/// The preset is fixed: V3.5, Fluidity blend, flow scale 4, HUD bonus 2.5; UI protection as the [`UiSource`] given to `new` says; views are `R8G8B8A8_UNORM`.
 ///
 /// # Rules (the caller keeps them; every function below that records is `unsafe` for that reason)
 /// * **Creation is slow** (pipeline creation, hundreds of ms): call [`Viewer::new`] on a worker thread, never on the UI thread. The `Viewer` is
@@ -38,6 +39,9 @@ struct Staging {
 /// * **Retirement:** `resize` and `drop` free GPU resources the earlier records use: every command buffer recorded through this `Viewer` must have
 ///   finished executing (fence / `device_wait_idle`) first. `estimate_import` copies the field into one of [`FIELD_RING`](Viewer::FIELD_RING)
 ///   host-visible buffers in turn: at most that many imports may be un-retired at a time.
+/// * **UI protection:** with [`UiSource::Mask`] call [`import_ui`](Viewer::import_ui) before each pair's estimate, in the same command buffer (or
+///   [`no_ui`](Viewer::no_ui) when there is nothing to import); with [`UiSource::Search`] call [`observe`](Viewer::observe) once per new real frame, in
+///   order, also for frames no pair is made of. `prev` / `curr` then also need STORAGE usage.
 /// * **Estimate, then synth:** `synth` uses the latest estimate and must get the same `prev`/`curr` views; it fails (returns `Err`) otherwise.
 pub struct Viewer {
     h: *mut Fgc,
@@ -51,6 +55,9 @@ pub struct Viewer {
     ring: Vec<Staging>,
     ring_pos: usize,
     export: Option<Staging>,
+    ui: UiSource,
+    ui_ring: Vec<Staging>,
+    ui_pos: usize,
     timestamp_period: f32,
 }
 
@@ -80,10 +87,11 @@ impl Viewer {
         width: u32,
         height: u32,
         pipeline_cache: Option<vk::PipelineCache>,
+        ui: UiSource,
     ) -> Result<Viewer, Error> {
         let table = crate::gpu::raw_table(instance, phys, device, pipeline_cache.unwrap_or(vk::PipelineCache::null()));
         let mut err = [0 as c_char; 256];
-        let h = unsafe { fgc_create(&table, width, height, VIEW_FORMAT, err.as_mut_ptr(), err.len()) };
+        let h = unsafe { fgc_create(&table, width, height, VIEW_FORMAT, (ui != UiSource::Off) as i32, if let UiSource::Search { threshold } = ui { threshold } else { 0.0 }, err.as_mut_ptr(), err.len()) };
         if h.is_null() {
             return Err(Error::Library(cstr(&err)));
         }
@@ -101,6 +109,9 @@ impl Viewer {
             ring: Vec::new(),
             ring_pos: 0,
             export: None,
+            ui,
+            ui_ring: Vec::new(),
+            ui_pos: 0,
             timestamp_period: period,
         };
         v.after_size()?;
@@ -122,6 +133,14 @@ impl Viewer {
             self.ring.push(s);
         }
         self.ring_pos = 0;
+        if self.ui == UiSource::Mask {
+            let bytes = unsafe { fgc_ui_plane_bytes(self.h) };
+            for _ in 0..FIELD_RING {
+                let s = self.alloc_staging(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+                self.ui_ring.push(s);
+            }
+        }
+        self.ui_pos = 0;
         if let Some(e) = self.export.take() {
             self.free_one(e);
         }
@@ -173,7 +192,7 @@ impl Viewer {
     }
 
     fn free_ring(&mut self) {
-        let ring: Vec<Staging> = self.ring.drain(..).collect();
+        let ring: Vec<Staging> = self.ring.drain(..).chain(self.ui_ring.drain(..)).collect();
         for s in ring {
             self.free_one(s);
         }
@@ -244,6 +263,54 @@ impl Viewer {
             return Err(Error::Library("import refused (no size held, views null, or more than 32 estimates since begin_frame)".into()));
         }
         Ok(())
+    }
+
+    /// Records the masks of a pair from the streamer's `mask` (one bit per pixel, [`ui_stride`]) ([`UiSource::Mask`]), before the pair's estimate. Copied at once, like a field.
+    /// `rim_threshold`: see [`RIM_THRESHOLD`](Viewer::RIM_THRESHOLD).
+    ///
+    /// # Safety
+    /// As [`estimate_local`](Viewer::estimate_local); the views also need STORAGE usage.
+    pub unsafe fn import_ui(&mut self, cb: vk::CommandBuffer, prev: vk::ImageView, curr: vk::ImageView, mask: &[u32], rim_threshold: f32) -> Result<(), Error> {
+        if mask.len() != ui_stride(self.width) * self.height as usize || self.ui_ring.is_empty() {
+            return Err(Error::InvalidField("a UI mask of another size, or not created for one".into()));
+        }
+        let s = &self.ui_ring[self.ui_pos];
+        unsafe { std::ptr::copy_nonoverlapping(mask.as_ptr(), s.ptr, mask.len()) };
+        let buf = s.buf.as_raw();
+        self.ui_pos = (self.ui_pos + 1) % self.ui_ring.len();
+        // `prev` gets the same mask: it only says which of its pixels are interface, so that the warp does not smear them
+        let ok = unsafe { fgc_ui_import(self.h, cb.as_raw(), frame(prev), frame(curr), buf, rim_threshold) != 0 && fgc_ui_import(self.h, cb.as_raw(), frame(curr), frame(prev), buf, rim_threshold) != 0 };
+        if !ok {
+            return Err(Error::Library("UI import refused (no size held, or the descriptor ring is full)".into()));
+        }
+        Ok(())
+    }
+
+    /// How much a pixel of the 1 px rim around the interface may differ between the two decoded frames and still be pasted (8-bit levels).
+    pub const RIM_THRESHOLD: f32 = 12.0;
+
+    /// The next pair of these views has no masks: it is interpolated unprotected.
+    pub fn no_ui(&mut self, prev: vk::ImageView, curr: vk::ImageView) {
+        unsafe {
+            fgc_ui_forget(self.h, frame(prev));
+            fgc_ui_forget(self.h, frame(curr));
+        }
+    }
+
+    /// Records the search for still pixels on a new real frame ([`UiSource::Search`]).
+    ///
+    /// # Safety
+    /// As [`estimate_local`](Viewer::estimate_local).
+    pub unsafe fn observe(&mut self, cb: vk::CommandBuffer, view: vk::ImageView) -> Result<(), Error> {
+        if unsafe { fgc_ui_observe(self.h, cb.as_raw(), frame(view)) } == 0 {
+            return Err(Error::Library("observe refused (no size held, or the descriptor ring is full)".into()));
+        }
+        Ok(())
+    }
+
+    /// Where this viewer's masks come from.
+    pub fn ui_source(&self) -> UiSource {
+        self.ui
     }
 
     /// Test / dev aid: records an estimate with the library's own search on `prev` / `curr` that also exports its block field (what a sender would

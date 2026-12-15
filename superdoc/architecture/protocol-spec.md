@@ -792,7 +792,8 @@ directories older than 14 days are deleted** (at start, then hourly).
 The plaintext of a datagram of a `StreamKind::Motion` stream (§4.1.2) is the usual §6.4 layout with a motion packet in place of the
 codec data: `pts` (u64 BE, the wire PTS of the video frame `curr` the packet belongs to) followed by the packet below. The packet
 codec is `protocol/src/motion.rs` (`encode` / `decode`; the module docs are the truth, this is the same layout in the spec). Every
-packet **stands alone**: nothing is predicted from an earlier packet, so a lost one costs exactly one generated frame. A motion
+packet's motion **stands alone**: nothing is predicted from an earlier packet, so a lost one costs exactly one generated frame (only the
+interface mask, below, builds up over packets). A motion
 stream has no keyframes, no fragment cache and no NACK; a viewer that misses a packet shows the real frame for that pair.
 
 A packet describes the block motion between two consecutive *streamed* frames (`prev` -> `curr` = direction 0, `curr` -> `prev` =
@@ -800,21 +801,24 @@ direction 1) at the streamed resolution. The viewer pairs it with the two decode
 payload's `pts`, `prev` = `pts - prev_delta_us`); it never guesses.
 
 ```text
- u8   ver            = 1 (anything else: refused)
+ u8   ver            = 1, or 2 = with the interface mask (anything else: refused)
  u8   flags          bit0 camera model follows, bit1 second vectors (v0) coded, bit2 HUD bits coded,
-                     bit3 direction 1 predicted from the negated direction 0; bits 4..7 must be 0
+                     bit3 direction 1 predicted from the negated direction 0, bit4 interface mask coded (exactly in ver 2);
+                     bits 5..7 must be 0
  u32  prev_delta_us  curr - prev, microseconds (big-endian, like every integer here)
  u16  width, height  stream size in pixels, 16..=8192
  u16  gw, gh         block grid, must equal the library's: fw = rint_half_even(width / 4), gw = ceil(fw / 8)
                      (flow scale 4, 8x8 blocks, `grid_for`), gw * gh <= 65536. 1080p: 60 x 34
  [f32 x 6]           camera model (affine, finite), only with flags bit0
+ u32  ui_seq         number of the mask update, only with flags bit4
  ...                 range-coder body to the end of the packet (header is 14 bytes without the camera)
 ```
 
 **Body.** One adaptive binary range coder (LZMA style: 32-bit range, carry propagation, 12-bit probabilities, integers only so
 encoder and decoder agree bit for bit on every machine; the always-zero first byte is not sent; adaptive rate 1/(n+1.5) floored
 at 1/32; fresh models for every packet). Planes in order: v1 of direction 0, v1 of direction 1, v0 of direction 0 and 1 (flags
-bit1), HUD bits of direction 0 and 1 (flags bit2). A plane that is all zero is not sent (flag cleared).
+bit1), HUD bits of direction 0 and 1 (flags bit2), the interface
+mask (flags bit4). A plane that is all zero is not sent (flag cleared).
 
 - *v1* (the regularised vector per block, whole full-resolution pixels, `|v| <= 4096`) is predicted from the median of (left, up,
   up-left) of the same plane. With flags bit3 direction 1 is coded as `v1[1] + v1[0]` per block (predicted from the negated
@@ -825,6 +829,17 @@ bit1), HUD bits of direction 0 and 1 (flags bit2). A plane that is all zero is n
 - *HUD bits* (`HUD_BITS` = 1 per block and direction): defined by the codec and the library, **currently not sent**: the sender
   leaves the plane empty (flags bit2 clear) and the viewer treats every block as "HUD" before the import (a measured loss of at most
   0.02 dB). Raising `HUD_BITS` is a format change and needs a `VERSION` bump.
+
+- *Interface mask* ("Whole screen V2", `protocol/src/motion/ui.rs`): which pixels are HUD or crosshair, one bit per pixel in 32x32 tiles
+  (row-major, the last column and row may be cut). A packet holds only what changed: (1) tiles with new content, each readable by itself (index
+  distance, then 1024 bits with a 7-pixel context, fixed start probabilities `START`), at most 256; (2) for every other tile whether it lost pixels
+  within the last 31 packets, and how many packets ago (0 = emptied now). The viewer starts with an empty mask. On a hole in `ui_seq` it
+  empties the tiles of list 2 that lost pixels inside the hole, after a hole of more than 31 packets everything; then it takes list 1. An older `ui_seq`
+  (by at most 31) is ignored. So it may miss interface pixels but never holds one that is none. The streamer sends every tile with content again
+  within 60 packets, which is also how a viewer that joins gets the mask.
+
+**Versions.** A packet without a mask is version 1, as before. A viewer from before version 2 refuses version 2 packets (it counts them as bad and shows
+real frames only); a newer viewer reads both, and with version 1 generates without the protection. The relay never looks inside.
 
 The decoder treats its input as untrusted: it never panics, allocates only after the grid is validated (at most 65536 blocks, about
 1.2 MB), stops at the first sign of a corrupt or short stream and requires the packet to be consumed exactly. Size: 1.1 to 2.3

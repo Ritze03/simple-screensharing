@@ -23,10 +23,11 @@ typedef struct fgc_vk {
     uint64_t pipeline_cache;                    // VkPipelineCache (may be 0)
 } fgc_vk;
 
-// The fixed preset: V3.5 Hybrid, Fluidity blend, Performance (flowScale 4), no sub-pixel, no guard, no UI protection, library-default HUD bonus.
+// The fixed preset: V3.5 Hybrid, Fluidity blend, Performance (flowScale 4), no sub-pixel, no guard, HUD bonus 2.5.
+// ui: 0 = no UI protection, 1 = "Whole screen V2": CrosshairV2 over the whole frame (ui_threshold = the stillness threshold in 8-bit levels, <= 0 = the library's).
 // view_format: VK_FORMAT_R8G8B8A8_UNORM (viewer; Rgba8) or VK_FORMAT_R8_UNORM (sender; Nv12, the Y plane view). Returns null and writes a
 // message to err on failure.
-fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view_format, char* err, size_t err_cap);
+fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view_format, int ui, float ui_threshold, char* err, size_t err_cap);
 void fgc_destroy(fgc*);
 // 1 = ok. Same retire rule as the library: every earlier record must have retired.
 int fgc_resize(fgc*, uint32_t width, uint32_t height, uint32_t view_format);
@@ -40,6 +41,13 @@ int fgc_estimate_import(fgc*, uint64_t cb, fgc_frame prev, fgc_frame curr, uint6
 int fgc_synth(fgc*, uint64_t cb, fgc_frame prev, fgc_frame curr, fgc_frame out, float t);
 // 1 = ok; the field's grid and size in bytes (see framegen.h MotionFieldLayout).
 int fgc_field_layout(const fgc*, uint32_t* gw, uint32_t* gh, uint64_t* bytes);
+
+// ---- Whole screen V2 (framegen.h, recordObserve and the "ritz addition" below it); only with ui = 1 ----
+uint64_t fgc_ui_plane_bytes(const fgc*);
+int fgc_ui_observe(fgc*, uint64_t cb, fgc_frame frame);                                        // detect here: once per new real frame, in order
+int fgc_ui_export(fgc*, uint64_t cb, fgc_frame frame, uint64_t dst_buffer);                    // ... and write the bit plane (no mask here)
+int fgc_ui_import(fgc*, uint64_t cb, fgc_frame frame, fgc_frame other, uint64_t src_buffer, float rim_threshold);
+void fgc_ui_forget(fgc*, fgc_frame frame);
 
 int fgc_set_profiling(fgc*, int on);
 // Fills up to `cap` entries of names (NUL-terminated copies, 32 bytes each) and ticks; returns the count (0 = none read).

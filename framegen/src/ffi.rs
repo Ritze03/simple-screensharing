@@ -81,7 +81,7 @@ pub(crate) struct FgcReport {
 }
 
 unsafe extern "C" {
-    pub(crate) fn fgc_create(vk: *const FgcVk, w: u32, h: u32, view_format: u32, err: *mut c_char, err_cap: usize) -> *mut Fgc;
+    pub(crate) fn fgc_create(vk: *const FgcVk, w: u32, h: u32, view_format: u32, ui: c_int, ui_threshold: f32, err: *mut c_char, err_cap: usize) -> *mut Fgc;
     pub(crate) fn fgc_destroy(h: *mut Fgc);
     pub(crate) fn fgc_resize(h: *mut Fgc, w: u32, hh: u32, view_format: u32) -> c_int;
     pub(crate) fn fgc_begin_frame(h: *mut Fgc);
@@ -90,6 +90,11 @@ unsafe extern "C" {
     pub(crate) fn fgc_estimate_import(h: *mut Fgc, cb: u64, prev: FgcFrame, curr: FgcFrame, src: u64, off: u64) -> c_int;
     pub(crate) fn fgc_synth(h: *mut Fgc, cb: u64, prev: FgcFrame, curr: FgcFrame, out: FgcFrame, t: f32) -> c_int;
     pub(crate) fn fgc_field_layout(h: *const Fgc, gw: *mut u32, gh: *mut u32, bytes: *mut u64) -> c_int;
+    pub(crate) fn fgc_ui_plane_bytes(h: *const Fgc) -> u64;
+    pub(crate) fn fgc_ui_observe(h: *mut Fgc, cb: u64, frame: FgcFrame) -> c_int;
+    pub(crate) fn fgc_ui_export(h: *mut Fgc, cb: u64, frame: FgcFrame, dst: u64) -> c_int;
+    pub(crate) fn fgc_ui_import(h: *mut Fgc, cb: u64, frame: FgcFrame, other: FgcFrame, src: u64, rim_threshold: f32) -> c_int;
+    pub(crate) fn fgc_ui_forget(h: *mut Fgc, frame: FgcFrame);
     pub(crate) fn fgc_set_profiling(h: *mut Fgc, on: c_int) -> c_int;
     pub(crate) fn fgc_read_timings(h: *mut Fgc, cap: usize, names: *mut [c_char; 32], ticks: *mut u64) -> usize;
 

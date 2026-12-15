@@ -9,16 +9,18 @@
 //! # Byte layout (all integers big-endian)
 //!
 //! ```text
-//! u8   ver            = 1 (anything else: Error::Version)
+//! u8   ver            = 1, or 2 with the interface mask (anything else: Error::Version)
 //! u8   flags          bit0 camera model follows, bit1 second vectors (v0) coded,
 //!                     bit2 HUD bits coded, bit3 direction 1 predicted from the
-//!                     negated direction 0; bits 4..7 must be 0
+//!                     negated direction 0, bit4 (ver 2 only, and then always) interface
+//!                     mask coded; bits 5..7 must be 0
 //! u32  prev_delta_us  curr - prev, microseconds
 //! u16  width, height  stream size in pixels (16..=8192)
 //! u16  gw, gh         block grid, must equal the library's: with
 //!                     fw = rint_half_even(width / 4), gw = ceil(fw / 8)
 //!                     (flowScale 4, 8x8 blocks; `grid_for`), gw * gh <= 65536
 //! [f32 x 6]           camera model (affine, finite), only with flags bit0
+//! u32  ui_seq         only with flags bit4: the number of the mask update, see [`ui`]
 //! ...                 range-coder body to the end of the packet
 //! ```
 //!
@@ -33,7 +35,8 @@
 //!
 //! 1. v1 of direction 0, 2. v1 of direction 1, 3. v0 of direction 0 and
 //!    4. of direction 1 (only with flags bit1), 5./6. HUD bits of both
-//!    directions (only with flags bit2).
+//!    directions (only with flags bit2), 7. the interface mask's changes (only with
+//!    flags bit4; format and rules in [`ui`]).
 //!
 //! v1 is predicted from the spatial median of (left, up, up-left) of the same
 //! plane (left or up on the first row/column). Direction 1 is coded either
@@ -58,8 +61,12 @@
 //! grid is validated (at most 65536 blocks, about 1.2 MB), and stops at the
 //! first sign of a corrupt or short stream; a packet must be consumed exactly.
 
-/// Packet version.
-pub const VERSION: u8 = 1;
+pub mod ui;
+
+/// Newest packet version. A packet is written with the oldest version that can express it: 1 without an interface mask, so a build from before the
+/// mask still reads it; it refuses version 2 as a whole (it then shows the real frames only).
+pub const VERSION: u8 = 2;
+const VERSION_PLAIN: u8 = 1;
 /// Largest vector component, in full-resolution pixels.
 pub const MAX_VEC: i16 = 4096;
 /// Bits of HUD evidence per block and direction (1 = a yes/no). Change this one
@@ -79,7 +86,8 @@ const F_CAMERA: u8 = 1;
 const F_V0: u8 = 2;
 const F_HUD: u8 = 4;
 const F_NEG: u8 = 8;
-const F_RESERVED: u8 = !(F_CAMERA | F_V0 | F_HUD | F_NEG);
+const F_UI: u8 = 16;
+const F_RESERVED: u8 = !(F_CAMERA | F_V0 | F_HUD | F_NEG | F_UI);
 
 /// The motion of one frame pair. Vectors are `[x, y]` in full pixels.
 ///
@@ -103,6 +111,8 @@ pub struct Field {
     pub hud: [Vec<u8>; 2],
     /// Camera model (6 floats), `None` if absent. Non-finite values are dropped.
     pub camera: Option<[f32; 6]>,
+    /// What changed in the interface mask (dropped by [`encode`] if it is inconsistent).
+    pub ui: Option<ui::UiUpdate>,
 }
 
 /// Why a packet was refused.
@@ -186,6 +196,9 @@ impl Field {
         if self.v0[0].is_empty() != self.v0[1].is_empty() || self.hud[0].is_empty() != self.hud[1].is_empty() {
             return false;
         }
+        if self.ui.as_ref().is_some_and(|u| ui::check(u, self.width, self.height).is_err()) {
+            return false;
+        }
         for d in 0..2 {
             if self.v1[d].len() != n || !self.v1[d].iter().all(ok) {
                 return false;
@@ -247,6 +260,9 @@ impl Field {
         // filled for the other, so the layout stays "both or none". (A v0
         // entry beyond the old length was padded with zero, not with v1: the
         // zero vector is a real second vector there.)
+        if self.ui.as_ref().is_some_and(|u| ui::check(u, self.width, self.height).is_err()) {
+            self.ui = None;
+        }
         for (a, b) in [(0usize, 1usize), (1, 0)] {
             if !self.v0[a].is_empty() && self.v0[b].is_empty() {
                 self.v0[b] = self.v1[b].clone();
@@ -735,8 +751,11 @@ pub fn encode(f: &Field) -> Vec<u8> {
     if neg {
         flags |= F_NEG;
     }
-    let mut out = Vec::with_capacity(HEADER_LEN + 24 + n);
-    out.push(VERSION);
+    if f.ui.is_some() {
+        flags |= F_UI;
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + 28 + n);
+    out.push(if f.ui.is_some() { VERSION } else { VERSION_PLAIN });
     out.push(flags);
     out.extend_from_slice(&f.prev_delta_us.to_be_bytes());
     for v in [f.width, f.height, f.gw, f.gh] {
@@ -746,6 +765,10 @@ pub fn encode(f: &Field) -> Vec<u8> {
         for v in c {
             out.extend_from_slice(&v.to_be_bytes());
         }
+    }
+
+    if let Some(u) = &f.ui {
+        out.extend_from_slice(&u.seq.to_be_bytes());
     }
 
     let mut rc = Enc::new();
@@ -772,6 +795,9 @@ pub fn encode(f: &Field) -> Vec<u8> {
         let mut h1 = f.hud[1].clone();
         code_hud(&mut rc, w, h, &mut h1, Some(&f.hud[0]));
     }
+    if let Some(u) = &f.ui {
+        ui::code(&mut rc, f.width, f.height, &mut u.clone());
+    }
     out.extend_from_slice(&rc.finish());
     out
 }
@@ -782,11 +808,12 @@ pub fn decode(data: &[u8]) -> Result<Field> {
     if data.len() < HEADER_LEN {
         return Err(Error::Short);
     }
-    if data[0] != VERSION {
+    if data[0] != VERSION && data[0] != VERSION_PLAIN {
         return Err(Error::Version(data[0]));
     }
     let flags = data[1];
-    if flags & F_RESERVED != 0 {
+    // version 2 exists for the mask: exactly its packets carry one
+    if flags & F_RESERVED != 0 || (flags & F_UI != 0) != (data[0] == VERSION) {
         return Err(Error::Flags(flags));
     }
     let be16 = |o: usize| u16::from_be_bytes([data[o], data[o + 1]]);
@@ -813,6 +840,12 @@ pub fn decode(data: &[u8]) -> Result<Field> {
     } else {
         None
     };
+    let mut ui = None;
+    if flags & F_UI != 0 {
+        let b = data.get(pos..pos + 4).ok_or(Error::Short)?;
+        ui = Some(ui::UiUpdate { seq: u32::from_be_bytes([b[0], b[1], b[2], b[3]]), ..Default::default() });
+        pos += 4;
+    }
     let (w, h) = (gw as usize, gh as usize);
     let n = w * h;
     let mut rc = Dec::new(&data[pos..]);
@@ -864,6 +897,12 @@ pub fn decode(data: &[u8]) -> Result<Field> {
         let mut h1 = vec![0u8; n];
         code_hud(&mut rc, w, h, &mut h1, Some(&h0));
         f.hud = [h0, h1];
+    }
+    if let Some(u) = &mut ui {
+        if !rc.failed() {
+            ui::code(&mut rc, width, height, u);
+        }
+        f.ui = ui;
     }
     if rc.failed() || rc.pos != data.len() - pos {
         return Err(Error::Body);
@@ -1039,8 +1078,10 @@ mod tests {
         let ok = encode(&f);
         assert_eq!(decode(&[]), Err(Error::Short));
         let mut v = ok.clone();
-        v[0] = 2;
-        assert_eq!(decode(&v), Err(Error::Version(2)));
+        v[0] = 3;
+        assert_eq!(decode(&v), Err(Error::Version(3)));
+        v[0] = 2; // version 2 without a mask is none
+        assert!(matches!(decode(&v), Err(Error::Flags(_))));
         let mut v = ok.clone();
         v[1] |= 0x80;
         assert!(matches!(decode(&v), Err(Error::Flags(_))));

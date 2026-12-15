@@ -26,7 +26,7 @@ Everything below is the user's call of 2026-12-15 unless marked otherwise.
 - **Linux desktop client only, both ends.** No browser, no Windows (both still build and behave as before; the crate is an empty
   library there, `ui::framegen::SUPPORTED` is false). Old clients, browsers and old relays must not notice anything (capabilities, below).
 - **Library mode is fixed:** V3.5 Hybrid, Fluidity, Performance: algorithm V3, `v3Motion` 1, `v3Blend` 1 (`kV3BlendFluidity`), flow
-  scale 4, no subpixel, V3 guard off, UI protection off, static HUD protection as strong as the library allows ("Strong": `hudBonus`
+  scale 4, no subpixel, V3 guard off, UI protection "Whole screen V2" (own section below), static HUD protection as strong as the library allows ("Strong": `hudBonus`
   2.5 instead of its default 1.0, in `framegen/csrc` for the local search, the import and the sender). *Why no knobs:* the user judges
   quality live and wanted one good setting, not a settings page.
 - **Pacing priority Smoothness, output up to the display refresh.**
@@ -39,12 +39,40 @@ Everything below is the user's call of 2026-12-15 unless marked otherwise.
   HUD before the import; the measured loss is at most 0.02 dB. The wire format keeps the plane (`HUD_BITS`), so it can be switched on
   later without a version change of the relay.
 
+- **"Whole screen V2" for HUDs and crosshairs**, found on the streamer's side, always on with frame generation, no setting (section below).
+
+## Whole screen V2: HUD and crosshair protection
+
+The library's `CrosshairV2` with the box set to the whole frame: a pixel that stands still (at most 3.5 levels of change) and is contrasty (20
+levels against its 7x7 surroundings) for 8 frames is *interface*; it stops being that after 4 changed frames. In a generated picture interface pixels are
+taken from the newer real frame instead of being moved, and the motion of the scene does not smear them.
+
+- **Found on the streamer's frames, sent with the motion** (`framegen::Sender::ui_mask`, one bit per pixel). *Why:* the stillness test compares
+  consecutive frames by a few levels, which clean frames pass and compressed ones do not reliably, and the user preferred it there.
+  **On brightness only** (a flag in the vendored `ui_v2_update.comp`): NV12 has one colour sample per 2x2 pixels, so at the edge of a still
+  element it holds the moving background too; with colour a thin crosshair lost a fifth of its pixels.
+- **A pixel that changed in the pair is not in that pair's mask**, and the viewer never holds a pixel the streamer took away: pasting a wrong pixel is
+  worse than not protecting one. The rest of the design follows from that rule: `protocol/src/motion/ui.rs` module docs (changed tiles, a rolling refresh
+  within 60 packets, clearing after a loss, a byte budget).
+- **Viewer:** `MotionInbox` keeps the mask in PTS order; `Viewer::import_ui` turns it into the library's masks before each pair's estimate. The mask is
+  grown by 1 px there; such a rim pixel is taken from the real frame only if it hardly changed between the two decoded frames (`RIM_THRESHOLD`).
+- `SSS_FG_SOURCE=local` has no streamer's mask: the viewer searches its decoded frames itself (`Viewer::observe`, threshold 8 levels, chosen and not measured).
+- **What stays unprotected:** parts of the HUD that change (a running digit, a minimap, a health bar's end) for the frames they change in and up to 15
+  packets after; see-through elements over a moving scene; flat areas inside an element (not contrasty, but nothing to see there either); an element that
+  differs from its background in colour only; the first 8 to 23 frames after an element appears or a viewer joins (up to a second then). Interface pixels
+  step once per real frame, as without frame generation. While more than 60 % of the picture stands still, nothing new is sent.
+- **Cost** (RDNA3 card shared with another program, crate tests): streamer GPU 0.7 ms per frame at 1080p, 1.4 ms at 1440p, 33 / 59 MB of memory (16 bytes per
+  pixel), about 0.4 ms of CPU per packet; viewer GPU 0.1 to 0.5 ms per pair, CPU 0.2 ms. Upload 17 kbit/s at 60 fps for a still HUD, 33 with a running timer and
+  a panel that opens and closes, never more than the budget (800 bytes per packet, 0.38 Mbit/s at 60 fps).
+- **Proof:** `framegen/tests/ui.rs` (a HUD and a crosshair over a fast pan, with noise on the viewer's frames: 0 % of the HUD pixels broken, 58 % without
+  protection), `protocol/src/motion/ui/tests.rs` (loss, joins, late and damaged packets). No real game was compared: the user does that (`SSS_FG_UI=off`).
+
 ## Data flow
 
 ```text
 SHARER                                                         RELAY                     VIEWER
 capture tee -> encoder (VA, helper process)  --video-->        forwards  --video-->      decode -> latest-only slot (always)
-                 |  enc_helper.rs send_frame                                                       \-> FrameFifo (cap 3, only with FG on)
+                 |  enc_helper.rs send_frame                                                       \-> FrameFifo (cap 6, only with FG on)
                  v  tap (exactly the encoder's frames, NV12 DMA-BUF)                              decode/fg/run.rs (paint time, UI thread)
         motion/tap.rs -> motion/estimator.rs (own Vulkan device,                                   NV12->RGBA, MediaClock, Pacer, Viewer
           framegen::Sender: motion search only) -> Field                                           synth(prev, curr, t) on wgpu's device
@@ -95,6 +123,12 @@ capture tee -> encoder (VA, helper process)  --video-->        forwards  --video
 - **The stream's clock** (`media.rs`): `PTS + offset` is the moment a frame is shown; the offset moves slowly (a 98th-percentile late end
   plus a margin) so content runs at the sender's pace whatever the network does to single frames. *Why not the library's own arrival
   timing:* it recomputes its delay from the spread at every frame and stepped the content 10 ms then 6 ms where every step should be 8.
+- **The delay is bounded** (`media.rs` `MAX_DELAY`, 90 ms behind the normal decode time) and a late frame is not taken for a new timeline.
+  *Why:* a nearly still AV1 share sends 15 to 33 frames per second and one keyframe of 0.5 to 1 MB per second, which arrives 100 to
+  480 ms late with everything queued behind it. The clock followed that (live logs: 250 to 1151 ms, for minutes, the audio with it) and
+  the content time lay before every frame still held, so nothing was generated. Now a late keyframe is shown late or skipped, the
+  clock keeps its place, and an excess is taken back at a tenth of real time. The test replays such a link. After a pause the waiting
+  frames are kept: a share with less than one frame per 300 ms lost every one of them.
 - **No driver calls during `exit()`** (`framegen::DriverWork`): the library is dropped only after the device went idle for everything
   submitted while it was alive; a size change re-creates it.
 - A capture `GstBuffer` is never given to a second VA element in the same process; our own stream ids stay below 200 (Motion ids are
@@ -126,16 +160,21 @@ of each other merge, as on the normal path) and +16 ms. The user can leave the s
 
 ## Limits
 
-- **Streamer:** 75 fps or less (`motion::state::MAX_FPS`: above that frames would be skipped and every second pair lost); the DMA-BUF
+- **Streamer:** 120 fps or less (`motion::state::MAX_FPS`; it was 75 until the user asked for 120). A frame comes every 8.3 ms then and a pair takes 1 to 3 ms,
+  single ones up to about 8 under a game's load: two frames may wait above 75 fps (`dest::frame_slots`), so a slow pair costs nothing. An estimator that
+  cannot keep up skips frames, then takes frames in a row again (a pair needs two), and the viewer shows real ones in the holes; the encoder never waits.
+  GPU time, CPU time and upload per second are about twice those at 60 fps. The DMA-BUF
   helper path must be in use (hardware encoder in the helper process; the software encoder, the system-memory capture and the
   in-process encoder give `Blocker::NoDmabufPath`); a relay that acked (`RelayUnsupported` otherwise). The streamer's switch can be
   flipped while something blocks it; the reason is shown under it and the offer starts when the blocker goes away.
+- **The display must be at least 1.1 x the stream's rate:** about 132 Hz for a 120 fps stream. Below that (120 fps on a 120 Hz display) there is nothing to
+  generate: real frames, as without it, plus about one refresh of delay. Once it decided so, it needs 1.15 x to start again (`run.rs` `too_slow`).
 - **Viewer:** the Vulkan device must allow it (`FgReason::NotVulkan | CreateFailed | Unsupported`), the picture must not be tiny
   (`TooSmall`), Vsync presentation (`NeedsVsync`), one stream at a time (`InUse`). Stream sizes and grids that differ from the
   motion packet's give real frames for that pair and one warning.
 - Not generated for a pair whose motion packet is late or lost (the next real frame is shown at its time, never a wait that would judder);
   motion packets have no NACK, so loss shows as a few real-only pairs (2.2 % of pairs at 2 % loss).
-- A paused or hidden window drops queued frames (FIFO cap 3, oldest out) and resumes; the library is released after 30 s of no painting.
+- A paused or hidden window drops queued frames (FIFO cap 6, oldest out) and resumes; the library is released after 30 s of no painting.
 
 ## Failure behaviour
 
@@ -155,6 +194,7 @@ Everything falls back to the normal path and says so once in the log; the tile k
 | Variable | Where | Effect |
 | --- | --- | --- |
 | `SSS_FG_SOURCE=local` | viewer | library's own search on the decoded frames; turns frame generation on for the first painted stream without UI |
+| `SSS_FG_UI=off` | both | no interface protection, to compare: the viewer ignores the mask / the streamer neither searches nor sends it |
 | `SSS_FG_REFRESH_HZ=<hz>` | viewer | fixed refresh rate for the pacer |
 | `SSS_FG_FAKE_MOTION=1` | viewer | zero-motion packet per decoded pair pushed into the inbox: the import path and PTS pairing without a sender |
 | `SSS_FG_DUMP=<dir>` | viewer | writes the first 60 output frames as `.ppm` |

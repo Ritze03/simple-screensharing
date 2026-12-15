@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! decoder thread:  publish(frame) --> latest-only slot (always)      \  the existing path, unchanged
-//!                               \-> FrameFifo (cap 3, only when on)   >-- ordered, each frame once
+//!                               \-> FrameFifo (cap 6, only when on)   >-- ordered, each frame once
 //! UI thread, CallbackTrait::prepare of the DRIVER viewport, once per paint:
 //!   drain FIFO -> when due (PTS on our clock, `media.rs`): NV12->RGBA compute into a ring of 3 -> Pacer::on_arrival(due)
 //!   Pacer::on_paint(display clock, `refresh.rs`) -> Decision { show real frame | synth(prev, curr, t) }
@@ -44,6 +44,8 @@
 //! * `SSS_FG_REFRESH_HZ=<hz>`: fixed refresh rate for the pacer.
 //! * `SSS_FG_FAKE_MOTION=1`: for each consecutive decoded pair, a zero-motion packet is encoded and pushed into the
 //!   inbox, so the import path and the PTS pairing run end to end without a sending peer.
+//! * `SSS_FG_UI=off`: no interface protection (HUD, crosshair), to compare. On the viewer it ignores the streamer's mask; on the streamer nothing is
+//!   searched or sent.
 //! * `SSS_FG_DUMP=<dir>`: writes every output frame of the running stream (first 60) as `.ppm`, to look at generated
 //!   frames.
 

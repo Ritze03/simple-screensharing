@@ -837,6 +837,24 @@ public:
     // enclose, decide) run on prev / curr as always, and recordSynth follows as after a normal estimate. src must stay alive until the record retires.
     bool recordEstimateImport(VkCommandBuffer cb, Frame prev, Frame curr, VkBuffer src, VkDeviceSize srcOffset);
 
+    // ---- (ritz addition) CrosshairV2 over the WHOLE frame, detected on one machine and applied on another ----
+    // Why: the stillness test needs the clean frames, the synthesis happens where only decoded ones exist. Needs uiProtection = CrosshairV2 with
+    // a box that covers the frame (uiBoxWidth = uiBoxHeight = 16384) and uiEstimateFill off. The plane: H rows of (W + 31) / 32 words,
+    // bit x & 31 = pixel x: in the mask (not grown) and not changed in this pair. uiPlaneBytes() = its size.
+    uint64_t uiPlaneBytes() const;
+    // Detecting side, instead of recordObserve / recordTrack, once per real frame in order: advances the detection by `frame` and writes the plane
+    // to dst (STORAGE usage, offset 0), followed by a SHADER -> HOST barrier. Takes 2 sets of the kUiSets ring. Every Format; Nv12: stillness and
+    // contrast of the brightness alone (a CbCr sample at the edge of a still element holds the moving background too).
+    bool recordUiExport(VkCommandBuffer cb, Frame frame, VkBuffer dst);
+    // Applying side, instead of recordObserve, for BOTH frames of a pair before its recordEstimate*: `frame`'s mask from the plane in src (STORAGE
+    // usage, kept alive until the record retires). `other` = the pair's other frame: a pixel of the 1 px grow is pasted only if the two differ by at
+    // most rimThreshold (8-bit levels). `other` needs STORAGE usage. 1 set. Rgba8 only. No detection state is allocated.
+    bool recordUiImport(VkCommandBuffer cb, Frame frame, Frame other, VkBuffer src, float rimThreshold);
+    // No mask for this frame: its pairs are interpolated unprotected. (Call it when a view got new content and no import follows.)
+    void forgetUi(Frame frame);
+    // Estimates never observe on their own (what the first recordObserve also switches to).
+    void setUiExplicit();
+
     // Debug / test only (gpu/mltest.cpp): MotionVersion::Learned's internals, to verify the net against ml-fg's test vectors. Nothing
     // changes unless setDebugLearned() was called with a non-default value.
     //   lumaSrc: every Learned recordEstimate replaces the flow-res lumas P_LUMA wrote (fw x fh float32 of prev, then of curr, 0..255,

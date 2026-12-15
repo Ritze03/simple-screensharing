@@ -82,6 +82,8 @@
 #include "v35_rgn_spv.h"      // Settings::v3Motion = 1 (V3.5): the block field regularisation
 #include "v3_export_spv.h"   // (ritz addition) motion-field export / import of V3.5's level-0 block field
 #include "v3_import_spv.h"
+#include "ui_v2_export_spv.h"   // (ritz addition) CrosshairV2: the detection of one machine applied on another (recordUiExport / recordUiImport)
+#include "ui_v2_import_spv.h"
 // MotionVersion::Learned: its passes and the nets' weights (gpu/ml/embed_weights.py), probed as a set: a host build that does not
 // generate them gets Learned refused with a reason. Only its duplicate test (ml_dup) and its static guard (ml_guard) read colour and
 // have format variants (probed per format below).
@@ -582,7 +584,7 @@ struct DbgPC {
 };
 static_assert(sizeof(DbgPC) <= sizeof(PC), "DbgPC is pushed over PC's range");
 enum DbgPipe { D_MOTION, D_MOTION_V2, D_MOTION_V3, D_UI, D_COUNT };
-enum UiPipe { U_DETECT, U_BOX_UPDATE, U_BOX_MASK, U_MASK, U_INPAINT, U_PATCH, U_V2_UPDATE, U_V2_MASK, U_V2_FILL, U_COUNT, U_INPAINT_C = U_COUNT, U_PATCH_C, U_COUNT_ALL };   // _C: the CbCr plane (YUV only)
+enum UiPipe { U_DETECT, U_BOX_UPDATE, U_BOX_MASK, U_MASK, U_INPAINT, U_PATCH, U_V2_UPDATE, U_V2_MASK, U_V2_FILL, U_V2_EXPORT, U_V2_IMPORT, U_COUNT, U_INPAINT_C = U_COUNT, U_PATCH_C, U_COUNT_ALL };   // _C: the CbCr plane (YUV only)
 static const int kUiCell = 2;    // whole-screen detection resolution: 1/kUiCell per axis (1, 2 or 4; 8 x cell divides the tile)
 static const int kUiTile = 32;   // == TILE in ui_common.glsl
 static const int kUiInpTile = 16;   // == T in ui_inpaint.comp
@@ -988,7 +990,7 @@ struct Interpolator::Impl {
     bool uiObserveRecord(VkCommandBuffer cb, Frame view);
     bool uiObserveRecordV2(VkCommandBuffer cb, Frame view);
     bool uiTrackRecord(VkCommandBuffer cb, Frame view);
-    bool uiTrackRecordV2(VkCommandBuffer cb, Frame view);
+    bool uiTrackRecordV2(VkCommandBuffer cb, Frame view, bool lumaOnly = false);
     void uiRecordLumaFill(VkCommandBuffer cb, Frame frame, const UiEntry& e, int lumaOff);
     void uiFlushPendingInit(VkCommandBuffer cb);
     void uiRecordPatch(VkCommandBuffer cb, Frame curr, Frame out, const UiEntry& e);
@@ -1648,6 +1650,7 @@ bool Interpolator::init(const InitInfo& ii) {
         struct { Spv sp; const VkSpecializationInfo* sc; } uspv[U_COUNT_ALL] = {
             {cs.uiDetect, spec}, {cs.uiBoxUpdate, spec}, {SPV(ui_box_mask), nullptr}, {SPV(ui_mask), nullptr},
             {cs.uiInpaint, spec}, {cs.uiPatch, spec}, {cs.uiV2Update, spec}, {SPV(ui_v2_mask), nullptr}, {cs.uiV2Fill, spec},
+            {SPV(ui_v2_export), nullptr}, {SPV(ui_v2_import), spec},   // (ritz addition; the import reads RGBA frames only: refused for YUV)
             {cs.uiInpaintC, spec}, {cs.uiPatchC, spec}};
         for (int i = 0; i < (m->yuv ? (int)U_COUNT_ALL : (int)U_COUNT); i++)
             if (!m->makePipe(uspv[i].sp, m->uiLayout, m->uiPipes[i], uspv[i].sc)) { destroy(); err_ = fail; return false; }
@@ -2066,7 +2069,7 @@ bool Interpolator::v3MotionActive() const {
 // (ritz addition) the motion-field export / import of V3.5's level-0 block field (framegen.h "Motion field")
 bool Interpolator::motionFieldLayout(MotionFieldLayout& l) const {
     l = MotionFieldLayout{};
-    if (!m || !m->W || !m->mv3() || m->set.v3Motion == 0 || m->set.v3Guard != V3Guard::Off || m->uiActive()) return false;
+    if (!m || !m->W || !m->mv3() || m->set.v3Motion == 0 || m->set.v3Guard != V3Guard::Off || (m->uiActive() && (!m->v2() || m->v2Fill()))) return false;   // (CrosshairV2 without the fill leaves the estimate as it is)
     const MotionGroup& g = m->mo[(int)MotionVersion::V3];
     if (!g.pipes[P_V35_REG] || !g.pipes[P_V3_EXPORT] || !g.pipes[P_V3_IMPORT] || g.bufs.size() < V3B_COUNT) return false;
     const V3Layout V = v3Layout(m->W, m->H, m->set.flowScale);
@@ -2717,7 +2720,7 @@ bool Interpolator::Impl::uiObserveRecordV2(VkCommandBuffer cb, Frame view) {
 }
 
 // CrosshairV2 track: the same ui_v2_update pass an observe runs, on the same state, and nothing else (no mask, no entry).
-bool Interpolator::Impl::uiTrackRecordV2(VkCommandBuffer cb, Frame view) {
+bool Interpolator::Impl::uiTrackRecordV2(VkCommandBuffer cb, Frame view, bool lumaOnly) {
     const UiBox bx = computeBox(), wr = computeWork(bx);
     const VkBuffer oldState = uiBoxState.b;
     if (!growBuf(uiBoxState, (VkDeviceSize)wr.w * wr.h * 16)) return false;
@@ -2727,7 +2730,7 @@ bool Interpolator::Impl::uiTrackRecordV2(VkCommandBuffer cb, Frame view) {
     r.cbar();
     UiPC pc = v2Pc(*this, bx, wr);
     pc.reset = !uiBoxHist;
-    pc.track = 1;
+    pc.track = lumaOnly ? 2 : 1;
     VkDescriptorSet boxSet = takeUiSetV2(view, uiBoxState, uiBoxState);   // the mask binding is a placeholder: ui_v2_update never touches it
     uiDispatch(*this, cb, U_V2_UPDATE, boxSet, pc, divUp(wr.w, 8), divUp(wr.h, 8));
     r.cbar();
@@ -2902,7 +2905,7 @@ void Interpolator::Impl::uiRecordPatch(VkCommandBuffer cb, Frame curr, Frame out
         pc.maskX = E.wr.x; pc.maskY = E.wr.y; pc.maskW = E.wr.w; pc.maskH = E.wr.h;   // the work rectangle: the box plus its margin
         pc.maskStride = (E.wr.w + 3) / 4; pc.maskOff = 4; pc.gate = 0;
         pc.binary = E.v2;   // CrosshairV2: only mask bytes of 255 (unchanged in this pair) are pasted
-        VkDescriptorSet boxSet = takeUiSet(curr, out, uiBoxState, E.box);
+        VkDescriptorSet boxSet = takeUiSet(curr, out, uiBoxState.b ? uiBoxState : E.box, E.box);   // (ritz addition: imported masks need no state buffer; the patch never reads it)
         uiDispatch(*this, cb, U_PATCH, boxSet, pc, divUp(pc.maskStride, 8), divUp(E.wr.h, 8));
         if (yuv) uiDispatch(*this, cb, U_PATCH_C, boxSet, pc, chromaGroups(E.wr.x, E.wr.w), chromaGroups(E.wr.y, E.wr.h));
     }
@@ -3020,6 +3023,79 @@ bool Interpolator::recordTrack(VkCommandBuffer cb, Frame frame) {
     if (!I.uiActive()) return false;
     if (I.uiFrameSets + I.uiObserveSets() > kUiSets) return false;
     return I.uiTrackRecord(cb, frame);
+}
+
+// (ritz addition) CrosshairV2 masks between machines: see framegen.h
+void Interpolator::setUiExplicit() {
+    if (m) m->uiExplicit = true;
+}
+
+uint64_t Interpolator::uiPlaneBytes() const {
+    return m && m->W ? (uint64_t)((m->W + 31) / 32) * m->H * 4 : 0;
+}
+
+// Opens a profile that the next recordEstimate* continues, as recordObserve does; `restart`: whatever an earlier record left open ends here.
+static void uiOpenProfile(Interpolator::Impl& I, VkCommandBuffer cb, bool restart) {
+    if (I.profiling && I.qpool && (restart || !I.profPending)) {
+        I.qcount = 0;
+        I.qnames.clear();
+        I.CmdResetQueryPool(cb, I.qpool, 0, Interpolator::Impl::kMaxQ);
+        I.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, I.qpool, I.qcount++);
+        I.qnames.push_back("start");
+    }
+    I.profPending = I.profiling && I.qpool;
+}
+
+bool Interpolator::recordUiExport(VkCommandBuffer cb, Frame frame, VkBuffer dst) {
+    if (!m || !m->W || !dst || !m->framesOk(frame) || !m->uiActive() || !m->v2()) return false;
+    Impl& I = *m;
+    const UiBox bx = I.computeBox(), wr = I.computeWork(bx);
+    if (wr.w != (int)I.W || wr.h != (int)I.H || I.uiFrameSets + 2 > kUiSets) return false;   // whole frame only
+    I.uiExplicit = true;
+    uiOpenProfile(I, cb, true);
+    if (!I.uiTrackRecordV2(cb, frame, I.yuv)) return false;
+    Rec r(I, cb);
+    UiBuf out;
+    out.b = dst;
+    const UiPC pc = v2Pc(I, bx, wr);
+    uiDispatch(I, cb, U_V2_EXPORT, I.takeUiSetV2(frame, I.uiBoxState, out), pc, divUp(divUp(wr.w, 32), 8), divUp(wr.h, 8));
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    I.CmdPipelineBarrier(cb, CS, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    r.stamp("ui_export");
+    return true;
+}
+
+bool Interpolator::recordUiImport(VkCommandBuffer cb, Frame frame, Frame other, VkBuffer src, float rimThreshold) {
+    if (!m || !m->W || !src || !m->framesOk(frame) || !m->framesOk(other)) return false;
+    Impl& I = *m;
+    if (!I.uiActive() || !I.v2() || I.yuv) return false;
+    const UiBox bx = I.computeBox(), wr = I.computeWork(bx);
+    I.uiExplicit = true;
+    if (wr.w != (int)I.W || wr.h != (int)I.H || I.uiFrameSets + 1 > kUiSets) { I.uiForget(frame.view); return false; }
+    UiEntry& E = I.uiE[I.uiPick(frame.view)];
+    if (!I.growBuf(E.box, (4 + (VkDeviceSize)((wr.w + 3) / 4) * wr.h) * 4)) { I.uiForget(frame.view); return false; }
+    E.key = frame.view;
+    E.seq = ++I.uiSeq;
+    E.bx = bx;
+    E.wr = wr;
+    E.hasBox = true;
+    E.hasWs = false;
+    E.v2 = true;
+    uiOpenProfile(I, cb, false);
+    Rec r(I, cb);
+    r.barrier(CS, RW, CS, RW);
+    UiPC pc = v2Pc(I, bx, wr);
+    pc.thr = rimThreshold;
+    UiBuf plane;
+    plane.b = src;
+    uiDispatch(I, cb, U_V2_IMPORT, I.takeUiSet(frame, other, plane, E.box), pc, divUp(pc.maskStride, 8), divUp(wr.h, 8));
+    r.cbar();
+    r.stamp("ui_import");
+    return true;
+}
+
+void Interpolator::forgetUi(Frame frame) {
+    if (m) m->uiForget(frame.view);
 }
 
 bool Interpolator::recordEstimate(VkCommandBuffer cb, Frame prev, Frame curr) {

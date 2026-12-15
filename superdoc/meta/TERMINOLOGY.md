@@ -58,4 +58,5 @@ appending. This file stays in context for the whole session.
 - **On air vs starting** (UI) — a share's phase in a room (`ui::MyPhase`): on air = a destination is Live, Rebuilding or Stalled; starting = only Starting ones. `meta/glossary-details.md`, `ui/SHARE-FLOW.md`.
 - **Direct link** (browser direct link, row 179) — `<site URL>#join=<encoded join link>`: opens and saves the room in the browser; the key stays in the fragment. `features/website/direct-link.md`.
 - **Frame generation** (rows 241/242) — a Linux viewer's switch that adds synthesised pictures between a stream's real frames, using the sharer's motion data; needs Vsync. `features/video/frame-generation.md`.
+- **Whole screen V2** — the HUD and crosshair protection of frame generation: still, contrasty pixels are found on the streamer and kept whole in generated pictures. `features/video/frame-generation.md`.
 - **Motion data / Motion stream** — the block motion of each pair of streamed frames a sharer offers; a relay stream of kind `Motion` beside the video, sent only to viewers that use it. `architecture/protocol-spec.md` §4.1.2, §6.8.

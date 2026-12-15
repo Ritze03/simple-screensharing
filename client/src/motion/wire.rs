@@ -40,8 +40,8 @@ pub struct MotionFrame {
     pub payload: Vec<u8>,
 }
 
-/// Frames a motion receiver may hold before the newest are dropped (about a second at 60 fps).
-pub const RX_CAPACITY: usize = 64;
+/// Frames a motion receiver may hold before the newest are dropped (about a second at 120 fps).
+pub const RX_CAPACITY: usize = 128;
 
 #[derive(Default)]
 pub struct MotionNet {

@@ -293,8 +293,12 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(w: u32, h: u32, validation: bool) -> Result<Option<Rig>, Error> {
+        Self::with_ui(w, h, validation, crate::UiSource::Off)
+    }
+
+    pub fn with_ui(w: u32, h: u32, validation: bool, ui: crate::UiSource) -> Result<Option<Rig>, Error> {
         let Some(gpu) = TestGpu::new(validation) else { return Ok(None) };
-        let viewer = unsafe { crate::Viewer::new(&gpu.ctx.instance, gpu.ctx.phys, &gpu.ctx.device, w, h, None)? };
+        let viewer = unsafe { crate::Viewer::new(&gpu.ctx.instance, gpu.ctx.phys, &gpu.ctx.device, w, h, None, ui)? };
         let (prev, curr, out) = (gpu.image_rgba8(w, h)?, gpu.image_rgba8(w, h)?, gpu.image_rgba8(w, h)?);
         Ok(Some(Rig { viewer, prev, curr, out, gpu }))
     }

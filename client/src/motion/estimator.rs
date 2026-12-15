@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use simple_screensharing_framegen as fg;
 
-use super::dest::{Engine, EngineFactory, EngineOut, TapFrame};
+use super::dest::{Engine, EngineFactory, EngineOut, Estimated, TapFrame};
 use super::packet;
 use super::tap::Keep;
 
@@ -101,7 +101,7 @@ impl Engine for VulkanEngine {
             tracing::warn!("motion verify: the CPU reference failed: {e}");
         }
         let wire = packet::to_wire(&field, f.width, f.height).ok_or_else(|| format!("the estimator's grid {}x{} does not fit a {}x{} frame", field.gw, field.gh, f.width, f.height))?;
-        Ok(EngineOut::Pair(Box::new(wire)))
+        Ok(EngineOut::Pair(Box::new(Estimated { field: wire, ui: self.sender.ui_mask().map(<[u32]>::to_vec) })))
     }
 
     fn reset(&mut self) {
@@ -399,7 +399,7 @@ pub fn vulkan_factory() -> EngineFactory {
         }
         let _work = fg::DriverWork::begin().ok_or("the app is closing")?;
         let node = encoder_render_node();
-        let cfg = fg::SenderConfig { gpu: fg::GpuSelector::RenderNode(node.clone()), pipeline_cache: pipeline_cache_path(), validation: false };
+        let cfg = fg::SenderConfig { gpu: fg::GpuSelector::RenderNode(node.clone()), pipeline_cache: pipeline_cache_path(), ui: crate::motion::ui_protection(), validation: false };
         let t = Instant::now();
         let sender = fg::Sender::new(&cfg).map_err(|e| e.to_string())?;
         if !sender.supports_dmabuf() {

@@ -19,7 +19,7 @@ plain="luma down medhist search median3 subpix pixfield error resolve fallback l
  v2_medhist v2_search v2_clean v2_morph v2_repick v2_qfield v2_qown v2_qcov v2_qmorph v2_static v2_enclose v2_morph_s v2_qmorph_s
  v3_synth v3_planes v3_pyr v3_hist v3_search v3_search_top v3_dense v3_wide v3_stats
  v3_occl v3_fill v3_project v3_enclose v3_decide v3_anchor v3_guard v35_reg v35_stats v35_rgn
- v3_export v3_import"
+ v3_export v3_import ui_v2_export ui_v2_import"
 for s in $plain; do gen ${s}_spv ${s}_spv $s; done
 for s in search v2_search; do gen ${s}_wide_spv ${s}_wide_spv $s -DFG_MAXR=12; done
 for s in medhist v2_medhist v2_qown v2_qcov; do gen ${s}_wide_spv ${s}_wide_spv $s -DFG_WIDE=1; done

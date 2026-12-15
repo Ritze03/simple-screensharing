@@ -14,10 +14,11 @@
 
 use std::collections::VecDeque;
 
-/// Stamps remembered (about two seconds at 60 fps; a field whose frames fell out is stale anyway).
-pub const RING_CAP: usize = 128;
-/// Fields held while their `curr` frame has not been stamped yet (encoder latency is a few frames).
-pub const PENDING_CAP: usize = 16;
+/// Stamps remembered (about two seconds at 120 fps; a field whose frames fell out is stale anyway).
+pub const RING_CAP: usize = 256;
+/// Fields held while their `curr` frame has not been stamped yet (encoder latency is a few frames; this is a
+/// quarter of a second at 120 fps).
+pub const PENDING_CAP: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {

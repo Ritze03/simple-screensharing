@@ -26,6 +26,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 vec3 pixAt(ivec2 p) {   // the frame pixel as 8-bit-equivalent integer levels; clamped to the frame
     p = clamp(p, ivec2(0), ivec2(pc.W - 1, pc.H - 1));
 #ifdef FG_YUV
+    // (ritz addition) recordUiExport: brightness only. A CbCr sample covers 2x2 pixels, so at the edge of a still HUD element it holds the moving
+    // background's colour too: the edge, i.e. all of a thin crosshair, would never be still.
+    if (pc.track == 2) return fgStillYuv(texelFetch(src, p, 0).r, vec2(128.0 / 255.0));
     return fgStillYuv(texelFetch(src, p, 0).r, texelFetch(srcC, p >> 1, 0).rg);
 #else
     return FG_STILL(texelFetch(src, p, 0).rgb);
