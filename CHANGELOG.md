@@ -19,6 +19,10 @@ All notable user-facing changes, newest first. Categories:
   switch in the stream settings, off by default, and costs about 2 Mbit/s of extra upload while
   someone uses it.
 
+### Fixed
+- **Still pictures turning black**: a shared picture that stands still no longer turns black for
+  viewers for about 20 seconds.
+
 ### Info
 - **Vsync on Linux**: the display mode is set to Vsync once, because frame generation needs it.
   You can change it back in Settings, which tells you when a mode stops frame generation.

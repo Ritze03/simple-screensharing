@@ -69,6 +69,11 @@ const OUT_SAMPLE: u8 = b'S';
 /// work: with an even frame rate every alignment fits, and it is wrong by a frame whenever the first frame makes no access unit.
 const SAMPLE_HEAD: usize = 36;
 const OUT_EOS: u8 = b'E';
+/// The encoder failed by itself (a flow error, a bus error): the payload is the reason as text. Sent instead of [`OUT_EOS`] and
+/// followed by a prompt exit. `Why not an EOS:` GStreamer ends the stream after a flow error (an `appsrc` pushes an EOS behind its
+/// error), and an EOS that reaches the parent reads as a clean drain: the branch ended silently and nothing rebuilt it (the 20 s
+/// black screen of 2026-12-15, `superdoc/features/stream/encoder-failures.md`).
+const OUT_ERROR: u8 = b'X';
 /// The helper runs (GStreamer is up, the configuration was read): a death before it means the helper itself cannot
 /// start, not that the encoder failed.
 const OUT_READY: u8 = b'R';
@@ -150,6 +155,11 @@ struct Shared {
     stopping: AtomicBool,
     /// The helper is gone: the input callback fails every frame.
     dead: AtomicBool,
+    /// The branch asked for the end: an EOS reached the input appsink (every drain and removal sends one, see `capture::branch::remove_branch_with`).
+    /// An EOS from the helper without this is a failure, whatever the helper says.
+    drain_requested: AtomicBool,
+    /// Why the helper's output ended by itself ([`OUT_ERROR`], or an EOS nobody asked for).
+    failure_text: Mutex<Option<String>>,
     /// Set when the helper was killed by a signal we did not send (a driver `abort()`, a segfault):
     /// the reason. An ordinary error exit (the encoder refused a frame) leaves it `None`, so the
     /// pump's usual failure ladder handles that one.
@@ -284,6 +294,8 @@ pub fn spawn(
         label: config.label.clone(),
         stopping: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        drain_requested: AtomicBool::new(false),
+        failure_text: Mutex::new(None),
         crash: Mutex::new(None),
         ready: AtomicBool::new(false),
         unusable: AtomicBool::new(false),
@@ -355,6 +367,7 @@ pub fn spawn(
                     move |_| {
                         // Drain: the helper ends its pipeline and answers with its own EOS, which ends
                         // `output`. A dead helper answers nothing, so end `output` here.
+                        shared.drain_requested.store(true, Ordering::Relaxed);
                         if shared.dead.load(Ordering::Relaxed) || shared.send(&[TAG_EOS], &[]).is_err() {
                             let _ = output.end_of_stream();
                         }
@@ -391,12 +404,14 @@ pub fn spawn(
                 return;
             }
             let status = wait_for_exit(&child);
+            let told = shared.failure_text.lock().unwrap().take();
             let reason = match (ended, status) {
                 (Ok(()), _) => {
-                    // A clean EOS: the branch is being removed.
+                    // A clean EOS that the branch asked for (`drain_requested`): it is being removed.
                     tracing::info!("encoder helper {} ({}): drained and ended", shared.pid, shared.label);
                     return;
                 }
+                (Err(_), _) if told.is_some() => format!("the encoder failed: {}", told.unwrap_or_default()),
                 (Err(_), Some(status)) => format!("the encoder process ended ({})", describe_status(status)),
                 (Err(e), None) => format!("the encoder process stopped answering ({e})"),
             };
@@ -678,8 +693,19 @@ fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_
                 }
             }
             OUT_EOS => {
+                if !shared.drain_requested.load(Ordering::Relaxed) && !shared.stopping.load(Ordering::Relaxed) {
+                    // The parent's own safeguard: nobody asked for an end, so this is a failure however the helper put it.
+                    let text = "the encoder ended its output without being asked to".to_string();
+                    *shared.failure_text.lock().unwrap() = Some(text.clone());
+                    return Err(io::Error::other(text));
+                }
                 let _ = output.end_of_stream();
                 return Ok(());
+            }
+            OUT_ERROR => {
+                let text = String::from_utf8_lossy(&body).to_string();
+                *shared.failure_text.lock().unwrap() = Some(text.clone());
+                return Err(io::Error::other(text));
             }
             OUT_READY => shared.ready.store(true, Ordering::Relaxed),
             other => tracing::warn!("encoder helper {}: unknown record {other}", shared.pid),
@@ -744,6 +770,8 @@ fn helper_main() -> Result<()> {
     }
     let config: Config = serde_json::from_slice(&buf[1..n]).context("configuration")?;
     let fault = fault_after(&config.encoder);
+    // Tests only: replaces the VA conversion in front of the encoder, so a software encoder can be driven without the GPU.
+    let preproc = std::env::var("SSS_ENC_HELPER_PREPROC").unwrap_or_else(|_| "vapostproc ! video/x-raw(memory:VAMemory),format=NV12".to_string());
     {
         let mut out = &records_eos;
         write_record(&mut out, OUT_READY, &[]).context("announcing the helper")?;
@@ -751,7 +779,7 @@ fn helper_main() -> Result<()> {
 
     let description = format!(
         "appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=4 \
-         ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 \
+         ! {preproc} \
          ! {} name=enc ! {} ! appsink name=sink sync=false async=false emit-signals=false max-buffers=0 drop=false",
         config.encoder, config.output_caps
     );
@@ -763,12 +791,18 @@ fn helper_main() -> Result<()> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or_else(|| anyhow!("no appsink"))?;
     let enc = pipeline.by_name("enc").ok_or_else(|| anyhow!("no encoder"))?;
     let mut playing = false;
+    // The parent asked for the end ([`TAG_EOS`]); set before the EOS is pushed. Any other end of the stream is a failure.
+    let eos_requested = Arc::new(AtomicBool::new(false));
+    // The first bus error the main loop popped (the writer thread may find the bus empty by then).
+    let bus_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let bus = pipeline.bus().ok_or_else(|| anyhow!("no bus"))?;
 
     // Access units to stdout, on their own thread, started once the pipeline plays. `Why not earlier:` an
     // appsink that is not PAUSED/PLAYING fails `pull_sample` at once and reports `is_eos()`, so a writer
     // started first would announce the end of the stream before the first frame.
     let mut start_writer = Some({
         let sink = sink.clone();
+        let (eos_requested, bus_error, bus, src) = (eos_requested.clone(), bus_error.clone(), bus.clone(), src.clone());
         move || std::thread::Builder::new().name("enc-out".into()).spawn(move || -> Result<()> {
             let mut out = io::BufWriter::with_capacity(1 << 20, records);
             let mut last_caps: Option<gst::Caps> = None;
@@ -801,7 +835,15 @@ fn helper_main() -> Result<()> {
                     std::process::abort();
                 }
             }
-            if sink.is_eos() {
+            if sink.is_eos() && !eos_requested.load(Ordering::Relaxed) {
+                // The stream ended and the parent did not ask for it: the encoder (or something before it) failed. Say why and go, at once:
+                // the parent rebuilds this branch as soon as it hears.
+                let reason = failure_text(&bus, &bus_error, &src);
+                eprintln!("the encoder failed after {count} access units: {reason}");
+                let _ = write_record(&mut out, OUT_ERROR, reason.as_bytes());
+                let _ = out.flush();
+                std::process::exit(1);
+            } else if sink.is_eos() {
                 write_record(&mut out, OUT_EOS, &[])?;
                 out.flush()?;
             } else {
@@ -812,7 +854,6 @@ fn helper_main() -> Result<()> {
     });
     let mut writer: Option<std::thread::JoinHandle<Result<()>>> = None;
 
-    let bus = pipeline.bus().ok_or_else(|| anyhow!("no bus"))?;
     loop {
         fds.clear();
         let n = recv_with_fds(sock.as_raw_fd(), &mut buf, &mut fds)?;
@@ -824,7 +865,9 @@ fn helper_main() -> Result<()> {
         if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
             && let gst::MessageView::Error(err) = msg.view()
         {
-            return Err(anyhow!("encoder pipeline error: {} ({:?})", err.error(), err.debug()));
+            let text = format!("{}: {} ({:?})", msg.src().map(|s| s.path_string().to_string()).unwrap_or_default(), err.error(), err.debug());
+            *bus_error.lock().unwrap() = Some(text.clone());
+            return Err(anyhow!("encoder pipeline error: {text}"));
         }
         match buf[0] {
             TAG_INPUT_CAPS => {
@@ -859,6 +902,7 @@ fn helper_main() -> Result<()> {
                 enc.set_property("bitrate", kbps);
             }
             TAG_EOS => {
+                eos_requested.store(true, Ordering::Relaxed);
                 let _ = src.end_of_stream();
                 if !playing {
                     // Nothing was ever encoded: answer the drain at once.
@@ -879,6 +923,33 @@ fn helper_main() -> Result<()> {
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok(())
+}
+
+/// What went wrong, for the parent's log and the branch failure: the first bus error (which element, its message), plus the element
+/// whose chain function returned the flow error (`vaav1enc` fails to map its coded buffer without posting anything of its own; the bus then
+/// only holds the `appsrc`'s "streaming stopped").
+fn failure_text(bus: &gst::Bus, popped: &Mutex<Option<String>>, src: &gst_app::AppSrc) -> String {
+    let mut text = popped.lock().unwrap().clone();
+    if text.is_none()
+        && let Some(msg) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(300), &[gst::MessageType::Error])
+        && let gst::MessageView::Error(err) = msg.view()
+    {
+        text = Some(format!("{}: {} ({:?})", msg.src().map(|s| s.path_string().to_string()).unwrap_or_default(), err.error(), err.debug()));
+    }
+    let is_error = |pad: &gst::Pad| matches!(pad.last_flow_result(), Err(gst::FlowError::Error | gst::FlowError::NotNegotiated));
+    let (mut culprit, mut pad) = (None, src.static_pad("src"));
+    while let Some(p) = pad.take().filter(|p| is_error(p)) {
+        let Some(next) = p.peer().and_then(|q| q.parent_element()) else { break };
+        pad = next.static_pad("src");
+        culprit = Some(next);
+    }
+    let element = culprit.map(|e| format!("{} ({})", e.name(), e.factory().map(|f| f.name().to_string()).unwrap_or_default()));
+    match (element, text) {
+        (Some(e), Some(t)) => format!("{e} returned a flow error; {t}"),
+        (Some(e), None) => format!("{e} returned a flow error"),
+        (None, Some(t)) => t,
+        (None, None) => "the encoder pipeline ended its stream by itself".to_string(),
+    }
 }
 
 fn frame_from_message(m: &[u8], fds: Vec<OwnedFd>) -> Result<gst::Buffer> {
@@ -1147,6 +1218,129 @@ mod tests {
         assert!(frames >= 120 && keyframes >= 2, "{upstream}: {frames} access units, {keyframes} keyframes in 5 s");
         assert!(bright > 100, "{upstream}: the decoded picture is dark (max {bright}): the frames did not reach the encoder");
         drop(guard);
+    }
+
+    /// A software run of the whole parent/helper path, no GPU (`SSS_ENC_HELPER_PREPROC` swaps the VA conversion for `videoconvert`):
+    /// `frames` NV12 frames from memfd-backed "DMA-BUFs" at 60 fps into [`spawn`], an `x264enc` in the helper, optionally preceded by an
+    /// `identity error-after=N` that fails the encoder's chain like `vaav1enc` does on an overflowing coded buffer. Needs the app binary:
+    /// `SSS_ENC_HELPER_EXE=target/debug/simple-screensharing-client cargo test -p simple-screensharing-client enc_helper::tests::software
+    /// -- --ignored`. Returns (reason of `died`, ms from the failing frame to it, access units, whether the output reached EOS).
+    fn software_run(fail_after: Option<u32>, frames: u32, end_input: bool) -> (Option<String>, Option<u128>, u32, bool) {
+        use gst_allocators::prelude::DmaBufAllocatorExtManual;
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        gst::init().unwrap();
+        // SAFETY: tests of this module set it before any helper starts and nothing else reads it concurrently.
+        unsafe { std::env::set_var("SSS_ENC_HELPER_PREPROC", "videoconvert ! video/x-raw,format=I420") };
+        let desc = "appsrc name=feed is-live=true format=time do-timestamp=false block=false \
+                    caps=video/x-raw,format=NV12,width=320,height=240,framerate=60/1 \
+                    ! appsink name=in sync=false async=false max-buffers=1 drop=false \
+                    appsrc name=out is-live=true format=time do-timestamp=false block=false \
+                    ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false async=false";
+        let pipeline = gst::parse::launch(desc).unwrap().downcast::<gst::Pipeline>().unwrap();
+        let get = |n: &str| pipeline.by_name(n).unwrap();
+        let feed = get("feed").downcast::<gst_app::AppSrc>().unwrap();
+        let input = get("in").downcast::<gst_app::AppSink>().unwrap();
+        let output = get("out").downcast::<gst_app::AppSrc>().unwrap();
+        let sink = get("sink").downcast::<gst_app::AppSink>().unwrap();
+        let encoder = match fail_after {
+            Some(n) => format!("identity error-after={n} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30"),
+            None => "x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30".into(),
+        };
+        let config = Config {
+            encoder,
+            output_caps: "video/x-h264,stream-format=byte-stream,alignment=au".into(),
+            framerate: 60,
+            label: "software test".into(),
+        };
+        let died: Arc<Mutex<Option<(String, std::time::Instant)>>> = Arc::new(Mutex::new(None));
+        let d = died.clone();
+        let guard = spawn(
+            config,
+            &input,
+            &output,
+            2000,
+            Callbacks { died: Box::new(move |r| *d.lock().unwrap() = Some((r, std::time::Instant::now()))) },
+        )
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let allocator = gst_allocators::DmaBufAllocator::new();
+        let size = 320 * 240 * 3 / 2;
+        let mut failing_frame_at = None;
+        let started = std::time::Instant::now();
+        let mut units = 0;
+        let mut eos = false;
+        let pulled = |units: &mut u32, eos: &mut bool| {
+            while let Some(s) = sink.try_pull_sample(gst::ClockTime::ZERO) {
+                let _ = s;
+                *units += 1;
+            }
+            if sink.is_eos() {
+                *eos = true;
+            }
+        };
+        for i in 0..frames {
+            // SAFETY: a fresh memfd, owned by the memory from here on.
+            let fd = unsafe {
+                let fd = libc::memfd_create(c"frame".as_ptr(), libc::MFD_CLOEXEC);
+                assert!(fd >= 0 && libc::ftruncate(fd, size as i64) == 0);
+                let mut data = vec![(i * 4) as u8; size];
+                data[..16].fill(255);
+                assert_eq!(libc::write(fd, data.as_ptr().cast(), size), size as isize);
+                OwnedFd::from_raw_fd(fd)
+            };
+            // SAFETY: `fd` is a memfd we own; the memory takes it.
+            let mem = unsafe { allocator.alloc_dmabuf(fd, size) }.unwrap();
+            let mut buffer = gst::Buffer::new();
+            {
+                let b = buffer.get_mut().unwrap();
+                b.append_memory(mem);
+                b.set_pts(gst::ClockTime::from_mseconds(i as u64 * 1000 / 60));
+                b.set_duration(gst::ClockTime::from_mseconds(16));
+            }
+            if fail_after.is_some_and(|n| i + 1 == n) {
+                failing_frame_at = Some(std::time::Instant::now());
+            }
+            let _ = feed.push_buffer(buffer);
+            std::thread::sleep(Duration::from_millis(16));
+            pulled(&mut units, &mut eos);
+        }
+        if end_input {
+            let _ = feed.end_of_stream();
+        }
+        let until = started.elapsed() + Duration::from_secs(4);
+        while started.elapsed() < until && !eos && died.lock().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+            pulled(&mut units, &mut eos);
+        }
+        let (reason, ms) = match died.lock().unwrap().clone() {
+            Some((r, at)) => (Some(r), failing_frame_at.map(|t| at.duration_since(t).as_millis())),
+            None => (None, None),
+        };
+        drop(guard);
+        let _ = pipeline.set_state(gst::State::Null);
+        (reason, ms, units, eos)
+    }
+
+    /// The 2026-12-15 bug: an encoder that fails by itself must reach `died` (with its reason, fast), never read as a drain.
+    #[test]
+    #[ignore = "needs the app binary (SSS_ENC_HELPER_EXE); software only, no GPU"]
+    fn software_an_encoder_failure_is_reported_not_drained() {
+        let (reason, ms, units, eos) = software_run(Some(20), 80, false);
+        eprintln!("RESULT failure: reason={reason:?} died_after_ms={ms:?} access_units={units} output_eos={eos}");
+        let reason = reason.expect("the failure must reach `died`");
+        assert!(reason.contains("identity"), "the failing element is named: {reason}");
+        assert!(!eos, "a failed encoder must not end the output as a clean EOS");
+        assert!(ms.unwrap_or(u128::MAX) < 1500, "died {ms:?} ms after the failing frame");
+    }
+
+    /// A drain the branch asked for (an EOS into the input) stays a clean end: no `died`.
+    #[test]
+    #[ignore = "needs the app binary (SSS_ENC_HELPER_EXE); software only, no GPU"]
+    fn software_a_requested_drain_is_not_a_failure() {
+        let (reason, _, units, eos) = software_run(None, 40, true);
+        eprintln!("RESULT drain: reason={reason:?} access_units={units} output_eos={eos}");
+        assert!(reason.is_none(), "a drain is not a failure: {reason:?}");
+        assert!(eos && units > 0, "the drain ended the output cleanly ({units} access units, eos {eos})");
     }
 
     #[test]
