@@ -17,7 +17,7 @@
 //! The Motion stream of a share appears and disappears when the streamer flips the switch: the next frame follows.
 //! The wish rides in [`super::WantedStream`] so a reconnect or a restarted share switches it on again by itself.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -33,6 +33,8 @@ use std::sync::Arc;
 
 /// A subscription that failed is tried again after this long.
 const LINK_RETRY: Duration = Duration::from_secs(3);
+/// A link that gets no packet for this long while the video runs subscribes again.
+const SILENT_RESUBSCRIBE: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------------------------------------------- pure rules
 
@@ -98,6 +100,20 @@ pub struct MotionLink {
     dead: Arc<AtomicBool>,
     /// Dropping it (or sending) ends the link: the task unsubscribes and clears the inbox.
     _stop: oneshot::Sender<()>,
+    /// Milliseconds since `started` (+1) of the last packet; 0 = none yet.
+    last_rx_ms: Arc<AtomicU64>,
+    /// The task, so the next link of the same watch can wait for this one's teardown.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MotionLink {
+    /// Subscribed but silent for [`SILENT_RESUBSCRIBE`] while the video runs: the subscription is presumed lost.
+    fn silent(&self) -> bool {
+        let since = self.started.elapsed();
+        let last = self.last_rx_ms.load(Ordering::Relaxed);
+        let quiet = if last == 0 { since } else { since.saturating_sub(Duration::from_millis(last - 1)) };
+        quiet > SILENT_RESUBSCRIBE && !self.dead.load(Ordering::Relaxed)
+    }
 }
 
 /// Everything about frame generation of one watched stream that is not in the decoder.
@@ -110,6 +126,17 @@ pub struct FgWatch {
     /// Why the last try was withdrawn, until the viewer tries again.
     failure: Option<FgReason>,
     link: Option<MotionLink>,
+    /// The teardown of the link that ended last: the next link starts after it.
+    teardown: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl FgWatch {
+    /// Ends the current link (its task unsubscribes and clears the inbox) and remembers its task for the next one.
+    fn end_link(&mut self) {
+        if let Some(l) = self.link.take() {
+            self.teardown = Some(l.task);
+        }
+    }
 }
 
 /// What the UI shows for one watched stream.
@@ -132,21 +159,52 @@ impl FgView {
     }
 }
 
-fn spawn_motion_link(client: ScreenshareClient, owner: ConnId, video_id: StreamId, motion_id: StreamId, inbox: MotionInbox) -> MotionLink {
+/// What a motion link needs from the connection (the real one is a `ScreenshareClient`; tests use a fake).
+pub(crate) trait MotionPort: Clone + Send + 'static {
+    fn subscribe(&self, owner: ConnId, motion_id: StreamId) -> impl std::future::Future<Output = anyhow::Result<std::sync::mpsc::Receiver<crate::motion::MotionFrame>>> + Send;
+    fn unsubscribe(&self, owner: ConnId, motion_id: StreamId) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl MotionPort for ScreenshareClient {
+    async fn subscribe(&self, owner: ConnId, motion_id: StreamId) -> anyhow::Result<std::sync::mpsc::Receiver<crate::motion::MotionFrame>> {
+        self.subscribe_motion_stream(owner, motion_id).await
+    }
+    async fn unsubscribe(&self, owner: ConnId, motion_id: StreamId) {
+        if let Err(e) = self.unsubscribe_motion_stream(owner, motion_id).await {
+            tracing::debug!("frame generation: unsubscribe of motion stream {motion_id} failed: {e:#}");
+        }
+    }
+}
+
+/// Starts a link to motion stream `motion_id`. The new task first waits for `prev` (the previous link of the same watch, already
+/// told to end) to finish its teardown, so an old unsubscribe or inbox clear can never land after this subscribe. Both ends use the
+/// link's own `motion_id`, never a lookup by video stream.
+pub(crate) fn spawn_motion_link<P: MotionPort>(
+    port: P,
+    owner: ConnId,
+    motion_id: StreamId,
+    inbox: MotionInbox,
+    prev: Option<tokio::task::JoinHandle<()>>,
+) -> MotionLink {
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let dead = Arc::new(AtomicBool::new(false));
-    let dead_task = dead.clone();
-    tokio::spawn(async move {
-        let rx = match client.subscribe_motion(owner, video_id).await {
+    let last_rx_ms = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+    let (dead_task, last_task) = (dead.clone(), last_rx_ms.clone());
+    let task = tokio::spawn(async move {
+        if let Some(p) = prev {
+            let _ = p.await;
+        }
+        let rx = match port.subscribe(owner, motion_id).await {
             Ok(rx) => rx,
             Err(e) => {
-                tracing::warn!("frame generation: cannot subscribe to the motion data of ({owner:016x}, {video_id}): {e:#}");
+                tracing::warn!("frame generation: cannot subscribe to motion stream {motion_id} of {owner:016x}: {e:#}");
                 dead_task.store(true, Ordering::Relaxed);
                 return;
             }
         };
         // Off the UI thread and off the runtime: decoding a packet is a little work per frame, and the receiver blocks.
-        // It ends when the sender side is dropped (unsubscribe, stream stopped, room gone) or `stopped` is set.
+        // It ends when the sender side is dropped (unsubscribe unregisters it) or `stopped` is set.
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_rx = stopped.clone();
         let push_inbox = inbox.clone();
@@ -155,6 +213,7 @@ fn spawn_motion_link(client: ScreenshareClient, owner: ConnId, video_id: StreamI
                 if stopped_rx.load(Ordering::Acquire) {
                     break;
                 }
+                last_task.store(started.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
                 push_inbox.push(frame.pts_us, &frame.payload);
             }
         });
@@ -164,12 +223,10 @@ fn spawn_motion_link(client: ScreenshareClient, owner: ConnId, video_id: StreamI
         }
         let _ = stop_rx.await; // a send or the drop of the sender
         stopped.store(true, Ordering::Release);
-        if let Err(e) = client.unsubscribe_motion(owner, video_id).await {
-            tracing::debug!("frame generation: unsubscribe_motion failed: {e:#}");
-        }
+        port.unsubscribe(owner, motion_id).await;
         inbox.clear();
     });
-    MotionLink { motion_id, started: Instant::now(), dead, _stop: stop_tx }
+    MotionLink { motion_id, started, dead, last_rx_ms, _stop: stop_tx, task }
 }
 
 impl RoomSession {
@@ -225,7 +282,7 @@ impl RoomSession {
                 false
             };
             if withdrawn(fg, &source) {
-                fg.link = None;
+                fg.end_link();
                 continue;
             }
             let target = fg_target(fg.wish, local, motion);
@@ -233,18 +290,19 @@ impl RoomSession {
                 source.set_frame_generation(target.fg_on);
                 fg.applied = target.fg_on;
                 if withdrawn(fg, &source) {
-                    fg.link = None;
+                    fg.end_link();
                     continue;
                 }
             }
-            if fg.link.as_ref().is_some_and(|l| l.dead.load(Ordering::Relaxed) && l.started.elapsed() > LINK_RETRY) {
-                fg.link = None;
+            let video_runs = source.stats().decoded_fps > 1.0;
+            if fg.link.as_ref().is_some_and(|l| (l.dead.load(Ordering::Relaxed) && l.started.elapsed() > LINK_RETRY) || (video_runs && l.silent())) {
+                fg.end_link();
             }
             if fg.link.as_ref().map(|l| l.motion_id) != target.link_to {
-                fg.link = None; // ends the old subscription first
+                fg.end_link(); // ends the old subscription; the new one starts after its teardown
                 if let Some(motion_id) = target.link_to {
                     tracing::info!("frame generation: using the motion data of ({owner:016x}, {stream_id}) (motion stream {motion_id})");
-                    fg.link = Some(spawn_motion_link(client, owner, stream_id, motion_id, source.motion_inbox()));
+                    fg.link = Some(spawn_motion_link(client, owner, motion_id, source.motion_inbox(), fg.teardown.take()));
                 }
             }
             // A finished, switched-off stream leaves nothing behind.
@@ -351,6 +409,72 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// A connection that records what it is asked, with a slow unsubscribe so a race would show.
+    #[derive(Clone, Default)]
+    struct Fake {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl MotionPort for Fake {
+        async fn subscribe(&self, _o: ConnId, id: StreamId) -> anyhow::Result<std::sync::mpsc::Receiver<crate::motion::MotionFrame>> {
+            self.log.lock().unwrap().push(format!("sub {id}"));
+            Ok(std::sync::mpsc::channel().1)
+        }
+        async fn unsubscribe(&self, _o: ConnId, id: StreamId) {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.log.lock().unwrap().push(format!("unsub {id}"));
+        }
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    /// Viewer off and on quickly (same motion id): the old unsubscribe must finish before the new subscribe starts.
+    #[tokio::test]
+    async fn a_new_link_subscribes_only_after_the_old_one_has_unsubscribed() {
+        let fake = Fake::default();
+        let mut w = FgWatch::default();
+        w.link = Some(spawn_motion_link(fake.clone(), 1, 7, MotionInbox::new(), w.teardown.take()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        w.end_link();
+        w.link = Some(spawn_motion_link(fake.clone(), 1, 7, MotionInbox::new(), w.teardown.take()));
+        settle().await;
+        assert_eq!(*fake.log.lock().unwrap(), ["sub 7", "unsub 7", "sub 7"]);
+    }
+
+    /// The motion stream changed with no gap: the old link ends its own id, the new one subscribes its own.
+    #[tokio::test]
+    async fn an_id_change_without_a_gap_ends_the_old_id_and_keeps_the_new_one() {
+        let fake = Fake::default();
+        let mut w = FgWatch::default();
+        w.link = Some(spawn_motion_link(fake.clone(), 1, 7, MotionInbox::new(), w.teardown.take()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        w.end_link();
+        w.link = Some(spawn_motion_link(fake.clone(), 1, 8, MotionInbox::new(), w.teardown.take()));
+        settle().await;
+        assert_eq!(*fake.log.lock().unwrap(), ["sub 7", "unsub 7", "sub 8"]);
+    }
+
+    /// Many quick off/on: always strictly alternating, ending subscribed.
+    #[tokio::test]
+    async fn twenty_quick_toggles_end_subscribed_and_alternate() {
+        let fake = Fake::default();
+        let mut w = FgWatch::default();
+        for _ in 0..20 {
+            w.link = Some(spawn_motion_link(fake.clone(), 1, 7, MotionInbox::new(), w.teardown.take()));
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            w.end_link();
+        }
+        w.link = Some(spawn_motion_link(fake.clone(), 1, 7, MotionInbox::new(), w.teardown.take()));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let log = fake.log.lock().unwrap().clone();
+        for (i, e) in log.iter().enumerate() {
+            assert_eq!(e, if i % 2 == 0 { "sub 7" } else { "unsub 7" }, "{log:?}");
+        }
+        assert_eq!(log.last().unwrap(), "sub 7");
+    }
 
     #[test]
     fn a_wish_without_motion_data_waits_and_a_wish_with_it_subscribes() {

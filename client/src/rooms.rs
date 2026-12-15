@@ -836,8 +836,17 @@ impl AppSettings {
             Ok(o) => o,
             Err(e) => return PresentationMigration::Skipped(format!("cannot serialize settings: {e}")),
         };
-        let tmp = path.with_extension("toml.tmp");
-        let written = fs::write(&tmp, out).and_then(|()| fs::rename(&tmp, path));
+        // A settings file that is a symlink (a dotfile setup) stays one: the real file is replaced, next to itself, with its
+        // permissions kept.
+        let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let tmp = real.with_extension("toml.tmp");
+        let perms = fs::metadata(&real).map(|m| m.permissions());
+        let written = fs::write(&tmp, out)
+            .and_then(|()| match perms {
+                Ok(p) => fs::set_permissions(&tmp, p),
+                Err(_) => Ok(()),
+            })
+            .and_then(|()| fs::rename(&tmp, &real));
         match written {
             Ok(()) => PresentationMigration::Applied,
             Err(e) => {
@@ -1437,6 +1446,27 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);
             assert!(!dir.join("settings.toml.tmp").exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A symlinked settings.toml (dotfiles) stays a symlink; the real file behind it is updated, with its permissions.
+    #[test]
+    #[cfg(unix)]
+    fn migration_keeps_a_symlinked_settings_file_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("symlink");
+        let real_dir = dir.join("dotfiles");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("settings-real.toml");
+        fs::write(&real, "presentation_mode = \"Mailbox\"\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("settings.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(AppSettings::migrate_presentation_at(&link, true), PresentationMigration::Applied);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_eq!(mode_in(&fs::read_to_string(&real).unwrap()), PresentationMode::AutoVsync);
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(!real_dir.join("settings-real.toml.tmp").exists());
         let _ = fs::remove_dir_all(dir);
     }
 
