@@ -97,6 +97,8 @@ struct StreamSnapshot {
     owner: u64,
     stream_id: u8,
     label: String,
+    /// A Motion stream (frame generation): listed, but not counted as a share.
+    motion: bool,
     subscriber_count: usize,
     bytes_received: u64,
 }
@@ -114,7 +116,7 @@ fn take_snapshot(registry: &Registry) -> Snapshot {
                 transport: c.transport,
                 client: crate::protocol::ClientInfo::display(c.client.as_ref()),
                 stream_count: c.stream_count,
-                watching_count: c.subscriptions.len() as u8,
+                watching_count: guard.watching_count(c) as u8,
             })
             .collect();
         let streams = guard
@@ -123,7 +125,9 @@ fn take_snapshot(registry: &Registry) -> Snapshot {
             .map(|s| StreamSnapshot {
                 owner: s.owner,
                 stream_id: s.stream_id,
-                label: s.label.clone(),
+                // A Motion stream (frame generation) is shown tagged, and is not a share.
+                label: if s.kind == crate::protocol::StreamKind::Motion { format!("[motion] {}", s.label) } else { s.label.clone() },
+                motion: s.kind == crate::protocol::StreamKind::Motion,
                 subscriber_count: s.subscribers.len(),
                 bytes_received: s.route.bytes_received.load(Ordering::Relaxed),
             })
@@ -846,7 +850,7 @@ fn draw_rooms(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
             Row::new(vec![
                 Cell::from(hex8(&r.room_id)),
                 Cell::from(format!("{} ({} sharing)", r.members.len(), sharing)),
-                Cell::from(r.streams.len().to_string()),
+                Cell::from(r.streams.iter().filter(|s| !s.motion).count().to_string()),
             ])
         })
         .collect();

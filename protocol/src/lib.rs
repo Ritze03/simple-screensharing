@@ -50,6 +50,11 @@ pub type StreamId = u8;
 pub enum StreamKind {
     Video = 0,
     Audio = 1,
+    /// Motion data for frame generation (spec §4.1.2): a stream of its own that carries the motion
+    /// field of one video stream. Only a connection that announced [`CAP_MOTION`] in its `Join`
+    /// trailer is ever told such a stream exists; to everybody else the relay behaves as if it
+    /// were not there, because an older peer cannot even decode this variant.
+    Motion = 2,
 }
 
 // ---------------------------------------------------------------------
@@ -173,6 +178,31 @@ pub struct ClientInfo {
     pub platform: String,
     /// May be empty: the sender does not know its own version (the website).
     pub version: String,
+    /// Capability bits (`CAP_*`), appended to the trailer after `version`; missing = 0. Unknown bits
+    /// are kept as they came, a relay tests only the bits it knows.
+    pub caps: u32,
+}
+
+/// [`ClientInfo::caps`] bit: "I understand [`StreamKind::Motion`] streams" (spec §4.1.2). The relay
+/// lists, announces and routes Motion streams only to connections with this bit.
+pub const CAP_MOTION: u32 = 1;
+
+impl ClientInfo {
+    /// Whether `self.caps` has every bit of `cap`.
+    pub fn has_cap(&self, cap: u32) -> bool {
+        self.caps & cap == cap
+    }
+
+    /// `info` has `cap`; `None` (an older client, no trailer) has none.
+    pub fn info_has_cap(info: Option<&ClientInfo>, cap: u32) -> bool {
+        info.is_some_and(|i| i.has_cap(cap))
+    }
+
+    /// A trailer value with no capabilities. A client that has some writes
+    /// `ClientInfo { caps: CAP_MOTION, ..ClientInfo::new(platform, version) }`.
+    pub fn new(platform: impl Into<String>, version: impl Into<String>) -> Self {
+        Self { platform: platform.into(), version: version.into(), caps: 0 }
+    }
 }
 
 /// Longest `platform` / `version` the relay keeps, in bytes.
@@ -180,10 +210,16 @@ pub const MAX_PLATFORM_LEN: usize = 16;
 pub const MAX_VERSION_LEN: usize = 48;
 
 impl ClientInfo {
-    /// The trailer bytes: `postcard(platform) ‖ postcard(version)`. Fields a later version appends go after these.
+    /// The trailer bytes: `postcard(platform) ‖ postcard(version) ‖ postcard(caps u32)`. Fields a later
+    /// version appends go after these. `caps` is left out while it is 0, so a client without
+    /// capabilities sends exactly the bytes it sent before the field existed (a reader takes a missing
+    /// `caps` as 0, so nothing is lost; a later field that needs `caps` written writes it even if 0).
     pub fn trailer(&self) -> Vec<u8> {
         let mut out = postcard::to_stdvec(&self.platform).unwrap_or_default();
         out.extend(postcard::to_stdvec(&self.version).unwrap_or_default());
+        if self.caps != 0 {
+            out.extend(postcard::to_stdvec(&self.caps).unwrap_or_default());
+        }
         out
     }
 
@@ -192,7 +228,9 @@ impl ClientInfo {
     /// ASCII is kept, and it is capped. Bytes after the known fields are ignored (fields a newer client appended).
     pub fn from_trailer(rest: &[u8]) -> Option<ClientInfo> {
         let (platform, rest) = postcard::take_from_bytes::<String>(rest).ok()?;
-        let version = postcard::take_from_bytes::<String>(rest).map(|(v, _)| v).unwrap_or_default();
+        let (version, rest) = postcard::take_from_bytes::<String>(rest).unwrap_or_default();
+        // Missing or malformed = 0; whatever follows `caps` is a later field and is ignored.
+        let caps = postcard::take_from_bytes::<u32>(rest).map(|(c, _)| c).unwrap_or(0);
         let clean = |s: &str, max: usize| -> String {
             s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(max).collect::<String>().trim().to_owned()
         };
@@ -200,7 +238,7 @@ impl ClientInfo {
         if platform.is_empty() {
             return None;
         }
-        Some(ClientInfo { platform, version: clean(&version, MAX_VERSION_LEN) })
+        Some(ClientInfo { platform, version: clean(&version, MAX_VERSION_LEN), caps })
     }
 
     /// Compact one-line form for the TUI and logs: `"linux 0.1.0+abc1234"`, `"web"`.
@@ -486,6 +524,18 @@ pub fn unpack_avatars(bytes: &[u8]) -> Option<Vec<(ConnId, String)>> {
     rest.is_empty().then_some(out)
 }
 
+// ---------------------------------------------------------------------
+// §4.1.2 / §9.3 Motion streams (frame generation): capability handshake
+// ---------------------------------------------------------------------
+
+/// Client -> relay, 1 byte: "I want to announce Motion streams" (a sharer that offers motion data).
+/// Repeated until [`MOTION_TAG_ACK`] arrives. Shorter than a media header and >= 0xE0, so every
+/// older relay drops it as undersized ([`is_nack_datagram`]), never answers, and the client then
+/// never announces a Motion stream (an older relay could not decode the announce).
+pub const MOTION_TAG_HELLO: u8 = 0xED;
+/// Relay -> client, 1 byte: this relay carries Motion streams. Only now may the client announce one.
+pub const MOTION_TAG_ACK: u8 = 0xEE;
+
 /// Whether `bytes` is a NACK-family datagram rather than a media fragment: shorter than a media
 /// header (so every older peer, relay or browser drops it as undersized instead of mistaking it
 /// for media) and led by a tag no media `version` byte will use.
@@ -713,7 +763,7 @@ mod tests {
 
     #[test]
     fn join_trailer_wire_bytes() {
-        let info = ClientInfo { platform: "linux".into(), version: "0.1.0".into() };
+        let info = ClientInfo::new("linux", "0.1.0");
         let f = join_frame_with(&info.trailer());
         let hex: String = f[4..].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, format!("{JOIN_HEX}056c696e757805302e312e30"));
@@ -768,15 +818,53 @@ mod tests {
 
     #[test]
     fn join_trailer_tolerates_appended_fields_and_missing_version() {
-        let mut t = ClientInfo { platform: "web".into(), version: "".into() }.trailer();
+        let mut t = ClientInfo::new("web", "").trailer();
         let i = ClientInfo::from_trailer(&t).unwrap();
         assert_eq!(ClientInfo::display(Some(&i)), "web");
-        t.extend([0x01, 0x02, 0x03]); // a field a later client appends
+        assert_eq!(i.caps, 0);
+        t.extend(postcard::to_stdvec(&0u32).unwrap()); // caps written explicitly as 0
+        t.extend([0x01, 0x02, 0x03]); // a field a later client appends after caps
         assert_eq!(ClientInfo::from_trailer(&t), Some(i));
         // Platform only, nothing after it.
         let p = postcard::to_stdvec(&"windows").unwrap();
         let i = ClientInfo::from_trailer(&p).unwrap();
         assert_eq!((i.platform.as_str(), i.version.as_str()), ("windows", ""));
+    }
+
+    #[test]
+    fn join_trailer_caps_round_trip_and_survive_later_fields() {
+        let info = ClientInfo { caps: CAP_MOTION, ..ClientInfo::new("linux", "0.2.0") };
+        let t = info.trailer();
+        // postcard(platform) | postcard(version) | caps as a one-byte varint
+        assert_eq!(t, [&b"\x05linux\x050.2.0"[..], &[0x01]].concat());
+        assert_eq!(ClientInfo::from_trailer(&t), Some(info.clone()));
+        // An unknown later field after caps does not disturb them.
+        let mut later = t.clone();
+        later.extend([0xff, 0x7f, 0x00, 0x42]);
+        assert_eq!(ClientInfo::from_trailer(&later), Some(info.clone()));
+        // Unknown capability bits are kept, the known one is still seen.
+        let wide = ClientInfo { caps: CAP_MOTION | 0x8000_0000, ..info.clone() };
+        let got = ClientInfo::from_trailer(&wide.trailer()).unwrap();
+        assert_eq!(got.caps, wide.caps);
+        assert!(got.has_cap(CAP_MOTION));
+        // No capabilities: byte-identical to the pre-caps trailer; missing caps read as 0.
+        let none = ClientInfo::new("linux", "0.2.0");
+        assert_eq!(none.trailer(), [&b"\x05linux\x050.2.0"[..]].concat());
+        assert_eq!(ClientInfo::from_trailer(&none.trailer()).unwrap().caps, 0);
+        // Truncated or malformed caps never fail the parse.
+        let mut bad = ClientInfo::new("linux", "0.2.0").trailer();
+        bad.push(0x80); // a varint that never ends
+        assert_eq!(ClientInfo::from_trailer(&bad), Some(none));
+        assert!(!ClientInfo::info_has_cap(None, CAP_MOTION));
+    }
+
+    #[test]
+    fn motion_kind_and_tags_wire_values() {
+        assert_eq!(postcard::to_stdvec(&StreamKind::Motion).unwrap(), [2]);
+        assert_eq!(postcard::to_stdvec(&StreamKind::Video).unwrap(), [0]);
+        assert_eq!(postcard::to_stdvec(&StreamKind::Audio).unwrap(), [1]);
+        assert_eq!((MOTION_TAG_HELLO, MOTION_TAG_ACK), (0xED, 0xEE));
+        assert!(is_nack_datagram(&[MOTION_TAG_HELLO]) && is_nack_datagram(&[MOTION_TAG_ACK]));
     }
 
     #[test]

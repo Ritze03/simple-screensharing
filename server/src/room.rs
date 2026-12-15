@@ -81,7 +81,7 @@ use std::sync::RwLock as SyncRwLock;
 use std::sync::Mutex as SyncMutex;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{ClientInfo, ConnId, FragmentCache, RelayToClient, RoomId, StreamId, StreamKind};
+use crate::protocol::{CAP_MOTION, ClientInfo, ConnId, FragmentCache, RelayToClient, RoomId, StreamId, StreamKind};
 
 /// A recent event string for a room's admin-log ring buffer (TUI Room
 /// Detail tab).
@@ -177,6 +177,17 @@ pub struct ConnState {
     /// What the client said about itself in its `Join` trailer (spec §4.1.1); `None` = an older client
     /// that sent nothing. Shown in the TUI and the join log line only, never sent to other members.
     pub client: Option<ClientInfo>,
+    /// The connection sent a `MOTION_TAG_HELLO` (spec §4.1.2) and was acked: it may announce Motion
+    /// streams. Independent of `client.caps` (which says what it may *see*).
+    pub motion_hello: bool,
+}
+
+impl ConnState {
+    /// The connection announced `CAP_MOTION` in its `Join` trailer: it is told about Motion streams
+    /// and may subscribe to them. Everybody else must never learn that one exists (spec §4.1.2).
+    pub fn sees_motion(&self) -> bool {
+        ClientInfo::info_has_cap(self.client.as_ref(), CAP_MOTION)
+    }
 }
 
 /// One resolved fan-out destination for a stream's media datagrams: the
@@ -385,7 +396,10 @@ impl RoomState {
         let (Some(conn), Some(stream)) = (self.connections.get(&owner), self.streams.get(&(owner, stream_id))) else {
             return;
         };
-        if !conn.viewers {
+        // A Motion stream is the hidden companion of a video stream: its subscribers are the same
+        // people, already listed under the video stream; the owner reads its count from
+        // `SubscriberCount`. Listing it would name a stream id no UI knows (spec §4.1.2).
+        if !conn.viewers || stream.kind == StreamKind::Motion {
             return;
         }
         let mut ids: Vec<ConnId> = stream.subscribers.iter().copied().filter(|c| self.connections.contains_key(c)).collect();
@@ -403,6 +417,27 @@ impl RoomState {
         for c in self.connections.values().filter(|c| c.avatars && only.is_none_or(|o| o == c.conn_id)) {
             let _ = c.connection.send_datagram(list.clone());
         }
+    }
+
+    /// Like [`RoomState::broadcast`], for a message about a stream of `kind`: a Motion stream is
+    /// mentioned only to connections that announced `CAP_MOTION` (spec §4.1.2), so the bytes every
+    /// other member receives are exactly those of a room without Motion streams.
+    pub fn broadcast_stream_event(&self, msg: &RelayToClient, kind: StreamKind, except: Option<ConnId>) {
+        for (id, conn) in &self.connections {
+            if Some(*id) == except || (kind == StreamKind::Motion && !conn.sees_motion()) {
+                continue;
+            }
+            let _ = conn.control_tx.send(msg.clone());
+        }
+    }
+
+    /// How many streams `conn` watches, Motion streams (a viewer's hidden companion subscription)
+    /// not counted: for the TUI and the diagnostics line, which count shares and watches.
+    pub fn watching_count(&self, conn: &ConnState) -> usize {
+        conn.subscriptions
+            .iter()
+            .filter(|k| self.streams.get(k).is_none_or(|s| s.kind != StreamKind::Motion))
+            .count()
     }
 
     /// Send a `RelayToClient` message to exactly one connection, if it's
@@ -463,6 +498,9 @@ pub struct Registry {
     pub datagrams_evicting: AtomicU64,
     /// NACK counters and the kill switch (spec §6.6).
     pub nack: NackStats,
+    /// Whether Motion streams are carried (spec §4.1.2); `SSSHARE_MOTION=0` turns it off (no ack,
+    /// Motion announces ignored: like a relay that predates frame generation).
+    pub motion_enabled: bool,
     /// Whether viewer lists are sent to sharers (spec §9.1); `SSSHARE_VIEWERS=0` turns it off,
     /// which makes this relay behave like one that predates #116.
     pub viewers_enabled: bool,
@@ -490,6 +528,7 @@ impl Registry {
             datagrams_forwarded: AtomicU64::new(0),
             datagrams_evicting: AtomicU64::new(0),
             nack: NackStats::from_env(),
+            motion_enabled: std::env::var("SSSHARE_MOTION").map(|v| v != "0").unwrap_or(true),
             viewers_enabled: std::env::var("SSSHARE_VIEWERS").map(|v| v != "0").unwrap_or(true),
             avatars_enabled: std::env::var("SSSHARE_AVATARS").map(|v| v != "0").unwrap_or(true),
             client_logs: crate::client_logs::ClientLogs::from_env(),

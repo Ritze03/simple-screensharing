@@ -61,7 +61,7 @@ use web_transport_quinn::{ReadExactError, RecvStream, SendStream, Session};
 
 use crate::cert::{CertManager, CertSource};
 use crate::protocol::{
-    ClientToRelay, ConnId, MAX_CONTROL_FRAME_LEN, MAX_NAME_LEN, MAX_ROOM_MEMBERS,
+    CAP_MOTION, ClientToRelay, ConnId, MAX_CONTROL_FRAME_LEN, MOTION_TAG_ACK, MOTION_TAG_HELLO, MAX_NAME_LEN, MAX_ROOM_MEMBERS,
     MEDIA_FLAG_RETRANSMIT, MediaHeader, Member, NACK_TAG_HELLO, NACK_TAG_HELLO_ACK, NACK_TAG_MISS,
     NACK_TAG_REQUEST, NackRange, StreamKind, is_nack_datagram, PresenceEvent, PreviewHeader, RejectReason, RelayToClient, RoomId,
     AVATAR_TAG_ACK, AVATAR_TAG_HELLO, AVATAR_TAG_SET, MEDIA_HEADER_LEN, unpack_avatar_set,
@@ -713,6 +713,7 @@ async fn perform_join(
                 avatars: false,
                 avatar: String::new(),
                 client: client.clone(),
+                motion_hello: false,
             },
         );
 
@@ -725,9 +726,12 @@ async fn perform_join(
                 stream_count: c.stream_count,
             })
             .collect();
+        // Motion streams are listed only for a joiner that announced CAP_MOTION (spec §4.1.2).
+        let sees_motion = ClientInfo::info_has_cap(client.as_ref(), CAP_MOTION);
         let streams: Vec<StreamInfo> = guard
             .streams
             .values()
+            .filter(|s| sees_motion || s.kind != StreamKind::Motion)
             .map(|s| StreamInfo {
                 owner: s.owner,
                 stream_id: s.stream_id,
@@ -983,6 +987,15 @@ async fn connection_loop(
                             let _ = connection.send_datagram(Bytes::from_static(&[DIAG_TAG_ACK]));
                         }
                     }
+                    Ok(bytes) if bytes.as_ref() == [MOTION_TAG_HELLO] && registry.motion_enabled => {
+                        // Spec §4.1.2: this sharer wants to announce Motion streams. The ack is
+                        // the capability probe (an older relay never answers, and then the client
+                        // never sends an announce that relay could not decode).
+                        if let Some(c) = room.lock().await.connections.get_mut(&conn_id) {
+                            c.motion_hello = true;
+                            let _ = connection.send_datagram(Bytes::from_static(&[MOTION_TAG_ACK]));
+                        }
+                    }
                     Ok(bytes) if bytes.as_ref() == [VIEWERS_TAG_HELLO] && registry.viewers_enabled => {
                         // Spec §9.1: this sharer wants to know who watches. The ack doubles as
                         // the capability probe (an older relay never answers).
@@ -1080,6 +1093,24 @@ async fn handle_client_message(
             let label = clamp_utf8(&label, MAX_NAME_LEN);
             let route = Arc::new(StreamRoute::new(kind == StreamKind::Video));
             let mut guard = room.lock().await;
+            // A Motion stream is accepted only from a connection the relay acked (spec §4.1.2):
+            // anything else is ignored. A Motion announce may not replace a stream of another
+            // kind, nor the reverse, so a stream id never changes between listed and hidden.
+            let (owner_hello, existing) = (
+                guard.connections.get(&conn_id).is_some_and(|c| c.motion_hello),
+                guard.streams.get(&(conn_id, stream_id)).map(|s| s.kind),
+            );
+            if (kind == StreamKind::Motion && !owner_hello)
+                || existing.is_some_and(|k| (k == StreamKind::Motion) != (kind == StreamKind::Motion))
+            {
+                tracing::debug!(
+                    conn_id = format!("{conn_id:016x}"),
+                    stream_id,
+                    ?kind,
+                    "ignoring announce of a Motion stream (no ack given, or the id is taken by another kind)"
+                );
+                return;
+            }
             let replaced = guard.streams.insert(
                 (conn_id, stream_id),
                 StreamState {
@@ -1108,11 +1139,15 @@ async fn handle_client_message(
             // Synchronous send on an unbounded channel: never awaits under
             // the room lock, and can never be shed by media backpressure.
             let _ = route_tx.send(RouteUpdate::Add { stream_id, route });
-            if let Some(c) = guard.connections.get_mut(&conn_id) {
+            // Motion streams are never counted: an older client would show a share that is not one.
+            if kind != StreamKind::Motion
+                && let Some(c) = guard.connections.get_mut(&conn_id)
+            {
                 c.stream_count = c.stream_count.saturating_add(1);
             }
             guard.log.push(format!(
-                "{conn_id:016x} started stream {stream_id} ({label})"
+                "{conn_id:016x} started {}stream {stream_id} ({label})",
+                if kind == StreamKind::Motion { "motion " } else { "" }
             ));
             let info = StreamInfo {
                 owner: conn_id,
@@ -1122,53 +1157,54 @@ async fn handle_client_message(
                 width,
                 height,
             };
-            guard.broadcast(
+            guard.broadcast_stream_event(
                 &RelayToClient::PresenceDelta {
                     event: PresenceEvent::StreamStarted(info),
                 },
+                kind,
                 Some(conn_id),
             );
         }
         ClientToRelay::StopStream { stream_id } => {
             let mut guard = room.lock().await;
-            if let Some(stopped) = guard.streams.remove(&(conn_id, stream_id)) {
-                // Empty the route *synchronously*, under the room lock:
-                // any fragment already queued for the forwarder now fans
-                // out to nobody, even before the Remove below is applied.
-                stopped.route.publish(Vec::new());
-                let _ = route_tx.send(RouteUpdate::Remove { stream_id });
-                if let Some(c) = guard.connections.get_mut(&conn_id) {
-                    c.stream_count = c.stream_count.saturating_sub(1);
+            let stopped = stop_stream(&mut guard, conn_id, stream_id, route_tx);
+            // The video stream a Motion stream belongs to (its `width` is that video stream's id,
+            // spec §4.1.2) is gone: the Motion stream goes with it, even if the owner forgot to stop it.
+            if stopped == Some(StreamKind::Video) {
+                let companions: Vec<StreamId> = guard
+                    .streams
+                    .values()
+                    .filter(|s| s.owner == conn_id && s.kind == StreamKind::Motion && s.width == u16::from(stream_id))
+                    .map(|s| s.stream_id)
+                    .collect();
+                for motion_id in companions {
+                    stop_stream(&mut guard, conn_id, motion_id, route_tx);
                 }
-                for other in guard.connections.values_mut() {
-                    other.subscriptions.remove(&(conn_id, stream_id));
-                }
-                guard
-                    .log
-                    .push(format!("{conn_id:016x} stopped stream {stream_id}"));
-                guard.broadcast(
-                    &RelayToClient::PresenceDelta {
-                        event: PresenceEvent::StreamStopped { conn_id, stream_id },
-                    },
-                    Some(conn_id),
-                );
             }
         }
         ClientToRelay::Subscribe { target, stream_id } => {
             let mut guard = room.lock().await;
-            let Some(stream) = guard.streams.get_mut(&(target, stream_id)) else {
+            // A Motion stream does not exist for a connection without CAP_MOTION (spec §4.1.2).
+            let sees_motion = guard.connections.get(&conn_id).is_some_and(|c| c.sees_motion());
+            let Some(stream) = guard
+                .streams
+                .get_mut(&(target, stream_id))
+                .filter(|s| sees_motion || s.kind != StreamKind::Motion)
+            else {
                 tracing::debug!(
                     conn_id = format!("{conn_id:016x}"),
                     "Subscribe to unknown stream ({target:016x}, {stream_id})"
                 );
                 return;
             };
+            let is_motion = stream.kind == StreamKind::Motion;
             let newly_added = stream.subscribers.insert(conn_id);
             if newly_added {
                 stream.route.diag.on_subscribe(conn_id);
             }
             let count = stream.subscribers.len() as u32;
-            let send_keyframe = if newly_added {
+            // A Motion stream has no keyframes: nothing to ask its owner for.
+            let send_keyframe = if newly_added && !is_motion {
                 let now = Instant::now();
                 let debounced = stream
                     .last_keyframe_request
@@ -1199,6 +1235,10 @@ async fn handle_client_message(
         }
         ClientToRelay::Unsubscribe { target, stream_id } => {
             let mut guard = room.lock().await;
+            let sees_motion = guard.connections.get(&conn_id).is_some_and(|c| c.sees_motion());
+            if !sees_motion && guard.streams.get(&(target, stream_id)).is_some_and(|s| s.kind == StreamKind::Motion) {
+                return; // it does not exist for this connection
+            }
             if let Some(c) = guard.connections.get_mut(&conn_id) {
                 c.subscriptions.remove(&(target, stream_id));
             }
@@ -1216,6 +1256,43 @@ async fn handle_client_message(
             }
         }
     }
+}
+
+/// Remove `(owner, stream_id)` from the room as `StopStream` does: empty its route, tell the owner's
+/// forwarder, drop the subscriptions, and announce `StreamStopped` (to a Motion stream's capable
+/// members only). Returns the removed stream's kind, `None` if there was no such stream.
+fn stop_stream(
+    guard: &mut RoomState,
+    owner: ConnId,
+    stream_id: StreamId,
+    route_tx: &mpsc::UnboundedSender<RouteUpdate>,
+) -> Option<StreamKind> {
+    let stopped = guard.streams.remove(&(owner, stream_id))?;
+    // Empty the route *synchronously*, under the room lock:
+    // any fragment already queued for the forwarder now fans
+    // out to nobody, even before the Remove below is applied.
+    stopped.route.publish(Vec::new());
+    let _ = route_tx.send(RouteUpdate::Remove { stream_id });
+    if stopped.kind != StreamKind::Motion
+        && let Some(c) = guard.connections.get_mut(&owner)
+    {
+        c.stream_count = c.stream_count.saturating_sub(1);
+    }
+    for other in guard.connections.values_mut() {
+        other.subscriptions.remove(&(owner, stream_id));
+    }
+    guard.log.push(format!(
+        "{owner:016x} stopped {}stream {stream_id}",
+        if stopped.kind == StreamKind::Motion { "motion " } else { "" }
+    ));
+    guard.broadcast_stream_event(
+        &RelayToClient::PresenceDelta {
+            event: PresenceEvent::StreamStopped { conn_id: owner, stream_id },
+        },
+        stopped.kind,
+        Some(owner),
+    );
+    Some(stopped.kind)
 }
 
 /// Longest range of fragments one Request may ask for (a frame can have up to 65535; a viewer
@@ -1481,6 +1558,10 @@ async fn handle_preview_uni(
         );
         return;
     };
+    if stream.kind == StreamKind::Motion {
+        // A Motion stream has no picture and nobody could show a preview of it (spec §4.1.2).
+        return;
+    }
     stream.last_preview = Some(blob.clone());
 
     let targets: Vec<Session> = guard
@@ -1522,17 +1603,21 @@ async fn cleanup_connection(
         .map(|(_, sid)| *sid)
         .collect();
     for stream_id in owned_streams {
+        // `kind` decides who is told: a Motion stream's end is mentioned only to capable members.
+        let mut kind = StreamKind::Video;
         if let Some(stopped) = guard.streams.remove(&(conn_id, stream_id)) {
             // Belt and braces: this connection's forwarder is already
             // gone by the time cleanup runs, but emptying the route makes
             // "removed from the room" and "routes nothing" atomic under
             // the room lock regardless of call order.
             stopped.route.publish(Vec::new());
+            kind = stopped.kind;
         }
-        guard.broadcast(
+        guard.broadcast_stream_event(
             &RelayToClient::PresenceDelta {
                 event: PresenceEvent::StreamStopped { conn_id, stream_id },
             },
+            kind,
             Some(conn_id),
         );
     }

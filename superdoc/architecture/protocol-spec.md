@@ -132,7 +132,8 @@ StreamId)` pair globally identifies one media stream.
 
 ### 3.4 `StreamKind`
 
-`enum { Video = 0, Audio = 1 }` (u8 on the wire).
+`enum { Video = 0, Audio = 1, Motion = 2 }` (u8 on the wire). `Motion` (frame generation) is a stream
+of its own that a relay lists and routes only for clients that announced `CAP_MOTION`; see §4.1.2.
 
 ---
 
@@ -181,7 +182,7 @@ else about the machine (no hostname, distro, GPU, user agent).
 **Layout.** The `Join` payload is unchanged; the trailer follows it **inside the same length-prefixed frame**:
 
 ```
-frame   = u32 BE len ‖ postcard(Join) ‖ postcard(platform: String) ‖ postcard(version: String) ‖ (future fields)
+frame   = u32 BE len ‖ postcard(Join) ‖ postcard(platform: String) ‖ postcard(version: String) ‖ [postcard(caps: u32)] ‖ (future fields)
 example = 00888e98a8c0e08081 01 07*16 05 "alice"  ‖ 05 "linux" ‖ 05 "0.1.0"
           (hex: ...616c696365 056c696e7578 05302e312e30)
 ```
@@ -201,7 +202,7 @@ as before; verified against a relay built from the commit before this change. A 
 **Robustness.** The trailer can never fail a join: anything missing, malformed or oversized is "unknown"
 (`ClientInfo::from_trailer` returns `None`; a missing version string is just empty). The strings are untrusted
 (they reach a terminal TUI and logs): only printable ASCII is kept, `platform` capped at 16 bytes, `version` at 48.
-Bytes after the two strings are ignored, so a later client can append fields (a capabilities field, say) the same
+`caps` (below) follows `version`; bytes after it are ignored, so a later client can append fields the same
 way without a relay that does not know them objecting. *Why strings and not an enum:* a platform the relay has
 never heard of must not break a join.
 
@@ -209,6 +210,80 @@ never heard of must not break a join.
 | --- | --- | --- |
 | before (no trailer) | as always | joins, shown as `older` |
 | with trailer | joins, trailer ignored | joins, info stored and shown |
+
+**Capabilities (`caps`, 2026-12-15).** A `u32` bit set, postcard varint (one byte for the bits used so far),
+appended after `version`: what this client *understands* beyond the frozen messages. Missing = 0 (every
+client before this field, and the browser). `ClientInfo::trailer()` **omits `caps` while it is 0**, so a client
+without capabilities sends exactly the bytes it sent before the field existed (the `join_trailer_wire_bytes` test
+is unchanged); `from_trailer` reads a missing, truncated or malformed `caps` as 0, keeps bits it does not know,
+and ignores whatever follows it (`join_trailer_caps_round_trip_and_survive_later_fields`). A later field that
+comes after `caps` must therefore write `caps` even when it is 0. Bits: `CAP_MOTION = 1` (§4.1.2). A client sets
+bits by building `ClientInfo { caps: CAP_MOTION, ..ClientInfo::new(platform, version) }` (native:
+`net.rs:own_client_info`). *Why a bit set in the trailer and not a handshake datagram:* the relay must decide
+what to put on the control stream **before** the first `PresenceSnapshot`, and the snapshot is the answer to the
+`Join`; a datagram cannot be ordered before it. The trailer is read exactly at that point.
+
+#### 4.1.2 Motion streams (frame generation, 2026-12-15)
+
+**What.** A sharer that offers *motion data* for a video stream announces a second stream of kind
+`StreamKind::Motion` next to it: `label` = the video stream's label, `width` = the **video stream's
+`stream_id`** (as u16), `height` = 0. Its datagrams are ordinary media datagrams (§6.2, §6.4: encrypted, the
+payload is `PTS ‖ motion packet`, whose layout belongs to `protocol/src/motion.rs`, not to the relay). A viewer
+that wants frame generation subscribes to it as to any stream; the relay never decodes it.
+
+**The problem it must not cause.** `StreamKind` is a postcard enum: a client that has never heard of variant 2
+fails to decode a `PresenceSnapshot` or `StreamStarted` that mentions it, and closes the connection (the browser
+throws in `kindFromWire`). An older relay fails the same way on an `AnnounceStream` of kind 2. So a Motion
+stream must be invisible to every peer that did not say it understands it, and a client must not announce one to a
+relay that did not say it carries them. Both are capabilities, negotiated with mechanisms that already exist:
+
+| Direction | Mechanism | Meaning |
+| --- | --- | --- |
+| client -> relay | `CAP_MOTION` in the `Join` trailer (§4.1.1) | "I can be told about and subscribe to Motion streams" |
+| client -> relay | datagram `0xED` `MOTION_TAG_HELLO` (1 byte), repeated until acked | "I want to announce Motion streams" |
+| relay -> client | datagram `0xEE` `MOTION_TAG_ACK` (1 byte) | "this relay carries them; you may announce now" |
+
+Hello and Ack are shorter than a media header and >= `0xE0` (`is_nack_datagram`), so an older relay drops the
+Hello as undersized and never acks: the client then never announces and shows its offer as unavailable.
+Tags `0xED`/`0xEE` collide with no other family (`0xE0`-`0xEC`). The two caps are independent: the *viewing*
+side needs only `CAP_MOTION`, the *announcing* side needs the Ack (and in practice both).
+
+**Relay behaviour** (`server/src/relay.rs`, `room.rs`; `SSSHARE_MOTION=0` is the kill switch: no Ack, Motion
+announces ignored, exactly a relay from before):
+
+- *Announce.* A Motion `AnnounceStream` is accepted only from a connection that said Hello and was acked
+  (`ConnState.motion_hello`); otherwise it is ignored (logged at debug), as is one whose `stream_id` is
+  already used by a stream of the other class (a Motion stream never replaces a video stream or the reverse).
+  The stream gets a route with **no fragment cache** (`StreamRoute::new(false)`), so there is no NACK service for it
+  (a NACK request for it finds no cache and is dropped); datagrams are forwarded like any media.
+- *Visibility.* The Motion stream appears only for connections whose trailer has `CAP_MOTION`: in the
+  `PresenceSnapshot` of a joiner, in `StreamStarted`, in `StreamStopped` (also when its owner leaves)
+  (`RoomState::broadcast_stream_event`). Everyone else is sent the bytes of a room without it, which
+  `a_peer_without_the_capability_sees_the_same_bytes_with_and_without_a_motion_stream` compares byte for byte
+  (control frames, a late joiner's snapshot, forwarded datagrams).
+- *Count.* `Member.stream_count`, the TUI and the log's share counts **never count a Motion stream**, for anybody:
+  an older client would otherwise show "sharing 2". The viewer list (§9.1) never names a Motion stream either
+  (it is the hidden companion of a video stream; the owner reads its subscriber count from `SubscriberCount`).
+  A Motion subscription is not counted as a watch in the TUI/diagnostics `watching` number. A preview uni stream
+  for a Motion stream is dropped (no preview exists for it).
+- *Subscribe.* From a connection without `CAP_MOTION`, `Subscribe`/`Unsubscribe` of a Motion stream is ignored as
+  for an unknown stream. From a capable one it is added as for video, the owner receives `SubscriberCount`, and
+  **no `KeyframeRequest` is sent** (a motion packet stands alone; the owner's encoder must not be disturbed).
+- *Lifetime.* A Motion stream ends like any stream (`StopStream`, owner leaves). In addition, when a **video**
+  stream is stopped, the owner's Motion streams whose `width` equals its `stream_id` are stopped with it (an owner
+  that forgets, or crashes between the two stops, leaves nothing behind).
+- *Diagnostics.* The `diag stream` line carries `kind=Motion`; the TUI tags the label `[motion]` and leaves it
+  out of the room's stream count.
+
+**Compatibility matrix.**
+
+| client | relay | result |
+| --- | --- | --- |
+| old client or browser (no `CAP_MOTION`) | with Motion | byte-identical traffic whether or not a Motion stream exists in the room; its Subscribe to one is ignored |
+| new client without hello/ack | any | never announces; nothing changes |
+| new client | relay from before Motion | Hello dropped as undersized, no Ack, no announce; the trailer's `caps` is ignored by the old relay's decoder |
+| new viewer (`CAP_MOTION`) | relay from before Motion | never sees Motion streams (an old relay never has one) |
+| new sharer + new viewer | with Motion | stream listed for the viewer only, subscribable, no keyframe request, forwarded unchanged |
 
 ### 4.2 `RelayToClient`
 
@@ -956,6 +1031,8 @@ ConnState {
     viewers: bool,                              // sent ViewersHello (§9.1): gets viewer lists of its own streams
     avatars: bool,                              // sent AvatarHello (§9.2): gets the room's emoji list
     avatar: String,                             // this member's emoji (§9.2), "" = none, <= 16 bytes UTF-8
+    client: Option<ClientInfo>,                 // Join trailer (§4.1.1): platform, version, caps (CAP_MOTION decides who sees Motion streams)
+    motion_hello: bool,                         // sent MotionHello and was acked (§4.1.2): may announce Motion streams
 }
 
 StreamState {
@@ -986,6 +1063,8 @@ Key operations:
 - **Subscribe / Unsubscribe:** update `subscribers` and the subscriber's `subscriptions`;
   send `SubscriberCount` to the owner (and `KeyframeRequest` on a new subscriber, §9) and, if the owner
   said `ViewersHello`, its `ViewersList` (§9.1).
+- **Motion streams** (§4.1.2): announce only after MotionHello; listed, announced, stopped and subscribable only for
+  connections with `CAP_MOTION`; never counted in `stream_count`; no `KeyframeRequest`, no cache; stopped with their video stream.
 - **Avatar datagram in** (§9.2): Hello -> mark, reply Ack + list to that connection; Set -> validate, store in
   `ConnState.avatar`, on a change send the list to every connection with `avatars`. A member leaving also
   triggers a list when it had an emoji.
