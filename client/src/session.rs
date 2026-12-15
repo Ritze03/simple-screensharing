@@ -2343,6 +2343,7 @@ fn run_recovery_tick(
     client: &ScreenshareClient,
     watches: &Arc<Mutex<HashMap<(ConnId, StreamId), WatchEntry>>>,
     forward_tx: &mpsc::UnboundedSender<ClientEvent>,
+    link: &mut decode::LinkWatch,
 ) -> bool {
     // Debug/A-B switch for measuring what recovery buys (`SSS_DISABLE_VIEWER_RECOVERY=1`);
     // decoders still keep their state, nothing acts on it.
@@ -2351,12 +2352,15 @@ fn run_recovery_tick(
         return false;
     }
     let now = Instant::now();
+    // A silent stream only reconnects the room when the connection itself received nothing
+    // either (`decode::LinkWatch`); otherwise the decoder re-subscribes that stream alone.
+    let link_alive = link.observe(now, client.udp_rx_datagrams());
     let mut requests: Vec<(ConnId, StreamId)> = Vec::new();
     let mut reconnect = false;
     {
         let map = watches.lock().unwrap();
         for (key, entry) in map.iter() {
-            match entry.decoder.lock().unwrap().tick(now) {
+            match entry.decoder.lock().unwrap().tick(now, link_alive) {
                 Some(decode::RecoveryAction::RequestKeyframe | decode::RecoveryAction::ResetDecoder) => requests.push(*key),
                 Some(decode::RecoveryAction::Reconnect) => reconnect = true,
                 None => {}
@@ -2388,7 +2392,7 @@ fn run_recovery_tick(
     }
     if reconnect {
         let _ = forward_tx.send(ClientEvent::ControlClosed(
-            "no media received for 8 s on a stream that was flowing (dead path)".to_string(),
+            "no media and no packet at all received for 8 s on a stream that was flowing (dead path)".to_string(),
         ));
     }
     reconnect
@@ -2416,6 +2420,7 @@ pub async fn spawn_media_ingestion_task(
     let mut recovery_tick = tokio::time::interval(RECOVERY_TICK);
     recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconnect_requested = false;
+    let mut link = decode::LinkWatch::new(Instant::now());
     loop {
         // Racing `raw_events.recv()` against `forward_tx.closed()` (rather
         // than only detecting a dropped `RoomSession` via a failed
@@ -2427,7 +2432,7 @@ pub async fn spawn_media_ingestion_task(
             event = raw_events.recv() => event,
             _ = forward_tx.closed() => return,
             _ = recovery_tick.tick() => {
-                if !reconnect_requested && run_recovery_tick(&client, &watches, &forward_tx) {
+                if !reconnect_requested && run_recovery_tick(&client, &watches, &forward_tx, &mut link) {
                     reconnect_requested = true;
                 }
                 continue;

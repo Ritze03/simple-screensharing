@@ -45,7 +45,8 @@ the viewer is the only one (a valve pause/resume), and one IDR goes to everybody
 |---|---|---|
 | L1 | a keyframe arrived incomplete or was dropped at the ingest channel; a burst of >= 3 incomplete delta frames within 1 s, early enough in the GOP for the request to beat the scheduled IDR; an arrival gap >= 0.5 s on a flowing stream (>= 1 s: always); fed-but-nothing-decoded >= 1 s; the decoder thread wants a keyframe | Unsubscribe+Subscribe |
 | L2 | two silent L1 requests in one episode, or fed-but-nothing-decoded >= 3 s although keyframes arrive | reset the decoder pipeline (once per episode, >= 5 s apart) + L1 request |
-| L3 | a stream that was flowing (>= 10 frames, mean gap < 0.5 s, not flagged stalled) delivers nothing for 8 s *and* no other watched stream of the room did | reconnect the room now |
+| L3 | a stream that was flowing (>= 10 frames, mean gap < 0.5 s, not flagged stalled) delivers nothing for 8 s *and* no other watched stream of the room did *and* the connection itself received no UDP datagram for 7 s | reconnect the room now |
+| silent stream, live connection | the same silence, but the connection still receives packets | re-subscribe that stream only: at 8 s, then after 15, 30, 60 s (repeating); no reconnect, no L2 |
 
 - **A requested IDR can itself be the problem** (field case 2026-11-03, #102): a VA encoder under motion emits
   IDRs of ~1 s of bitrate (~1000 fragments, almost never intact), each failure triggers the next request.
@@ -77,11 +78,36 @@ the viewer is the only one (a valve pause/resume), and one IDR goes to everybody
   count) and silence of every watched stream, not just one. A decoder that stays stuck after L2 does *not*
   escalate to a reconnect (a deliberate deviation from "L2 failed 10 s -> L3": reconnecting cannot fix a local
   decoder and would interrupt the user's own shares); it repeats L1/L2 at the 10 s cap.
+- **L3 needs a dead connection, not just a silent stream** (2026-12-15). `Why:` a friend's encoder died silently,
+  its stream delivered nothing for ~20 s, and the viewer (watching only that stream) reconnected its perfectly
+  healthy room 8 s later (`connection lost`), which tore down the viewer's *own* share and stream ids, so everybody
+  watching the viewer saw it vanish and return (10 of 10 cases in one day's logs of both sides). The evidence is
+  `decode::LinkWatch` over `ScreenshareClient::udp_rx_datagrams` (quinn `stats().udp_rx.datagrams`, per connection):
+  a live connection receives something at least every keep-alive interval (5 s: the ack of our own ping, plus the
+  relay's packets and any media), so "no datagram for 7 s" leaves 2 s of slack, while in a black hole the receive
+  silence and the stream silence start together, so L3 still fires at ~8 s. Only QUIC to the relay exists in the native
+  client, so this is the whole transport story. With a live connection the decoder instead re-subscribes the stream
+  (`Recovery::silent_asks`): it helps when the relay lost the subscription, costs the sharer one IDR, and the growing pauses
+  (15/30/60 s, reset when frames return) keep a dead sharer from being hammered; one warning per silence, repeats at debug level.
+  The tile shows the existing "Recovering" chip and heals by itself when frames return or a new stream id appears
+  (a new id is a new decoder, which never saw frames, so silence cannot act on it).
+- **No late room-reconnect fallback for "datagrams blocked, control alive"** (considered, left out). A room reconnect
+  opens a new QUIC connection over the same path: it cannot fix a path-MTU or datagram-size problem (quinn's own MTU
+  discovery and black-hole detection act on the connection), and it tears down our own shares. The only thing it could
+  fix is relay-side subscription state, which the re-subscribe already covers. Without a failure that a reconnect is
+  known to cure, a fallback would only bring the field bug back through another door.
+- Side effects, unchanged: audio watches and the Motion stream have no recovery state; a webcam is an ordinary video watch;
+  several watched streams still need *all* to be silent; a paused sharer or a stalled share (about 2 fps: not "flowing")
+  used to reconnect/never, now a paused sharer just gets the slow re-subscribes. `SSS_DISABLE_VIEWER_RECOVERY=1` still
+  turns the driver off. Unit tests: `decode/recovery_tests.rs` (`a_silent_stream_on_a_live_connection_...`,
+  `a_black_hole_reconnects_...`, `the_link_watch_...`). Not covered by an in-process relay test: the existing end-to-end
+  harness needs a real encoder, and the rig was off limits for this change.
+
 - **L3 is logged once per episode** (row 229): `recovery::tick` returns `Reconnect` on every 100 ms tick while the
   silence lasts, and the driver only reconnects when *every* watched stream of the room is silent, so a per-tick
   warning became ~550 identical lines in one user's log while another stream kept the room alive.
   `StreamDecoder::note_l3` now warns once when the episode starts (`recovery L3, nothing received for 8 s on a flowing
-  stream (the room reconnects unless another watched stream still delivers)`) and logs one info line when it ends
+  stream and the connection is silent too (...)`) and logs one info line when it ends
   (`recovery L3 episode over after X s (N recovery ticks saw the stream silent)`).
 - **Idle sharers**: the 8 s silence rule assumes a sharer sends >= 2 fps (Linux capture `keepalive-time`,
   browser keepalive, the stalled 2 fps resend). A Windows `d3d11screencapturesrc` share of a static desktop

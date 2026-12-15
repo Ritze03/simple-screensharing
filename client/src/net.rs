@@ -843,6 +843,13 @@ impl ScreenshareClient {
         self.connection.clone()
     }
 
+    /// UDP datagrams this connection has received so far (media, acks, keep-alives). Only a
+    /// dead path stops it moving; the viewer-recovery driver reads it to tell a dead
+    /// connection from one silent stream (`decode::LinkWatch`).
+    pub fn udp_rx_datagrams(&self) -> u64 {
+        self.connection.stats().udp_rx.datagrams
+    }
+
     /// The ring `capture.rs` records every video frame's datagrams in (spec §6.6).
     pub fn send_ring(&self) -> &SendRing {
         &self.send_ring

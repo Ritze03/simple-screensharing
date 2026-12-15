@@ -28,6 +28,8 @@ struct Sim {
     actions: Vec<(Duration, RecoveryAction)>,
     t0: Instant,
     decoder_wedged: bool,
+    /// What the connection watch says (default: a live connection).
+    link_alive: bool,
 }
 
 impl Sim {
@@ -42,6 +44,7 @@ impl Sim {
             actions: vec![],
             t0,
             decoder_wedged: false,
+            link_alive: true,
         }
     }
 
@@ -62,7 +65,7 @@ impl Sim {
     }
 
     fn tick(&mut self) -> Option<RecoveryAction> {
-        let a = self.r.tick(self.now, self.decoded, false);
+        let a = self.r.tick(self.now, self.decoded, false, self.link_alive);
         if let Some(a) = a {
             self.actions.push((self.now - self.t0, a));
             if a == RecoveryAction::ResetDecoder {
@@ -209,9 +212,9 @@ fn a_decoder_that_resumes_cancels_the_undecoded_clock() {
     for i in 0..10u64 {
         r.on_fed(t0 + MS(i * 16));
     }
-    assert_eq!(r.tick(t0 + MS(900), 0, false), None);
-    assert_eq!(r.tick(t0 + MS(1200), 3, false), None, "output appeared");
-    assert_eq!(r.tick(t0 + MS(5000), 3, false), None, "nothing fed since, so nothing to be stuck on");
+    assert_eq!(r.tick(t0 + MS(900), 0, false, false), None);
+    assert_eq!(r.tick(t0 + MS(1200), 3, false, false), None, "output appeared");
+    assert_eq!(r.tick(t0 + MS(5000), 3, false, false), None, "nothing fed since, so nothing to be stuck on");
     assert_eq!(r.asks_total, 0);
 }
 
@@ -223,7 +226,7 @@ fn a_slow_trickle_is_not_a_stuck_decoder() {
     r.on_frame(t0, obs(true));
     r.on_fed(t0);
     r.on_fed(t0 + MS(1000));
-    assert_eq!(r.tick(t0 + MS(2000), 0, false), None);
+    assert_eq!(r.tick(t0 + MS(2000), 0, false, false), None);
 }
 
 #[test]
@@ -258,14 +261,109 @@ fn a_short_gap_early_in_the_gop_asks_without_gating() {
 }
 
 #[test]
-fn silence_on_a_flowing_stream_reconnects_after_eight_seconds_only() {
+fn silence_on_a_flowing_stream_with_a_dead_connection_reconnects_after_eight_seconds_only() {
     let mut s = Sim::new();
+    s.link_alive = false;
     s.run(3000, true);
     let sil = s.silence(7800);
     assert!(sil.is_empty(), "{sil:?}");
     assert_eq!(s.r.view_state(s.now), ViewState::Recovering, "silence >= 3 s on a flowing stream reads as recovering");
     let sil = s.silence(500);
     assert_eq!(sil.first(), Some(&RecoveryAction::Reconnect));
+}
+
+#[test]
+fn a_silent_stream_on_a_live_connection_never_reconnects_but_resubscribes_with_growing_pauses() {
+    let mut s = Sim::new();
+    s.run(3000, true);
+    let sil = s.silence(120_000);
+    assert!(!sil.contains(&RecoveryAction::Reconnect), "{sil:?}");
+    assert!(!s.actions.iter().any(|(_, a)| *a == RecoveryAction::ResetDecoder));
+    let at: Vec<u64> = s.actions.iter().map(|(t, _)| t.as_secs()).collect();
+    // First at 8 s of silence (stream ran 3 s), then +15 s, +30 s, +60 s: no loop.
+    assert_eq!(at.len(), 4, "{at:?}");
+    assert!(at.windows(2).all(|w| w[1] - w[0] >= 14), "{at:?}");
+    assert!(at[0] >= 11 && at[0] <= 12, "{at:?}");
+    assert_eq!(s.r.view_state(s.now), ViewState::Recovering, "the tile keeps showing the recovering state");
+}
+
+#[test]
+fn a_connection_that_dies_during_the_silence_still_reconnects() {
+    let mut s = Sim::new();
+    s.run(3000, true);
+    assert!(s.silence(9000).iter().all(|a| *a != RecoveryAction::Reconnect));
+    s.link_alive = false;
+    assert_eq!(s.silence(200).first(), Some(&RecoveryAction::Reconnect));
+}
+
+#[test]
+fn a_stream_that_returns_after_silence_recovers_and_the_next_silence_starts_over() {
+    let mut s = Sim::new();
+    s.run(3000, true);
+    s.silence(20_000);
+    let asks = s.actions.len();
+    assert!(asks >= 1);
+    s.run(3000, true);
+    assert_eq!(s.r.view_state(s.now), ViewState::Healthy);
+    assert!(s.actions.iter().all(|(_, a)| *a != RecoveryAction::Reconnect));
+    // A fresh silence asks again after 8 s, not after the long pause of the previous one.
+    let before = s.actions.len();
+    s.silence(9000);
+    assert!(s.actions.len() > before);
+}
+
+#[test]
+fn a_replaced_stream_is_a_new_decoder_and_starts_clean() {
+    // A new stream id gets a new `Recovery`: it never saw frames, so silence cannot act on it.
+    let t0 = Instant::now();
+    let mut fresh = Recovery::new(t0);
+    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false, true), None);
+    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false, false), None);
+}
+
+#[test]
+fn the_link_watch_reads_dead_only_after_seven_silent_seconds_and_any_packet_revives_it() {
+    let t0 = Instant::now();
+    let mut w = LinkWatch::new(t0);
+    // Healthy idle connection: one datagram (the ack of our 5 s ping) every 5 s, for a minute.
+    let mut rx = 100;
+    for sec in 0..60u64 {
+        if sec % 5 == 0 {
+            rx += 1;
+        }
+        assert!(w.observe(t0 + Duration::from_secs(sec), rx), "alive at {sec} s");
+    }
+    // Black hole: the counter freezes.
+    let frozen = t0 + Duration::from_secs(55); // the last second the counter moved
+    assert!(w.observe(frozen + Duration::from_millis(6900), rx));
+    assert!(!w.observe(frozen + Duration::from_secs(7), rx));
+    rx += 1;
+    assert!(w.observe(frozen + Duration::from_secs(8), rx));
+}
+
+#[test]
+fn a_black_hole_reconnects_about_eight_seconds_after_the_last_frame() {
+    let mut s = Sim::new();
+    let mut w = LinkWatch::new(s.t0);
+    let mut rx = 0u64;
+    // 3 s of media: the counter moves with every frame batch.
+    for _ in 0..30 {
+        s.run(100, true);
+        rx += 10;
+        w.observe(s.now, rx);
+    }
+    let silent_from = s.now;
+    let mut fired = None;
+    for _ in 0..150 {
+        s.now += MS(100);
+        s.link_alive = w.observe(s.now, rx);
+        if s.tick() == Some(RecoveryAction::Reconnect) {
+            fired = Some(s.now - silent_from);
+            break;
+        }
+    }
+    let at = fired.expect("the dead path must reconnect");
+    assert!(at >= Duration::from_millis(7900) && at <= Duration::from_millis(8300), "{at:?}");
 }
 
 #[test]
@@ -276,20 +374,20 @@ fn silence_never_reconnects_a_stream_that_was_not_flowing() {
     for i in 0..20u64 {
         r.on_frame(t0 + Duration::from_secs(i * 2), obs(i == 0));
     }
-    assert_eq!(r.tick(t0 + Duration::from_secs(100), 0, false), None, "sparse stream");
+    assert_eq!(r.tick(t0 + Duration::from_secs(100), 0, false, false), None, "sparse stream");
 
     // Never delivered / just started.
     let mut fresh = Recovery::new(t0);
-    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false), None, "never delivered");
+    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false, false), None, "never delivered");
     fresh.on_frame(t0 + Duration::from_secs(1), obs(true));
-    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false), None, "just started");
+    assert_eq!(fresh.tick(t0 + Duration::from_secs(60), 0, false, false), None, "just started");
 
     // Stalled sharer: alive and says so.
     let mut s = Sim::new();
     s.run(3000, true);
     s.now += MS(FRAME);
     s.r.on_frame(s.now, FrameObs { keyframe: true, stalled: true, loss: FrameLoss::default() });
-    assert_eq!(s.r.tick(s.now + Duration::from_secs(60), s.decoded, false), None);
+    assert_eq!(s.r.tick(s.now + Duration::from_secs(60), s.decoded, false, false), None);
     assert_eq!(s.r.view_state(s.now + Duration::from_secs(60)), ViewState::SharerStalled);
 }
 
@@ -302,7 +400,7 @@ fn a_stalled_sharer_resending_keyframes_is_not_loss() {
         assert!(s.r.on_frame(s.now, FrameObs { keyframe: true, stalled: true, loss: FrameLoss::default() }));
         s.r.on_fed(s.now);
         s.decoded += 1;
-        assert_eq!(s.r.tick(s.now, s.decoded, false), None);
+        assert_eq!(s.r.tick(s.now, s.decoded, false, false), None);
     }
     s.now += MS(500);
     assert!(s.r.on_frame(s.now, obs(false)), "resuming after a stall (0.5 s gaps) is not loss evidence");
@@ -313,7 +411,7 @@ fn a_stalled_sharer_resending_keyframes_is_not_loss() {
 fn the_decoder_asking_for_a_keyframe_is_honoured() {
     let mut s = Sim::new();
     s.run(3000, true);
-    assert_eq!(s.r.tick(s.now + MS(10), s.decoded, true), Some(RecoveryAction::RequestKeyframe));
+    assert_eq!(s.r.tick(s.now + MS(10), s.decoded, true, false), Some(RecoveryAction::RequestKeyframe));
     assert!(s.r.gate_closed());
 }
 

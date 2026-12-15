@@ -320,7 +320,7 @@ mod video;
 mod video_tests;
 
 pub use codec::{sniff, VideoCodec};
-pub use recovery::{RecoveryAction, ViewState};
+pub use recovery::{LinkWatch, RecoveryAction, ViewState};
 use recovery::{FrameObs, Recovery};
 pub use fg::{set_vsync_presentation, FgReason, FgStats, FgStatus, MotionInbox};
 pub use frame::{DecodedFrame, DecoderInfo, DecoderStats, FrameSource, YuvMatrix};
@@ -1103,10 +1103,10 @@ impl StreamDecoder {
     /// [`RecoveryAction::RequestKeyframe`] / [`RecoveryAction::ResetDecoder`] mean
     /// "Unsubscribe + Subscribe this stream" (the relay then asks the sharer for an
     /// IDR, spec §9; the decoder rebuild for `ResetDecoder` has already been
-    /// started here), [`RecoveryAction::Reconnect`] "the path is dead, reconnect
+    /// started here), [`RecoveryAction::Reconnect`] "the connection is dead, reconnect
     /// the room". See `decode/recovery.rs` for the levels and thresholds.
-    pub fn tick(&mut self, now: Instant) -> Option<RecoveryAction> {
-        let action = self.recovery.tick(now, self.frames.frames_decoded(), self.frames.0.needs_keyframe());
+    pub fn tick(&mut self, now: Instant, link_alive: bool) -> Option<RecoveryAction> {
+        let action = self.recovery.tick(now, self.frames.frames_decoded(), self.frames.0.needs_keyframe(), link_alive);
         match action {
             Some(RecoveryAction::ResetDecoder) => {
                 match self.tx.try_send(PipelineMsg::Reset) {
@@ -1128,6 +1128,15 @@ impl StreamDecoder {
                     self.recovery.resets_total
                 );
             }
+            Some(RecoveryAction::RequestKeyframe) if self.recovery.silent_asks() > 0 => {
+                // One warning per silence, the growing-pause repeats stay out of the log.
+                let n = self.recovery.silent_asks();
+                let msg = format!(
+                    "stream {}: nothing received for 8 s on a flowing stream, but the connection is alive: keeping the room, re-subscribing (#{n})",
+                    self.stream_id
+                );
+                if n == 1 { tracing::warn!("{msg}") } else { tracing::debug!("{msg}") }
+            }
             Some(RecoveryAction::RequestKeyframe) => {
                 tracing::info!("stream {}: recovery L1, requesting a keyframe ({:?}, {} so far)", self.stream_id, self.recovery.episode_reason(), self.recovery.asks_total);
             }
@@ -1142,7 +1151,7 @@ impl StreamDecoder {
         match (&mut self.l3_episode, reconnect) {
             (None, true) => {
                 tracing::warn!(
-                    "stream {}: recovery L3, nothing received for 8 s on a flowing stream (the room reconnects unless another watched stream still delivers)",
+                    "stream {}: recovery L3, nothing received for 8 s on a flowing stream and the connection is silent too (the room reconnects unless another watched stream still delivers)",
                     self.stream_id
                 );
                 self.l3_episode = Some((now, 1));
