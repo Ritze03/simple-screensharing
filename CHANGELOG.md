@@ -29,6 +29,8 @@ All notable user-facing changes, newest first. Categories:
 ### Fixed
 - **Still pictures turning black**: a shared picture that stands still no longer turns black for
   viewers for about 20 seconds.
+- **Shares that came and went**: when the stream you watch goes quiet, your own screen share no
+  longer disappears for everyone and comes back.
 - **Growing delay**: with frame generation, the delay no longer grows on pictures that stand still.
 
 ### Info
