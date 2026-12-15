@@ -294,7 +294,7 @@ What frame generation (`features/video/frame-generation.md`) needs from this pip
   never waits: with no viewer using motion data it is one `OnceLock` read and one atomic load; a full hand-over slot skips the frame and
   marks the next one as following a gap, so the estimator resets instead of making a field across the hole. One tap per **branch**
   (per destination: two destinations of one capture have their own rate caps and encoders, so their frame sequences differ and a
-  field is only valid for the exact pair of frames it was made from). Offered only at 75 fps or less and only on the DMA-BUF helper path.
+  field is only valid for the exact pair of frames it was made from). Offered only at 120 fps or less (`motion::MAX_FPS`) and only on the DMA-BUF helper path.
 - **The estimator never holds a VA pool buffer.** It imports the planes through dup'ed fds, copies them into images of its own and
   releases at once; a capture `GstBuffer` is never given to a second VA element in the same process (the cached surface id of the first one
   would be reused). `Why dup'ed fds:` the capture pool is small and the encoder needs its buffers back.

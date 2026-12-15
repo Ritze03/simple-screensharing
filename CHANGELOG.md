@@ -16,12 +16,20 @@ All notable user-facing changes, newest first. Categories:
   person watching adds pictures in between, so a 60 fps stream looks like more. Turn it on in the
   stream's menu. It adds a little delay, shown next to the switch.
 - **Offer motion data**: on Linux, whoever shares can let viewers use frame generation. It is a
-  switch in the stream settings, off by default, and costs about 2 Mbit/s of extra upload while
-  someone uses it.
+  switch in the stream settings, off by default, and works for streams of up to 120 fps. It costs
+  about 2 Mbit/s of extra upload at 60 fps while someone uses it, and about twice that at 120.
+- **Sharp game displays**: with frame generation, crosshairs, text and other things that stand
+  still on the screen stay sharp and in place.
+- **Frame rate in the overlay**: while frame generation runs, the stream shows both the real and
+  the smoothed frame rate, for example "60 → 120 fps".
+- **Remembered choice**: turn frame generation on or off once, and streams you watch later start
+  the same way.
+- **Slow screens**: the menu now says so when your screen is too slow for frame generation.
 
 ### Fixed
 - **Still pictures turning black**: a shared picture that stands still no longer turns black for
   viewers for about 20 seconds.
+- **Growing delay**: with frame generation, the delay no longer grows on pictures that stand still.
 
 ### Info
 - **Vsync on Linux**: the display mode is set to Vsync once, because frame generation needs it.

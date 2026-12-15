@@ -32,7 +32,14 @@ Everything below is the user's call of 2026-12-15 unless marked otherwise.
 - **Pacing priority Smoothness, output up to the display refresh.**
 - **Motion data is not a video feature of the stream:** unavailable on a stream without it. A dev aid for A/B (`SSS_FG_SOURCE=local`)
   runs the library's own search on the decoded frames, also on streams without motion data.
-- **One framegen stream per viewer at a time (v1).** A second asks and gets "Already on for another stream".
+- **One framegen stream per viewer at a time (v1).** A hand-switched stream keeps it; a second asks and gets "Already on for another
+  stream". A stream that got it through the remembered choice gives way to a click elsewhere.
+- **The viewer's choice is remembered** (`AppSettings::frame_generation`, default off): streams watched after a click on start with it by
+  themselves and wait silently for the sharer's motion data. *Why:* the user: "future streams automatically use it, when he used it
+  once". Only a click changes it, never a failure or a stopping sharer. Rules for several streams, webcams, a manual off and GPU errors:
+  module docs of `client/src/session/frame_generation.rs`.
+- **The overlay shows "60 → 120 fps"** (real → shown) in every presentation, in a tile on hover even with Show stats off (`ui/STAGE.md`).
+  A display less than 10 % faster than the stream gets nothing generated; the menu says so (`ui::framegen::display_too_slow`).
 - **Needs Vsync presentation.** The migration that moves existing installs to Vsync once, and why, is in
   `features/presentation-modes.md`; the Settings warning says "Frame generation needs Vsync".
 - **HUD evidence is not sent** (decision after measurement): the sender leaves the HUD plane empty and the viewer treats every block as
