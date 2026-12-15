@@ -45,6 +45,7 @@ pub(crate) struct FgcPacerInputs {
     pub frame_gen: i32,
     pub pause_at_refresh: i32,
     pub can_exceed_refresh: i32,
+    pub media_offset_ns: i64,
 }
 
 #[repr(C)]
@@ -97,6 +98,7 @@ unsafe extern "C" {
     pub(crate) fn fgc_pacer_reset(p: *mut FgcPacer);
     pub(crate) fn fgc_pacer_discontinuity(p: *mut FgcPacer);
     pub(crate) fn fgc_pacer_on_arrival(p: *mut FgcPacer, id: u64, t_ns: u64, key: u64, w: u32, h: u32, fmt: u32);
+    pub(crate) fn fgc_pacer_on_frame(p: *mut FgcPacer, id: u64, pts_ns: u64, key: u64, w: u32, h: u32, fmt: u32) -> c_int;
     pub(crate) fn fgc_pacer_on_paint(p: *mut FgcPacer, i: *const FgcPacerInputs, newest: u64, tick: c_int, skippable: c_int, out: *mut FgcDecision);
     pub(crate) fn fgc_pacer_status(p: *mut FgcPacer, i: *const FgcPacerInputs, now: u64, out: *mut FgcReport);
     pub(crate) fn fgc_pacer_history_depth(p: *const FgcPacer) -> c_int;

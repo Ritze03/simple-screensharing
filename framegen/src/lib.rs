@@ -19,6 +19,8 @@
 #[cfg(target_os = "linux")]
 mod error;
 #[cfg(target_os = "linux")]
+mod exit;
+#[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
 mod field;
@@ -37,6 +39,8 @@ pub mod testutil;
 
 #[cfg(target_os = "linux")]
 pub use error::Error;
+#[cfg(target_os = "linux")]
+pub use exit::DriverWork;
 #[cfg(target_os = "linux")]
 pub use field::{Block, Camera, Field};
 #[cfg(target_os = "linux")]

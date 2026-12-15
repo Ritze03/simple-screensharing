@@ -272,10 +272,15 @@ impl RoomSession {
                 if fg.applied
                     && let FgStatus::Unavailable(reason) = source.frame_generation_status()
                 {
+                    fg.applied = false;
+                    if reason == FgReason::InUse {
+                        // Keep the wish and ask again at the next pass. `Why:` when the streamer's share restarts, the new stream is here
+                        // a moment before the old one has let go; the switch went off for good then.
+                        return true;
+                    }
                     // The pipeline refused or gave up (the request is withdrawn there): the switch goes back off, with the reason.
                     tracing::info!("frame generation off for ({owner:016x}, {stream_id}): {}", reason.text());
                     fg.wish = false;
-                    fg.applied = false;
                     fg.failure = Some(reason);
                     return true;
                 }

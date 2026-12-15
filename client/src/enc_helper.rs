@@ -63,6 +63,11 @@ const TAG_EOS: u8 = b'E';
 // Helper -> parent records on its stdout (tag, u32 length, payload).
 const OUT_CAPS: u8 = b'C';
 const OUT_SAMPLE: u8 = b'S';
+/// Bytes before the access unit in an [`OUT_SAMPLE`] record: pts, dts, duration, flags, and the PTS of the input frame it was made from.
+/// `Why the last one:` VA encoders move their output PTS ahead by a large constant (1000 h). Motion data is paired by the input's PTS and the
+/// held input buffers are released by it, so it is carried over exactly. Guessing the constant from the spacing of the first frames cannot
+/// work: with an even frame rate every alignment fits, and it is wrong by a frame whenever the first frame makes no access unit.
+const SAMPLE_HEAD: usize = 36;
 const OUT_EOS: u8 = b'E';
 /// The helper runs (GStreamer is up, the configuration was read): a death before it means the helper itself cannot
 /// start, not that the encoder failed.
@@ -162,8 +167,6 @@ struct Shared {
     /// The motion tap of this branch (row 241): the destination's motion data and this branch's generation. Set once, after the branch
     /// exists ([`HelperGuard::attach_motion`]).
     motion: std::sync::OnceLock<(Arc<crate::motion::MotionDest>, u64)>,
-    /// PTS (ns) of the first frames the encoder got, to measure how far its output clock is shifted (see `MotionDest::set_pts_shift_us`).
-    first_sent: Mutex<Vec<u64>>,
 }
 
 impl Shared {
@@ -290,7 +293,6 @@ pub fn spawn(
         sent: AtomicU32::new(0),
         dropped_busy: AtomicU32::new(0),
         motion: std::sync::OnceLock::new(),
-        first_sent: Mutex::new(Vec::new()),
     });
     let child = Arc::new(Mutex::new(Some(child)));
     let guard = HelperGuard { shared: shared.clone(), child: child.clone() };
@@ -601,12 +603,6 @@ fn send_frame(shared: &Shared, sample: &gst::Sample) -> Result<gst::FlowSuccess,
     match shared.send(&msg, &fds) {
         Ok(()) => {
             shared.sent.fetch_add(1, Ordering::Relaxed);
-            {
-                let mut head = shared.first_sent.lock().unwrap();
-                if head.len() < SHIFT_PROBE_SENT {
-                    head.push(ts(buffer.pts()));
-                }
-            }
             // The motion tap: exactly the frames the encoder got (after every drop above). Never waits; with nothing wanted it is one
             // OnceLock read and one atomic load.
             if let Some((dest, generation)) = shared.motion.get()
@@ -631,25 +627,9 @@ fn send_frame(shared: &Shared, sample: &gst::Sample) -> Result<gst::FlowSuccess,
 }
 
 /// Reads the helper's records until it ends: `Ok` on its EOS, `Err` when the pipe closed without one.
-/// Frames of input and access units of output kept to find the encoder's clock shift.
-const SHIFT_PROBE_SENT: usize = 12;
-const SHIFT_PROBE_OUT: usize = 4;
-
-/// How far the encoder's output PTS runs ahead of its input PTS, in ns: the VA encoder adds a large constant, and the first frame(s)
-/// may make no access unit, so the first output is aligned to the input by the exact PTS spacing of the first few frames.
-/// `Why not just first-out minus first-in:` that was 12 ms off in the rig (the first frame produced nothing), which makes every
-/// motion pair miss its video frame.
-fn output_clock_shift(sent: &[u64], out: &[u64]) -> Option<i64> {
-    (0..sent.len().saturating_sub(out.len() - 1)).find_map(|j| {
-        let fits = out.iter().enumerate().all(|(i, o)| o.wrapping_sub(out[0]) == sent[j + i].wrapping_sub(sent[j]));
-        fits.then(|| out[0] as i64 - sent[j] as i64)
-    })
-}
-
 fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_app::AppSrc) -> io::Result<()> {
     let mut r = BufReader::with_capacity(1 << 20, stdout);
-    let mut shift_set = false;
-    let mut first_out: Vec<u64> = Vec::new();
+    let mut shift_us = None;
     loop {
         let mut head = [0u8; 5];
         r.read_exact(&mut head)?;
@@ -661,11 +641,12 @@ fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_
                 Ok(caps) => output.set_caps(Some(&caps)),
                 Err(e) => tracing::warn!("encoder helper {}: bad output caps: {e}", shared.pid),
             },
-            OUT_SAMPLE if body.len() >= 28 => {
+            OUT_SAMPLE if body.len() >= SAMPLE_HEAD => {
                 let u = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().unwrap());
                 let (pts, dts, dur) = (u(0), u(8), u(16));
                 let flags = u32::from_le_bytes(body[24..28].try_into().unwrap());
-                let mut buffer = gst::Buffer::from_mut_slice(body[28..].to_vec());
+                let input_pts = u(28);
+                let mut buffer = gst::Buffer::from_mut_slice(body[SAMPLE_HEAD..].to_vec());
                 {
                     let b = buffer.get_mut().unwrap();
                     let t = |v: u64| (v != NONE_TS).then(|| gst::ClockTime::from_nseconds(v));
@@ -674,20 +655,21 @@ fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_
                     b.set_duration(t(dur));
                     b.set_flags(gst::BufferFlags::from_bits_truncate(flags));
                 }
-                if pts != NONE_TS && !shift_set {
-                    first_out.push(pts);
-                    if first_out.len() >= SHIFT_PROBE_OUT {
-                        shift_set = true;
-                        if let Some((dest, _)) = shared.motion.get() {
-                            match output_clock_shift(&shared.first_sent.lock().unwrap(), &first_out) {
-                                Some(shift_ns) => dest.set_pts_shift_us(shift_ns / 1000),
-                                None => dest.fail("could not match the encoder's output frames to its input frames".into()),
-                            }
-                        }
+                if pts != NONE_TS && input_pts != NONE_TS {
+                    let shift = (pts as i64 - input_pts as i64) / 1000;
+                    if shift_us != Some(shift)
+                        && let Some((dest, _)) = shared.motion.get()
+                    {
+                        dest.set_pts_shift_us(shift);
+                        shift_us = Some(shift);
                     }
                 }
-                if pts != NONE_TS {
-                    shared.release_up_to(pts);
+                // By the INPUT's PTS: the output's runs 1000 h ahead, so comparing that one gave every held buffer back at the first access
+                // unit, also those the encoder had not read yet.
+                if input_pts != NONE_TS {
+                    shared.release_up_to(input_pts);
+                } else {
+                    shared.in_flight.lock().unwrap().pop_front();
                 }
                 if let Err(e) = output.push_buffer(buffer)
                     && !shared.stopping.load(Ordering::Relaxed)
@@ -801,11 +783,15 @@ fn helper_main() -> Result<()> {
                 let Some(buffer) = sample.buffer() else { continue };
                 let map = buffer.map_readable().map_err(|_| anyhow!("unreadable access unit"))?;
                 let ts = |t: Option<gst::ClockTime>| t.map(|t| t.nseconds()).unwrap_or(NONE_TS);
-                let mut rec = Vec::with_capacity(28 + map.len());
+                // The encoder moves its segment by the same constant as its PTS, so the running time is still the input's PTS (the appsrc's
+                // segment starts at 0).
+                let input_pts = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>()?.to_running_time(buffer.pts()));
+                let mut rec = Vec::with_capacity(SAMPLE_HEAD + map.len());
                 rec.extend_from_slice(&ts(buffer.pts()).to_le_bytes());
                 rec.extend_from_slice(&ts(buffer.dts()).to_le_bytes());
                 rec.extend_from_slice(&ts(buffer.duration()).to_le_bytes());
                 rec.extend_from_slice(&buffer.flags().bits().to_le_bytes());
+                rec.extend_from_slice(&ts(input_pts).to_le_bytes());
                 rec.extend_from_slice(map.as_slice());
                 write_record(&mut out, OUT_SAMPLE, &rec)?;
                 out.flush()?;
@@ -1180,21 +1166,5 @@ mod tests {
         assert_eq!(probe_with(std::path::Path::new("/nonexistent/simple-screensharing")), None);
         assert_eq!(probe_with(std::path::Path::new("/bin/false")), None);
         assert_eq!(probe_with(std::path::Path::new("/bin/true")), None);
-    }
-}
-
-#[cfg(test)]
-mod clock_shift_tests {
-    use super::output_clock_shift;
-
-    #[test]
-    fn the_shift_is_found_even_when_the_first_frame_made_no_output() {
-        let sent = [100, 1_200, 2_250, 3_100, 4_300, 5_000];
-        let c = 3_600_000_000_000u64;
-        // frame 0 produced nothing: the first access unit is frame 1
-        let out = [sent[1] + c, sent[2] + c, sent[3] + c, sent[4] + c];
-        assert_eq!(output_clock_shift(&sent, &out), Some((c as i64) + 0));
-        // an output that matches no input spacing
-        assert_eq!(output_clock_shift(&sent, &[10, 20, 30, 40]), None);
     }
 }

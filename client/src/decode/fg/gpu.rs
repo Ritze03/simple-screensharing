@@ -1,4 +1,4 @@
-//! The frame-generation library on wgpu's own Vulkan device, recorded into egui's command encoder.
+//! The frame-generation library on wgpu's own Vulkan device, in command buffers of its own.
 //!
 //! # Why this is correct (the three rules)
 //!
@@ -19,10 +19,15 @@
 //!    the library: one raw global memory barrier ([`record_library`]) is recorded first. Library writes to `out` reach
 //!    the display pass through wgpu's own `GENERAL -> shader-read` transition (its source scope is storage writes in
 //!    compute, which is what the library does).
-//! 3. **Where raw commands may go.** wgpu-core closes the raw command buffer around every pass (the pass's transition
-//!    buffer is inserted in front of it), so `CommandEncoder::as_hal_mut` between passes opens a fresh raw buffer that
-//!    sits in submission order between the passes before and after it. Recording must happen outside a render pass
-//!    (`prepare` runs before egui's pass starts). One closure = one raw buffer = one `begin_frame`.
+//! 3. **Where raw commands may go.** Into an encoder that holds NOTHING else. wgpu-core (27) only notes down passes and
+//!    copies and encodes them in `finish()`, while `CommandEncoder::as_hal_mut` records at once: raw commands run before
+//!    every pass of the same encoder, wherever they were called. Recorded into egui's encoder after the conversion, the
+//!    library ran BEFORE it: its search compared a frame with the three frames older picture that was still in the ring
+//!    slot (motion backwards), in layouts that were not `GENERAL`. So: one encoder for the conversion and touch passes, a
+//!    second one for the library, submitted in that order.
+//! 4. **Submitted at once, not with egui's encoder.** egui drops a paint's commands when the surface has no image for it
+//!    (a resize). The ring and the library's estimate would then hold less than `run.rs` believes. Our two command buffers
+//!    are submitted inside `prepare`, so they run before egui's render pass and always.
 //!
 //! The library keeps every estimate in its own memory, so one estimate per real pair serves all outputs of that pair,
 //! recorded in whichever paint first needs it (later paints record only the synthesis).
@@ -30,9 +35,9 @@
 //! Retirement and teardown: see `run.rs` (a `Viewer` is dropped only after the device went idle for all submissions
 //! made while it was alive).
 
-use ash::vk::{self, Handle};
+use ash::vk;
 use eframe::egui_wgpu::wgpu;
-use super::framegen::{Error, Field, Viewer};
+use super::framegen::{DriverWork, Error, Field, Viewer};
 use wgpu::hal::api::Vulkan;
 
 use super::super::render::{chroma_size, chroma_tc_scale, yuv_to_rgb_rows};
@@ -355,7 +360,7 @@ impl Gpu {
         i
     }
 
-    /// The touch pass: every library image as storage (rule 1 of the module docs). Run it right before [`record_library`].
+    /// The touch pass: every library image as storage (rule 1 of the module docs). Its encoder is submitted right before [`record_library`]'s.
     pub(super) fn touch(&self, encoder: &mut wgpu::CommandEncoder, sh: &Shaders) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fg touch"), timestamp_writes: None });
         pass.set_pipeline(&sh.touch);
@@ -394,8 +399,7 @@ pub(super) struct LibJob<'a> {
     pub t: f32,
 }
 
-/// Records the job into `encoder`'s raw command buffer. The caller ran [`Gpu::touch`] first (same encoder, nothing
-/// between). `Err` means nothing of the job was recorded (a raw barrier may have been).
+/// Records the job into `encoder`, which must be otherwise empty (rule 3) and submitted right after the one with [`Gpu::touch`]. `Err` means nothing of the job was recorded (a raw barrier may have been).
 pub(super) fn record_library(h: &HalHandles, encoder: &mut wgpu::CommandEncoder, gpu: &Gpu, viewer: &mut Viewer, job: &LibJob<'_>) -> Result<(), String> {
     // One guard at a time: each `as_hal` holds wgpu's snatch lock, which must not be taken recursively.
     let raw = |view: &wgpu::TextureView, what: &str| -> Result<vk::ImageView, String> {
@@ -435,16 +439,20 @@ pub(super) fn spawn_create(
     keep: wgpu::Device,
     w: u32,
     hgt: u32,
-    cache: vk::PipelineCache,
+    cache: std::sync::Arc<PipelineCache>,
 ) -> std::sync::mpsc::Receiver<Result<Viewer, Error>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("fg-create".into()).spawn(move || {
-        let r = unsafe { Viewer::new(&h.instance, h.phys, &h.device, w, hgt, (cache != vk::PipelineCache::null()).then_some(cache)) };
+        // Closing the app meanwhile waits for this (see `DriverWork`).
+        let Some(work) = DriverWork::begin() else { return };
+        let r = unsafe { Viewer::new(&h.instance, h.phys, &h.device, w, hgt, cache.get()) };
         if let Err(back) = tx.send(r) {
             // nobody is waiting any more: free it here, before the device clone goes
             drop(back);
         }
+        drop(cache);
         drop(keep);
+        drop(work);
     });
     if let Err(e) = spawned {
         let (tx2, rx2) = std::sync::mpsc::channel();
@@ -455,17 +463,30 @@ pub(super) fn spawn_create(
 }
 
 /// A process-lifetime in-memory pipeline cache (a re-creation after a resize or a switch is then warm).
-pub(super) fn create_pipeline_cache(h: &HalHandles) -> vk::PipelineCache {
-    unsafe { h.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.unwrap_or(vk::PipelineCache::null())
+///
+/// `Why shared ownership:` the creation thread compiles with it. The manager may be dropped meanwhile (the app closes), so whoever lets go
+/// last destroys it.
+pub(super) struct PipelineCache {
+    raw: vk::PipelineCache,
+    device: ash::Device,
+    /// The VkDevice must outlive the cache.
+    _keep: wgpu::Device,
 }
 
-pub(super) fn destroy_pipeline_cache(h: &HalHandles, c: vk::PipelineCache) {
-    if c != vk::PipelineCache::null() {
-        unsafe { h.device.destroy_pipeline_cache(c, None) };
+impl PipelineCache {
+    pub(super) fn new(h: &HalHandles, keep: wgpu::Device) -> Self {
+        let raw = unsafe { h.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.unwrap_or(vk::PipelineCache::null());
+        Self { raw, device: h.device.clone(), _keep: keep }
+    }
+
+    fn get(&self) -> Option<vk::PipelineCache> {
+        (self.raw != vk::PipelineCache::null()).then_some(self.raw)
     }
 }
 
-#[allow(dead_code)]
-fn _handle_is_raw(c: vk::PipelineCache) -> u64 {
-    c.as_raw()
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        // (destroying a null cache is allowed)
+        unsafe { self.device.destroy_pipeline_cache(self.raw, None) };
+    }
 }

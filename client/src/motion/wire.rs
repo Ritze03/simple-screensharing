@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::state::MotionSupport;
 use crate::protocol::{ConnId, StreamId, StreamInfo, StreamKind};
 
-/// Motion stream ids come from this range, apart from the ids rooms hand out (a counter from 0): the two can only meet after 200 streams
-/// in one room session.
+/// Motion stream ids come from this range, apart from the ids rooms hand out (a counter from 0 that stays below,
+/// `RoomSession::take_stream_id`).
 pub const MOTION_ID_FIRST: u8 = 200;
 
 /// One Motion stream somebody announced: the companion of one of their video streams.

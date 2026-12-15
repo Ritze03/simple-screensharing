@@ -134,6 +134,7 @@ static pacing::Pacer::Inputs conv(const fgc_pacer_inputs& i) {
     in.costSeq = i.cost_seq;
     in.rendererOk = i.renderer_ok != 0;
     in.frameGen = i.frame_gen != 0;
+    in.mediaOffsetNs = i.media_offset_ns;
     return in;
 }
 
@@ -143,6 +144,9 @@ void fgc_pacer_reset(fgc_pacer* p) { if (p) p->p.Reset(); }
 void fgc_pacer_discontinuity(fgc_pacer* p) { if (p) p->p.Discontinuity(); }
 void fgc_pacer_on_arrival(fgc_pacer* p, uint64_t id, uint64_t t, uint64_t key, uint32_t w, uint32_t h, uint32_t fmt) {
     if (p) p->p.OnArrival(id, t, key, pacing::FrameFormat{w, h, fmt});
+}
+int fgc_pacer_on_frame(fgc_pacer* p, uint64_t id, uint64_t pts, uint64_t key, uint32_t w, uint32_t h, uint32_t fmt) {
+    return p && p->p.OnFrame(id, pts, key, pacing::FrameFormat{w, h, fmt});
 }
 void fgc_pacer_on_paint(fgc_pacer* p, const fgc_pacer_inputs* in, uint64_t newest, int tick, int skippable, fgc_decision* out) {
     if (!p || !in || !out) return;
