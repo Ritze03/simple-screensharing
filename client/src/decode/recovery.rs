@@ -18,8 +18,11 @@
 //!   pipeline in place when requests do not help or keyframes arrive and nothing
 //!   decodes. Also asks for a keyframe, a reset is useless without one.
 //! * **L3 reconnect** ([`RecoveryAction::Reconnect`]): the stream was flowing and
-//!   then nothing at all arrived for [`L3_SILENCE`]; the path is dead, do not
-//!   wait for the QUIC idle timeout.
+//!   then nothing at all arrived for [`L3_SILENCE`] *and the connection received no
+//!   packet either* ([`LinkWatch`]); the path is dead, do not wait for the QUIC idle
+//!   timeout. A silent stream on a live connection is the sharer's problem (its
+//!   encoder died, it stopped): the room and our own shares stay, the stream is
+//!   re-subscribed now and then ([`SILENT_REASK`]).
 //!
 //! Everything here takes an injected `now` and the decoder's counters as
 //! arguments, so the timing is unit-tested without sleeping.
@@ -96,6 +99,14 @@ const UNDECODED_MIN_FED: u32 = 3;
 /// A decoder is not reset more often than this.
 pub(super) const L2_MIN_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const L3_SILENCE: Duration = Duration::from_secs(8);
+/// Pause before the n-th re-subscribe (index `n - 1`, last repeats) of a stream that stays silent
+/// while the connection itself is alive. The first one goes out at [`L3_SILENCE`].
+pub(super) const SILENT_REASK: [Duration; 3] = [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+/// The connection counts as dead when it received no UDP datagram at all for this long. A healthy
+/// connection receives at least one every keep-alive interval (5 s: the ack of our own ping), so
+/// this leaves two seconds of slack; a black hole reads as dead at [`L3_SILENCE`] because the
+/// stream's silence and the receive silence start together.
+pub const LINK_DEAD_AFTER: Duration = Duration::from_secs(7);
 /// An arrival gap this long on a flowing stream counts as loss evidence ...
 const GAP_LOSS: Duration = Duration::from_millis(500);
 /// ... and a hole this long asks for a keyframe whatever the GOP schedule says.
@@ -177,6 +188,9 @@ pub(super) struct Recovery {
     /// Largest of the recent keyframe-to-keyframe intervals.
     gop_est: Duration,
     recent_intervals: [Duration; 3],
+    /// Re-subscribes made during the current silence on a live connection, and the last one.
+    silent_asks: u32,
+    silent_last_ask: Option<Instant>,
     /// Deltas are dropped until a keyframe arrives: only while the decoder has no valid state
     /// (start, reset, it failed, it takes nothing in).
     gate: bool,
@@ -210,6 +224,8 @@ impl Recovery {
             last_keyframe_at: None,
             gop_est: DEFAULT_GOP,
             recent_intervals: [DEFAULT_GOP; 3],
+            silent_asks: 0,
+            silent_last_ask: None,
             gate: true, // nothing decodes before the first keyframe
             episode: None,
             delta_asks: 0,
@@ -232,6 +248,11 @@ impl Recovery {
     /// treat silence as abnormal.
     fn flowing(&self) -> bool {
         self.frames_seen >= FLOWING_MIN_FRAMES && !self.last_stalled && self.gap_ema_ms < FLOWING_MAX_GAP.as_millis() as f64
+    }
+
+    /// Re-subscribes made during the current silence (0 outside one); logs.
+    pub(super) fn silent_asks(&self) -> u32 {
+        self.silent_asks
     }
 
     pub(super) fn last_arrival(&self) -> Option<Instant> {
@@ -277,6 +298,8 @@ impl Recovery {
             self.gap_ema_ms = if self.frames_seen <= 1 { g } else { self.gap_ema_ms * 0.9 + g * 0.1 };
         }
         self.last_arrival = Some(now);
+        self.silent_asks = 0;
+        self.silent_last_ask = None;
         self.last_stalled = obs.stalled;
         self.frames_seen = self.frames_seen.saturating_add(1);
 
@@ -427,11 +450,12 @@ impl Recovery {
 
     /// Periodic driver. `decoded_total` is the decoder's output counter,
     /// `decoder_needs_keyframe` the pipeline thread's "dropping deltas until an
-    /// IDR" flag. Returns what to do now, at most one action per call.
+    /// IDR" flag, `link_alive` whether the connection received anything lately
+    /// ([`LinkWatch`]). Returns what to do now, at most one action per call.
     ///
     /// For [`RecoveryAction::ResetDecoder`] the caller must rebuild the pipeline
     /// (this has already recorded it as done).
-    pub(super) fn tick(&mut self, now: Instant, decoded_total: u64, decoder_needs_keyframe: bool) -> Option<RecoveryAction> {
+    pub(super) fn tick(&mut self, now: Instant, decoded_total: u64, decoder_needs_keyframe: bool, link_alive: bool) -> Option<RecoveryAction> {
         // --- decode progress ------------------------------------------------
         if decoded_total > self.decoded_seen {
             self.decoded_seen = decoded_total;
@@ -443,14 +467,31 @@ impl Recovery {
             .flatten()
             .map(|t| now.saturating_duration_since(t));
 
-        // --- L3: the path is dead -------------------------------------------
+        // --- L3: the path is dead, or only this stream is silent -------------
         // Silence only means that for a stream that was flowing before it
         // (`flowing()` is frozen at the last arrival, which is what it is during silence).
         if let Some(last) = self.last_arrival
             && self.flowing()
             && now.saturating_duration_since(last) >= L3_SILENCE
         {
-            return Some(RecoveryAction::Reconnect);
+            if !link_alive {
+                return Some(RecoveryAction::Reconnect);
+            }
+            // The connection is fine, so the sharer (or the relay's subscription) is the
+            // problem: a room reconnect would only tear down our own shares. Re-subscribe,
+            // with growing pauses. Nothing else runs while the silence lasts.
+            let wait = match self.silent_asks {
+                0 => Duration::ZERO,
+                n => SILENT_REASK[(n as usize - 1).min(SILENT_REASK.len() - 1)],
+            };
+            if self.silent_last_ask.is_none_or(|t| now.saturating_duration_since(t) >= wait) {
+                self.silent_asks += 1;
+                self.silent_last_ask = Some(now);
+                self.last_ask_at = Some(now);
+                self.asks_total += 1;
+                return Some(RecoveryAction::RequestKeyframe);
+            }
+            return None;
         }
 
         // --- episode triggers -----------------------------------------------
@@ -506,3 +547,30 @@ impl Recovery {
     }
 }
 
+
+/// Tells a dead connection from a quiet one by whether QUIC received any datagram lately
+/// (`quinn::Connection::stats().udp_rx.datagrams`). Pure: the driver feeds it the counter.
+///
+/// `Why:` one stream going silent says nothing about the connection (a sharer's encoder died:
+/// 10 of 10 field cases reconnected a healthy room and tore down the viewer's own share). A
+/// connection with a live path receives *something* at least every keep-alive interval (the ack
+/// of our ping, the relay's own packets), whatever the media does.
+pub struct LinkWatch {
+    last_rx: Option<u64>,
+    changed_at: Instant,
+}
+
+impl LinkWatch {
+    pub fn new(now: Instant) -> Self {
+        Self { last_rx: None, changed_at: now }
+    }
+
+    /// Record the connection's received-datagram counter; returns whether the link looks alive.
+    pub fn observe(&mut self, now: Instant, rx_datagrams: u64) -> bool {
+        if self.last_rx != Some(rx_datagrams) {
+            self.last_rx = Some(rx_datagrams);
+            self.changed_at = now;
+        }
+        now.saturating_duration_since(self.changed_at) < LINK_DEAD_AFTER
+    }
+}
