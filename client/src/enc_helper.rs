@@ -159,6 +159,11 @@ struct Shared {
     bitrate: AtomicU32,
     sent: AtomicU32,
     dropped_busy: AtomicU32,
+    /// The motion tap of this branch (row 241): the destination's motion data and this branch's generation. Set once, after the branch
+    /// exists ([`HelperGuard::attach_motion`]).
+    motion: std::sync::OnceLock<(Arc<crate::motion::MotionDest>, u64)>,
+    /// PTS (ns) of the first frames the encoder got, to measure how far its output clock is shifted (see `MotionDest::set_pts_shift_us`).
+    first_sent: Mutex<Vec<u64>>,
 }
 
 impl Shared {
@@ -197,6 +202,13 @@ impl HelperGuard {
 
     pub fn bitrate_kbps(&self) -> u32 {
         self.shared.bitrate.load(Ordering::Relaxed)
+    }
+
+    /// Connects this branch's frames to the destination's motion data (row 241): every frame handed to the encoder from now on is offered
+    /// to the estimator when somebody wants motion data (`MotionDest::wants_frames`, one atomic load otherwise). `generation` is what
+    /// `MotionDest::set_branch` returned for this branch.
+    pub fn attach_motion(&self, dest: Arc<crate::motion::MotionDest>, generation: u64) {
+        let _ = self.shared.motion.set((dest, generation));
     }
 
     /// Why the helper crashed (killed by a signal it was not sent), once it did: what the destination
@@ -277,6 +289,8 @@ pub fn spawn(
         bitrate: AtomicU32::new(initial_bitrate_kbps),
         sent: AtomicU32::new(0),
         dropped_busy: AtomicU32::new(0),
+        motion: std::sync::OnceLock::new(),
+        first_sent: Mutex::new(Vec::new()),
     });
     let child = Arc::new(Mutex::new(Some(child)));
     let guard = HelperGuard { shared: shared.clone(), child: child.clone() };
@@ -587,6 +601,19 @@ fn send_frame(shared: &Shared, sample: &gst::Sample) -> Result<gst::FlowSuccess,
     match shared.send(&msg, &fds) {
         Ok(()) => {
             shared.sent.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut head = shared.first_sent.lock().unwrap();
+                if head.len() < SHIFT_PROBE_SENT {
+                    head.push(ts(buffer.pts()));
+                }
+            }
+            // The motion tap: exactly the frames the encoder got (after every drop above). Never waits; with nothing wanted it is one
+            // OnceLock read and one atomic load.
+            if let Some((dest, generation)) = shared.motion.get()
+                && dest.wants_frames()
+            {
+                dest.tap(*generation, |after_gap| crate::motion::tap::frame_from_sample(sample, &buffer, *generation, after_gap));
+            }
             shared.in_flight.lock().unwrap().push_back((ts(buffer.pts()), buffer));
             Ok(gst::FlowSuccess::Ok)
         }
@@ -604,8 +631,25 @@ fn send_frame(shared: &Shared, sample: &gst::Sample) -> Result<gst::FlowSuccess,
 }
 
 /// Reads the helper's records until it ends: `Ok` on its EOS, `Err` when the pipe closed without one.
+/// Frames of input and access units of output kept to find the encoder's clock shift.
+const SHIFT_PROBE_SENT: usize = 12;
+const SHIFT_PROBE_OUT: usize = 4;
+
+/// How far the encoder's output PTS runs ahead of its input PTS, in ns: the VA encoder adds a large constant, and the first frame(s)
+/// may make no access unit, so the first output is aligned to the input by the exact PTS spacing of the first few frames.
+/// `Why not just first-out minus first-in:` that was 12 ms off in the rig (the first frame produced nothing), which makes every
+/// motion pair miss its video frame.
+fn output_clock_shift(sent: &[u64], out: &[u64]) -> Option<i64> {
+    (0..sent.len().saturating_sub(out.len() - 1)).find_map(|j| {
+        let fits = out.iter().enumerate().all(|(i, o)| o.wrapping_sub(out[0]) == sent[j + i].wrapping_sub(sent[j]));
+        fits.then(|| out[0] as i64 - sent[j] as i64)
+    })
+}
+
 fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_app::AppSrc) -> io::Result<()> {
     let mut r = BufReader::with_capacity(1 << 20, stdout);
+    let mut shift_set = false;
+    let mut first_out: Vec<u64> = Vec::new();
     loop {
         let mut head = [0u8; 5];
         r.read_exact(&mut head)?;
@@ -629,6 +673,18 @@ fn read_output(stdout: std::process::ChildStdout, shared: &Shared, output: &gst_
                     b.set_dts(t(dts));
                     b.set_duration(t(dur));
                     b.set_flags(gst::BufferFlags::from_bits_truncate(flags));
+                }
+                if pts != NONE_TS && !shift_set {
+                    first_out.push(pts);
+                    if first_out.len() >= SHIFT_PROBE_OUT {
+                        shift_set = true;
+                        if let Some((dest, _)) = shared.motion.get() {
+                            match output_clock_shift(&shared.first_sent.lock().unwrap(), &first_out) {
+                                Some(shift_ns) => dest.set_pts_shift_us(shift_ns / 1000),
+                                None => dest.fail("could not match the encoder's output frames to its input frames".into()),
+                            }
+                        }
+                    }
                 }
                 if pts != NONE_TS {
                     shared.release_up_to(pts);
@@ -1124,5 +1180,21 @@ mod tests {
         assert_eq!(probe_with(std::path::Path::new("/nonexistent/simple-screensharing")), None);
         assert_eq!(probe_with(std::path::Path::new("/bin/false")), None);
         assert_eq!(probe_with(std::path::Path::new("/bin/true")), None);
+    }
+}
+
+#[cfg(test)]
+mod clock_shift_tests {
+    use super::output_clock_shift;
+
+    #[test]
+    fn the_shift_is_found_even_when_the_first_frame_made_no_output() {
+        let sent = [100, 1_200, 2_250, 3_100, 4_300, 5_000];
+        let c = 3_600_000_000_000u64;
+        // frame 0 produced nothing: the first access unit is frame 1
+        let out = [sent[1] + c, sent[2] + c, sent[3] + c, sent[4] + c];
+        assert_eq!(output_clock_shift(&sent, &out), Some((c as i64) + 0));
+        // an output that matches no input spacing
+        assert_eq!(output_clock_shift(&sent, &[10, 20, 30, 40]), None);
     }
 }

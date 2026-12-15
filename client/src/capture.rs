@@ -2855,10 +2855,18 @@ pub struct DestinationHandle {
     /// it onto the wire (`send_media_payload` returned `Ok`), so the two can
     /// diverge on a send error.
     sent_fps: Arc<AtomicU32>,
+    /// Motion data of this destination (row 241): the switch, its state, the estimator. See [`crate::motion`].
+    motion: Arc<crate::motion::MotionDest>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl DestinationHandle {
+    /// The motion data of this destination: `set_offer(bool)` is the per-share switch (default off, live-changeable), `state()` its
+    /// readable state (off / not possible with a reason / starting / offered / active with N viewers), `blocker()` what stops it.
+    pub fn motion(&self) -> &Arc<crate::motion::MotionDest> {
+        &self.motion
+    }
+
     /// Shared handle onto this destination's lifecycle state — see
     /// [`destination::DestinationRuntime`]. `ui.rs` clones this into its own
     /// `Destination` so the UI can read the state machine every repaint
@@ -3521,6 +3529,10 @@ async fn spawn_destination(
         }
     }
 
+    // Motion data of this destination (row 241): off and idle until the offer switch is on, the relay acked and somebody subscribed.
+    let motion = crate::motion::new_dest(client, stream_id, label);
+    encode_branch.attach_motion(&motion);
+
     // Feed the branch's proving IDR through the normal accounting so it is
     // cached for the stall protocol and drives `Starting` → `Live` exactly
     // once, in one place — and, critically, so it actually reaches the
@@ -3537,6 +3549,7 @@ async fn spawn_destination(
                 runtime.note_encoded_frame(true, payload, Instant::now());
                 (runtime.wire_pts_from_buffer(buffer_pts_us), runtime.is_stalled())
             };
+            motion.note_stamped(buffer_pts_us, wire_pts_us);
             if let Err(e) = send_media_payload(client, stream_id, payload, wire_pts_us, true, stalled) {
                 tracing::warn!("stream {stream_id}: could not send the branch's first IDR: {e:#}");
             }
@@ -3552,8 +3565,12 @@ async fn spawn_destination(
         // built-then-abandoned cleanup contract every failure path in
         // [`branch::add_branch_live`] follows.
         let _ = branch::remove_branch(pipeline, tee, encode_branch).await;
+        motion.shutdown();
         return Err(e).context("failed to announce video stream to the relay");
     }
+
+    // The Motion stream is announced (and stopped) by its own task, only once the video stream is on the relay.
+    motion.attach_ctl(tokio::spawn(crate::motion::ctl::run(motion.clone(), client.clone(), runtime.clone())).abort_handle());
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let encoder_fps = Arc::new(AtomicU32::new(0));
@@ -3568,10 +3585,11 @@ async fn spawn_destination(
         encoder_fps.clone(),
         sent_fps.clone(),
         capture_errors.clone(),
+        motion.clone(),
         cmd_rx,
     ));
 
-    Ok(DestinationHandle { key, stream_id, cmd_tx, runtime, encoder_fps, sent_fps, task })
+    Ok(DestinationHandle { key, stream_id, cmd_tx, runtime, encoder_fps, sent_fps, motion, task })
 }
 
 /// Bridges `preview_sink`'s raw-RGB samples (the tee's low-rate branch, see
@@ -3929,6 +3947,11 @@ impl CaptureHandle {
 
     pub fn destination_runtime(&self, key: DestKey) -> Option<destination::SharedDestination> {
         self.destination(key).map(|d| d.runtime())
+    }
+
+    /// The motion data (offer switch and state) of one destination, see [`DestinationHandle::motion`].
+    pub fn destination_motion(&self, key: DestKey) -> Option<Arc<crate::motion::MotionDest>> {
+        self.destination(key).map(|d| d.motion.clone())
     }
 
     /// This destination's live encode rate — see [`ENCODER_FPS_WINDOW`]. `0`
@@ -4886,6 +4909,7 @@ async fn destination_pump(
     encoder_fps: Arc<AtomicU32>,
     sent_fps: Arc<AtomicU32>,
     capture_errors: CaptureErrors,
+    motion: Arc<crate::motion::MotionDest>,
     mut cmd_rx: mpsc::UnboundedReceiver<DestCmd>,
 ) {
     let start = Instant::now();
@@ -4980,7 +5004,7 @@ async fn destination_pump(
                             let was_stalled = runtime.lock().unwrap().is_stalled();
                             let pulled = Instant::now();
                             let capture_pts_us = sample.buffer().and_then(|b| b.pts()).map(|t| t.useconds());
-                            let prepared = send_encoded_sample(&client, stream_id, &sample, start, &runtime);
+                            let prepared = send_encoded_sample(&client, stream_id, &sample, start, &runtime, &motion);
                             let params = runtime.lock().unwrap().params();
                             if let Ok(p) = &prepared
                                 && p.keyframe
@@ -5333,6 +5357,7 @@ async fn destination_pump(
                                 // the destination's paused state across.
                                 new_branch.set_paused(true, stream_id);
                             }
+                            new_branch.attach_motion(&motion);
                             branch = Some(new_branch);
                             branch_ended = false;
                             runtime.lock().unwrap().restart_silence_clock(Instant::now());
@@ -5477,6 +5502,9 @@ async fn destination_pump(
                 // and it used to run first, so viewers kept the tile of a
                 // stream that was already over for as long as it took. The
                 // relay does not need the branch gone to drop the stream.
+                // The Motion stream goes first (the relay would stop it with the video stream anyway; an explicit stop leaves nothing
+                // to chance if either message is lost).
+                let _ = tokio::time::timeout(STOP_NOTIFY_TIMEOUT, crate::motion::ctl::finish(&motion, &client)).await;
                 match tokio::time::timeout(STOP_NOTIFY_TIMEOUT, client.stop_stream(stream_id)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => tracing::warn!("error notifying relay that stream {stream_id} stopped: {e:#}"),
@@ -6047,6 +6075,7 @@ fn send_encoded_sample(
     sample: &gst::Sample,
     start: Instant,
     runtime: &destination::SharedDestination,
+    motion: &crate::motion::MotionDest,
 ) -> Result<PreparedMedia> {
     let buffer = sample.buffer().ok_or_else(|| anyhow!("sample had no buffer"))?;
 
@@ -6072,6 +6101,8 @@ fn send_encoded_sample(
         runtime.note_encoded_frame(keyframe, payload, Instant::now());
         (runtime.wire_pts_from_buffer(buffer_pts_us), runtime.is_stalled())
     };
+    // Motion data pairs frames by what the pump stamps here (`wire_pts_from_buffer` is stateful: exactly one call per access unit).
+    motion.note_stamped(buffer_pts_us, wire_pts_us);
 
     prepare_media_payload(client, stream_id, payload, wire_pts_us, keyframe, stalled)
 }
@@ -8175,6 +8206,28 @@ pub mod branch {
                 BranchEncoder::Element(_) => None,
                 #[cfg(target_os = "linux")]
                 BranchEncoder::Helper(h) => Some(h.pid()),
+            }
+        }
+
+        /// Connects this branch to its destination's motion data (row 241): the encoder helper's frame hand-over offers its frames to
+        /// the estimator while somebody wants motion data. A branch whose frames cannot reach the estimator (an encoder inside the app,
+        /// the software encoder) tells the destination why, which makes the offer "not possible" with that reason. Call it for every new
+        /// branch (the first one and each swap's), before it is put to use.
+        pub fn attach_motion(&self, motion: &Arc<crate::motion::MotionDest>) {
+            match &self.encoder {
+                #[cfg(target_os = "linux")]
+                BranchEncoder::Helper(h) => {
+                    let generation = motion.set_branch(None);
+                    h.attach_motion(motion.clone(), generation);
+                }
+                BranchEncoder::Element(_) => {
+                    let why = if self.backend == EncoderBackend::Software {
+                        "software encoder: its frames are in system memory"
+                    } else {
+                        "the encoder runs inside the app, not in a helper process"
+                    };
+                    motion.set_branch(Some(why.to_string()));
+                }
             }
         }
 

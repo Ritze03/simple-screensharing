@@ -109,11 +109,12 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::fragment::Reassembler;
+use crate::motion::{MotionFrame, MotionNet, MotionStreamInfo, MotionSupport};
 use crate::nack::{hello_loop, SendRing};
 use crate::protocol::{
     cert_hash_of_der, decode_cert_hash, decode_control_payload, encode_cert_hash, encode_control_frame, encode_control_frame_with_trailer, ClientInfo, ClientToRelay, ConnId, CertHash, MediaHeader, Member,
     PresenceEvent, PreviewHeader, RejectReason, RelayToClient, RoomId, StreamId, StreamInfo,
-    StreamKind, is_nack_datagram, unpack_avatars, unpack_viewers, NackRange, pack_avatar_set, AVATAR_TAG_ACK, AVATAR_TAG_HELLO, AVATAR_TAG_LIST, DIAG_TAG_ACK, VIEWERS_TAG_ACK, VIEWERS_TAG_HELLO, VIEWERS_TAG_LIST, MAX_CONTROL_FRAME_LEN, NACK_TAG_HELLO_ACK, NACK_TAG_MISS, NACK_TAG_REQUEST,
+    StreamKind, is_nack_datagram, CAP_MOTION, MOTION_TAG_ACK, MOTION_TAG_HELLO, unpack_avatars, unpack_viewers, NackRange, pack_avatar_set, AVATAR_TAG_ACK, AVATAR_TAG_HELLO, AVATAR_TAG_LIST, DIAG_TAG_ACK, VIEWERS_TAG_ACK, VIEWERS_TAG_HELLO, VIEWERS_TAG_LIST, MAX_CONTROL_FRAME_LEN, NACK_TAG_HELLO_ACK, NACK_TAG_MISS, NACK_TAG_REQUEST,
     PROTOCOL_VERSION, STREAM_TYPE_PREVIEW,
 };
 
@@ -629,6 +630,9 @@ pub struct ScreenshareClient {
     nack_acked: Arc<AtomicBool>,
     /// Our emoji avatar and whether the relay has it (spec §9.2).
     avatar: Arc<AvatarSync>,
+    /// Motion data (spec §4.1.2): the relay's answer to our hello, others' Motion streams (kept out of every stream list) and the
+    /// receivers of subscribed ones.
+    motion: Arc<MotionNet>,
 }
 
 /// SHA-256 of the leaf certificate the relay presented on `connection`, or
@@ -731,7 +735,15 @@ impl ScreenshareClient {
         let nonce_seq = Arc::new(NonceSequence::new(conn_id));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(control_reader_loop(recv, event_tx.clone()));
+        // A client with `CAP_MOTION` is told about Motion streams in the snapshot and in events; the roster, the tiles and the watch logic
+        // read every non-audio stream as video, so they never see one: it is recorded in `motion` instead (see `crate::motion::wire`).
+        let motion = Arc::new(MotionNet::default());
+        let snapshot = PresenceSnapshotState {
+            streams: snapshot.streams.into_iter().filter(|s| !motion.observe_started(s)).collect(),
+            ..snapshot
+        };
+
+        tokio::spawn(control_reader_loop(recv, event_tx.clone(), motion.clone()));
         let send_ring = Arc::new(SendRing::default());
         let nack_acked = Arc::new(AtomicBool::new(false));
         let diag_acked = Arc::new(AtomicBool::new(false));
@@ -747,9 +759,11 @@ impl ScreenshareClient {
             diag_acked.clone(),
             viewers_acked.clone(),
             avatar.clone(),
+            motion.clone(),
         ));
         tokio::spawn(hello_loop(connection.clone(), nack_acked.clone()));
         tokio::spawn(viewers_hello_loop(connection.clone(), viewers_acked));
+        tokio::spawn(motion_hello_loop(connection.clone(), motion.clone()));
         tokio::spawn(avatar_loop(connection.clone(), avatar.clone()));
         tokio::spawn(crate::diag_upload::upload_loop(connection.clone(), diag_acked.clone()));
         tokio::spawn(preview_uni_loop(connection.clone(), parsed.room_key, event_tx));
@@ -765,6 +779,7 @@ impl ScreenshareClient {
             send_ring,
             nack_acked,
             avatar,
+            motion,
         };
 
         Ok((client, snapshot, event_rx))
@@ -857,6 +872,56 @@ impl ScreenshareClient {
         .await
     }
 
+    /// Motion data of this connection (spec §4.1.2): whether the relay carries it, other people's Motion streams, receivers.
+    pub fn motion(&self) -> &Arc<MotionNet> {
+        &self.motion
+    }
+
+    /// Whether the relay carries Motion streams (it acked our hello): unknown while we are still asking, then yes or no.
+    pub fn motion_relay_support(&self) -> MotionSupport {
+        self.motion.support()
+    }
+
+    /// Sends one motion packet on our Motion stream `stream_id`: encrypted like every media payload (the wire PTS of the frame the packet is
+    /// about goes in front of it inside the encryption), fragmented, sent at once. Not paced, never recorded in the retransmit ring
+    /// (a lost motion packet is not worth repairing: the viewer just has no generated frame for that pair).
+    pub fn send_motion_frame(&self, stream_id: StreamId, curr_wire_pts_us: u64, packet: &[u8]) -> Result<()> {
+        let (nonce, counter) = self.nonce_seq.next_nonce(stream_id).map_err(|e| anyhow!("{e}")).context("cannot send another motion packet")?;
+        let ciphertext = encrypt_frame(&self.room_key, stream_id, nonce, curr_wire_pts_us, packet).context("failed to encrypt motion packet")?;
+        let max = self.connection.max_datagram_size().ok_or_else(|| anyhow!("peer does not support QUIC datagrams"))?;
+        let datagrams = crate::fragment::fragment_frame_with_flags(self.conn_id, stream_id, counter, 0, &ciphertext, max).context("failed to fragment motion packet")?;
+        for d in datagrams {
+            self.connection.send_datagram(Bytes::from(d)).map_err(|e| anyhow!("failed to send motion datagram: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The Motion stream that goes with `owner`'s video stream `video_stream_id` (what a viewer subscribes to for frame generation).
+    pub fn motion_stream_of(&self, owner: ConnId, video_stream_id: StreamId) -> Option<MotionStreamInfo> {
+        self.motion.stream_for(owner, video_stream_id)
+    }
+
+    /// Subscribes to the Motion stream of `owner`'s video stream and returns the bounded channel its decrypted frames arrive in
+    /// (`MotionFrame { owner, stream_id, pts_us, payload }`; `payload` is for `protocol::motion::decode`; `pts_us` is the sender's wire PTS of
+    /// the packet's `curr` frame). No keyframes, NACK, playout buffer or decoder are involved. Dropping the receiver stops the delivery; call
+    /// [`Self::unsubscribe_motion`] to tell the relay too. The receiver must be drained: a full channel drops the newest frames.
+    pub async fn subscribe_motion(&self, owner: ConnId, video_stream_id: StreamId) -> Result<std::sync::mpsc::Receiver<MotionFrame>> {
+        let info = self.motion.stream_for(owner, video_stream_id).ok_or_else(|| anyhow!("that stream offers no motion data"))?;
+        let rx = self.motion.register_rx(owner, info.stream_id, crate::motion::wire::RX_CAPACITY);
+        if let Err(e) = self.subscribe(owner, info.stream_id).await {
+            self.motion.unregister_rx(owner, info.stream_id);
+            return Err(e);
+        }
+        Ok(rx)
+    }
+
+    /// Ends [`Self::subscribe_motion`] (a no-op when there is no such subscription).
+    pub async fn unsubscribe_motion(&self, owner: ConnId, video_stream_id: StreamId) -> Result<()> {
+        let Some(info) = self.motion.stream_for(owner, video_stream_id) else { return Ok(()) };
+        self.motion.unregister_rx(owner, info.stream_id);
+        self.unsubscribe(owner, info.stream_id).await
+    }
+
     pub async fn stop_stream(&self, stream_id: StreamId) -> Result<()> {
         self.send_ring.forget(stream_id);
         self.send_control(&ClientToRelay::StopStream { stream_id }).await
@@ -929,7 +994,9 @@ pub(crate) fn own_client_info() -> ClientInfo {
     } else {
         format!("{}+{commit}", env!("CARGO_PKG_VERSION"))
     };
-    ClientInfo { platform: platform.to_owned(), version, caps: 0 }
+    // Motion data (frame generation) exists on Linux only: a client of another platform says nothing, and the relay hides Motion streams from it.
+    let caps = if cfg!(target_os = "linux") { CAP_MOTION } else { 0 };
+    ClientInfo { platform: platform.to_owned(), version, caps }
 }
 
 async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<RelayToClient> {
@@ -948,15 +1015,26 @@ async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<RelayToCli
     decode_control_payload(&payload)
 }
 
-async fn control_reader_loop(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<ClientEvent>) {
+async fn control_reader_loop(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<ClientEvent>, motion: Arc<MotionNet>) {
     loop {
         match read_control_message(&mut recv).await {
             Ok(RelayToClient::PresenceDelta { event }) => {
+                // Motion streams never reach the roster (see `connect`): recorded in `motion`, the event swallowed.
+                match &event {
+                    PresenceEvent::StreamStarted(info) if motion.observe_started(info) => continue,
+                    PresenceEvent::StreamStopped { conn_id, stream_id } if motion.observe_stopped(*conn_id, *stream_id) => continue,
+                    PresenceEvent::MemberLeft { conn_id } => motion.observe_member_left(*conn_id),
+                    _ => {}
+                }
                 if tx.send(ClientEvent::PresenceDelta(event)).is_err() {
                     return;
                 }
             }
             Ok(RelayToClient::SubscriberCount { stream_id, count }) => {
+                // The count of one of our own Motion streams drives the estimator; it is not an event for the session.
+                if motion.own_subscriber_count(stream_id, count) {
+                    continue;
+                }
                 if tx.send(ClientEvent::SubscriberCount { stream_id, count }).is_err() {
                     return;
                 }
@@ -992,6 +1070,25 @@ async fn viewers_hello_loop(connection: quinn::Connection, acked: Arc<AtomicBool
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Asks the relay to let us announce Motion streams (spec §4.1.2): one 1-byte datagram per second, at most 10, until it acks; ten without
+/// an answer means an older relay (support "no"; a late ack still turns it into "yes"). Linux only: elsewhere there is no motion data.
+async fn motion_hello_loop(connection: quinn::Connection, motion: Arc<MotionNet>) {
+    if !cfg!(target_os = "linux") {
+        motion.set_support(MotionSupport::No);
+        return;
+    }
+    for _ in 0..10 {
+        if motion.support() == MotionSupport::Yes || connection.send_datagram(Bytes::from_static(&[MOTION_TAG_HELLO])).is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if motion.support() == MotionSupport::Unknown {
+        tracing::debug!("the relay did not answer the motion hello: it does not carry motion data");
+        motion.set_support(MotionSupport::No);
     }
 }
 
@@ -1052,8 +1149,11 @@ async fn datagram_reader_loop(
     diag_acked: Arc<AtomicBool>,
     viewers_acked: Arc<AtomicBool>,
     avatar: Arc<AvatarSync>,
+    motion: Arc<MotionNet>,
 ) {
     let mut reassembler = Reassembler::new();
+    // Motion streams get a reassembler of their own, always in legacy mode: no NACK requests, no waiting for earlier frames.
+    let mut motion_reassembler = Reassembler::new();
     let mut last_poll = Instant::now();
     let mut logged = (crate::fragment::NackStats::default(), 0u64, Instant::now());
     loop {
@@ -1070,6 +1170,7 @@ async fn datagram_reader_loop(
         };
         let now = Instant::now();
         let mut frames = Vec::new();
+        let mut motion_frames = Vec::new();
         if let Some(datagram) = datagram {
             if datagram.first() == Some(&VIEWERS_TAG_LIST) {
                 // Who watches one of our streams (spec §9.1). A media datagram never starts with
@@ -1094,6 +1195,11 @@ async fn datagram_reader_loop(
                     tracing::debug!("the relay carries emoji avatars");
                     let _ = tx.send(ClientEvent::AvatarsSupported);
                 }
+            } else if datagram.as_ref() == [MOTION_TAG_ACK] {
+                if motion.support() != MotionSupport::Yes {
+                    tracing::debug!("the relay carries motion data");
+                    motion.set_support(MotionSupport::Yes);
+                }
             } else if datagram.as_ref() == [VIEWERS_TAG_ACK] {
                 if !viewers_acked.swap(true, Ordering::Relaxed) {
                     tracing::debug!("the relay reports who watches our streams");
@@ -1108,6 +1214,9 @@ async fn datagram_reader_loop(
                 handle_nack_datagram(&datagram, &connection, own_id, &send_ring, &nack_acked, &mut reassembler);
             } else {
                 match MediaHeader::unpack(&datagram) {
+                    Ok((header, fragment_payload)) if motion.is_rx(header.conn_id, header.stream_id) => {
+                        motion_frames.extend(motion_reassembler.ingest(now, &header, fragment_payload))
+                    }
                     Ok((header, fragment_payload)) => frames.extend(reassembler.ingest(now, &header, fragment_payload)),
                     Err(e) => tracing::warn!("dropping malformed media datagram: {e}"),
                 }
@@ -1122,6 +1231,13 @@ async fn datagram_reader_loop(
             }
         }
         log_nack_activity(&reassembler, &send_ring, &connection, &mut logged);
+        for done in motion_frames {
+            let nonce = build_nonce(done.conn_id, done.frame_id);
+            match decrypt_frame(&room_key, done.stream_id, nonce, &done.ciphertext) {
+                Ok((pts_us, payload)) => motion.deliver(MotionFrame { owner: done.conn_id, stream_id: done.stream_id, pts_us, payload }),
+                Err(e) => tracing::warn!("dropping motion packet that failed to decrypt: {e}"),
+            }
+        }
         for done in frames {
             let nonce = build_nonce(done.conn_id, done.frame_id);
             match decrypt_frame(&room_key, done.stream_id, nonce, &done.ciphertext) {
