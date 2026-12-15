@@ -20,6 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use protocol_motion::Field;
+use protocol_motion::ui::UiSender;
 
 use super::pairs::{MatchStats, Matcher, Ready};
 use super::state::{self, Inputs, MotionSupport, OfferState};
@@ -52,12 +53,19 @@ pub struct TapFrame {
     pub keep: Box<dyn Any + Send>,
 }
 
+/// The motion of one pair of frames.
+pub struct Estimated {
+    pub field: Field,
+    /// The interface mask for the pair (`framegen::Sender::ui_mask`), `None` when it is not searched for.
+    pub ui: Option<Vec<u32>>,
+}
+
 /// What an [`Engine`] made of one frame.
 pub enum EngineOut {
     /// First frame after a reset: nothing to compare with.
     NoPair,
     /// The motion between the previous frame and this one (`prev_delta_us` is filled in later, from the wire PTS values).
-    Pair(Box<Field>),
+    Pair(Box<Estimated>),
     /// This frame could not be taken (for example the producer was not finished writing): not an error; the sequence restarts after it.
     Skipped(String),
 }
@@ -518,7 +526,8 @@ fn worker_main(core: Arc<Core>) {
     let mut engine: Option<Box<dyn Engine>> = None;
     let mut last_pts: Option<u64> = None;
     let mut last_generation = 0u64;
-    let mut matcher: Matcher<Box<Field>> = Matcher::new();
+    let mut matcher: Matcher<Box<Estimated>> = Matcher::new();
+    let mut ui: Option<UiSender> = None;
     let mut last_frame_at = Instant::now();
     let mut w = Window { since: Instant::now(), pairs: 0, packets: 0, bytes: 0, tapped: 0, skipped_busy: 0, skipped: 0, est_us: 0, est_max_us: 0, send_busy: 0, matched: MatchStats::default() };
     // SSS_MOTION_TRACE=1: the first PTS pairs of each kind, to see how the tap's and the pump's clocks relate.
@@ -532,7 +541,7 @@ fn worker_main(core: Arc<Core>) {
                     tracing::info!("motion trace: stamp buffer pts {b} -> wire pts {wp}");
                 }
                 for r in matcher.stamp(b, wp) {
-                    send_ready(&core, r, &mut w);
+                    send_ready(&core, r, &mut ui, &mut w);
                 }
             }
             Some(Item::Frame(f)) => {
@@ -576,7 +585,7 @@ fn worker_main(core: Arc<Core>) {
                         if let Some(prev) = last_pts
                             && let Some(r) = matcher.field(prev, f.pts_us, field)
                         {
-                            send_ready(&core, r, &mut w);
+                            send_ready(&core, r, &mut ui, &mut w);
                         }
                         last_pts = Some(f.pts_us);
                     }
@@ -611,7 +620,7 @@ fn worker_main(core: Arc<Core>) {
     }
 }
 
-fn send_ready(core: &Core, r: Ready<Box<Field>>, w: &mut Window) {
+fn send_ready(core: &Core, r: Ready<Box<Estimated>>, ui: &mut Option<UiSender>, w: &mut Window) {
     let raw = core.motion_stream_id.load(Ordering::Relaxed);
     if raw == NO_STREAM {
         return;
@@ -619,8 +628,18 @@ fn send_ready(core: &Core, r: Ready<Box<Field>>, w: &mut Window) {
     let id = raw as u8;
     let delta = r.curr_wire_pts_us - r.prev_wire_pts_us;
     let Ok(delta) = u32::try_from(delta) else { return };
-    let mut field = r.payload;
+    let Estimated { mut field, ui: mask } = *r.payload;
     field.prev_delta_us = delta;
+    // Here and not where the mask was found: the updates must be numbered in the order the packets go out.
+    field.ui = mask.and_then(|m| {
+        let size = (field.width, field.height);
+        if ui.as_ref().is_none_or(|u| u.size() != size) {
+            // (any start that is not the number a viewer may still hold; `UiSender::new`)
+            let clock = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u32);
+            *ui = Some(UiSender::new(size.0, size.1, clock));
+        }
+        ui.as_mut()?.update(&m)
+    });
     let packet = protocol_motion::encode(&field);
     match core.sink.send(id, r.curr_wire_pts_us, &packet) {
         SendOutcome::Sent => {
@@ -639,7 +658,7 @@ fn send_ready(core: &Core, r: Ready<Box<Field>>, w: &mut Window) {
     }
 }
 
-fn log_window(core: &Core, w: &mut Window, matcher: &Matcher<Box<Field>>) {
+fn log_window(core: &Core, w: &mut Window, matcher: &Matcher<Box<Estimated>>) {
     let secs = w.since.elapsed().as_secs_f64();
     let m = matcher.stats();
     *core.matcher_stats.lock().unwrap() = m;
@@ -718,7 +737,7 @@ mod tests {
             }
             let pair = self.have_prev;
             self.have_prev = true;
-            Ok(if pair { EngineOut::Pair(Box::new(Field::zeroed(1920, 1080))) } else { EngineOut::NoPair })
+            Ok(if pair { EngineOut::Pair(Box::new(Estimated { field: Field::zeroed(1920, 1080), ui: Some(vec![1; 60 * 1080]) })) } else { EngineOut::NoPair })
         }
         fn reset(&mut self) {
             self.log.engine.lock().unwrap().push("reset".into());

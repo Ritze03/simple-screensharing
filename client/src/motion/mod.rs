@@ -53,6 +53,12 @@ pub fn verify_mode() -> bool {
     cfg!(target_os = "linux") && std::env::var("SSS_MOTION_VERIFY").as_deref() == Ok("1")
 }
 
+/// The interface protection of frame generation ("Whole screen V2") is on unless `SSS_FG_UI=off` (a dev aid, to compare). Read by both ends: the
+/// streamer then neither searches nor sends the mask, the viewer ignores it.
+pub fn ui_protection() -> bool {
+    std::env::var("SSS_FG_UI").as_deref() != Ok("off")
+}
+
 /// The motion data of a new video destination (not yet running: [`ctl::run`] is spawned by the capture).
 pub fn new_dest(client: &crate::net::ScreenshareClient, video_stream_id: u8, label: &str) -> Arc<MotionDest> {
     #[cfg(target_os = "linux")]

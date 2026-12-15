@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// (ritz addition) CrosshairV2 state -> a bit plane for a host buffer, so that another machine can apply this machine's detection
+// (Interpolator::recordUiExport). Bit x & 31 of word y * ((W + 31) / 32) + (x >> 5):
+// the pixel is in the mask AND did not change in this pair (the pair gate). Not grown: the importer does that.
+// One thread per word. Reads what ui_v2_update.comp just wrote; M (binding 3) is the caller's buffer.
+#include "ui_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    int stride = (pc.maskW + 31) / 32;
+    if (g.x >= stride || g.y >= pc.maskH) return;
+    uint core = 0u;
+    int n = min(32, pc.maskW - g.x * 32);
+    for (int k = 0; k < n; k++) {
+        uint f = st[(g.y * pc.maskW + g.x * 32 + k) * 4 + 1] >> 24;
+        core |= uint((f & 5u) == 5u) << k;
+    }
+    mk[g.y * stride + g.x] = core;
+}

@@ -47,7 +47,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::wgpu;
-use super::framegen::{self, Pacer, PacerInputs, PacerMode, Viewer};
+use super::framegen::{self, Pacer, PacerInputs, PacerMode, UiSource, Viewer};
 
 use super::trace;
 use super::gpu::{self, Estimate, Gpu, HalHandles, LibJob, ShowKit, Shaders};
@@ -72,6 +72,9 @@ const MAX_ERRORS: u32 = 8;
 const WAITING_CAP: usize = 4;
 /// Pairs between two measurements of the library's GPU time.
 const COST_EVERY: u32 = 120;
+/// `SSS_FG_SOURCE=local`: how much a still pixel may change between two DECODED frames, in 8-bit levels. The library's 3.5 is for clean frames. Chosen,
+/// not measured: well above a codec's noise on a still element, well below the 20 levels of contrast an element must have.
+const LOCAL_UI_THRESHOLD: f32 = 8.0;
 /// How often the pacer's report (delay) is read.
 const REPORT_EVERY: Duration = Duration::from_millis(500);
 
@@ -252,6 +255,8 @@ pub(in crate::decode) struct Hooks {
     pub refresh_hz: Option<f64>,
     /// `SSS_FG_FAKE_MOTION`.
     pub fake_motion: bool,
+    /// Not `SSS_FG_UI=off`.
+    pub ui: bool,
 }
 
 impl Hooks {
@@ -260,6 +265,16 @@ impl Hooks {
             local: local_source(),
             refresh_hz: std::env::var("SSS_FG_REFRESH_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|hz| *hz > 1.0),
             fake_motion: std::env::var_os("SSS_FG_FAKE_MOTION").is_some(),
+            ui: crate::motion::ui_protection(),
+        }
+    }
+
+    /// Where the library gets the interface mask ("Whole screen V2") from.
+    fn ui_source(&self) -> UiSource {
+        match (self.ui, self.local) {
+            (false, _) => UiSource::Off,
+            (true, true) => UiSource::Search { threshold: LOCAL_UI_THRESHOLD },
+            (true, false) => UiSource::Mask,
         }
     }
 }
@@ -404,7 +419,7 @@ impl FgManager {
                     return Step::Fail(FgReason::TooSmall, "the picture is smaller than 16 pixels".into());
                 }
                 let h = self.handles.as_ref().expect("set above").clone();
-                let rx = gpu::spawn_create(h, p.device.clone(), size.0, size.1, self.cache.clone().expect("set with the handles"));
+                let rx = gpu::spawn_create(h, p.device.clone(), size.0, size.1, self.cache.clone().expect("set with the handles"), self.hooks.ui_source());
                 tracing::info!("frame generation: creating the library for {}x{} (real frames keep showing meanwhile)", size.0, size.1);
                 run.phase = Phase::Creating(Create { rx, size, since: p.now });
                 Step::Done(Outcome::Normal)
@@ -528,6 +543,7 @@ impl FgManager {
         // between two paints; two at once (a clump from the network) would make it skip one, and the pair across the hole has no motion data.
         // Waiting costs nothing: a frame is not needed on screen until one interval after its time.
         let mut new_frames = 0u32;
+        let mut fresh: Vec<usize> = Vec::new(); // their ring slots, in order
         let mut passes = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg passes") });
         while let Some(f) = fg.take_frame() {
             if (f.width, f.height) != a.gpu.size {
@@ -554,6 +570,8 @@ impl FgManager {
             {
                 let mut m = motion::Field::zeroed(f.width as u16, f.height as u16);
                 m.prev_delta_us = (f.pts_us - prev).min(u64::from(u32::MAX)) as u32;
+                // (and a mask: the top left tile is interface)
+                m.ui = Some(motion::ui::UiUpdate { seq: f.seq as u32, tiles: vec![(0, [u32::MAX; motion::ui::TILE])], lost: vec![] });
                 fg.inbox().push(f.pts_us, &motion::encode(&m));
             }
             a.prev_pts_seen = Some(f.pts_us);
@@ -568,7 +586,9 @@ impl FgManager {
         {
             let f = a.waiting.pop_front().expect("just seen");
             a.taken_pts = Some(f.pts_us);
-            a.gpu.convert(p.queue, &mut passes, sh, &f);
+            let slot = a.gpu.convert(p.queue, &mut passes, sh, &f);
+            fresh.retain(|s| *s != slot);
+            fresh.push(slot);
             a.pacer.on_frame(f.seq, f.pts_us * 1000, a.key, f.width, f.height);
             a.newest_id = f.seq;
             new_frames += 1;
@@ -589,7 +609,7 @@ impl FgManager {
         let mut kind = JobKind::None;
         let mut pair_slots = (0usize, 0usize);
         let mut t = 0.5f32;
-        let mut field: Option<framegen::Field> = None;
+        let mut field: Option<(framegen::Field, Option<Arc<Vec<u32>>>)> = None;
         let mut out_id = 0u64;
         // A display no faster than the stream: nothing to generate, the newest frame at once and no delay. (The two limits keep a display
         // near the stream's rate from flipping between both.)
@@ -631,9 +651,9 @@ impl FgManager {
                         kind = JobKind::Local;
                     } else if a.missed == Some(pair) && a.missed_past {
                         // no motion in time for this pair, and its newer frame is on screen
-                    } else if let Some(m) = fg.inbox().lookup(prev_pts, curr_pts) {
+                    } else if let Some((m, ui)) = fg.inbox().lookup(prev_pts, curr_pts) {
                         if (u32::from(m.width), u32::from(m.height)) == a.gpu.size && (m.gw, m.gh) == a.viewer.grid() {
-                            field = Some(super::library_field(&m));
+                            field = Some((super::library_field(&m), ui));
                             kind = JobKind::Import;
                         } else {
                             if !a.grid_warned {
@@ -662,10 +682,14 @@ impl FgManager {
         }
 
         // 4. Record: the touch pass, then the library (rules in `gpu.rs`).
+        let search = matches!(a.viewer.ui_source(), UiSource::Search { .. });
+        if !search {
+            fresh.clear();
+        }
         if kind != JobKind::None {
             let estimate = match (&kind, field.as_ref()) {
                 (JobKind::Local, _) => Estimate::Local,
-                (JobKind::Import, Some(f)) => Estimate::Import(f),
+                (JobKind::Import, Some((f, ui))) => Estimate::Import(f, ui.as_ref().map(|m| &m[..])),
                 _ => Estimate::Keep,
             };
             let job = LibJob { estimate, prev: pair_slots.0, curr: pair_slots.1, t };
@@ -673,7 +697,7 @@ impl FgManager {
             a.gpu.touch(&mut passes, sh);
             let measure = kind != JobKind::Keep && a.cost.next_pair(&mut a.viewer) && a.viewer.set_profiling(true);
             let mut lib = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg library") });
-            let recorded = gpu::record_library(&h, &mut lib, &a.gpu, &mut a.viewer, &job);
+            let recorded = gpu::record_library(&h, &mut lib, &a.gpu, &mut a.viewer, &fresh, Some(&job));
             p.queue.submit([passes.finish(), lib.finish()]);
             if measure {
                 a.viewer.set_profiling(false);
@@ -701,6 +725,14 @@ impl FgManager {
                     }
                 }
             }
+        } else if !fresh.is_empty() {
+            // no picture to make, but the search for the interface must see every real frame
+            a.gpu.touch(&mut passes, sh);
+            let mut lib = p.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fg library") });
+            if let Err(e) = gpu::record_library(&h, &mut lib, &a.gpu, &mut a.viewer, &fresh, None) {
+                tracing::debug!("frame generation: a frame was not searched for the interface: {e}");
+            }
+            p.queue.submit([passes.finish(), lib.finish()]);
         } else if new_frames > 0 {
             p.queue.submit([passes.finish()]);
         }

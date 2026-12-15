@@ -37,7 +37,7 @@
 
 use ash::vk;
 use eframe::egui_wgpu::wgpu;
-use super::framegen::{DriverWork, Error, Field, Viewer};
+use super::framegen::{DriverWork, Error, Field, UiSource, Viewer};
 use wgpu::hal::api::Vulkan;
 
 use super::super::render::{chroma_size, chroma_tc_scale, yuv_to_rgb_rows};
@@ -386,11 +386,11 @@ pub(super) enum Estimate<'a> {
     Keep,
     /// The library's own search on the two frames.
     Local,
-    /// The sender's motion field.
-    Import(&'a Field),
+    /// The sender's motion field, and the interface mask it sent for the pair.
+    Import(&'a Field, Option<&'a [u32]>),
 }
 
-/// What one paint asks of the library.
+/// One output picture.
 pub(super) struct LibJob<'a> {
     pub estimate: Estimate<'a>,
     pub prev: usize,
@@ -399,14 +399,16 @@ pub(super) struct LibJob<'a> {
     pub t: f32,
 }
 
-/// Records the job into `encoder`, which must be otherwise empty (rule 3) and submitted right after the one with [`Gpu::touch`]. `Err` means nothing of the job was recorded (a raw barrier may have been).
-pub(super) fn record_library(h: &HalHandles, encoder: &mut wgpu::CommandEncoder, gpu: &Gpu, viewer: &mut Viewer, job: &LibJob<'_>) -> Result<(), String> {
+/// Records the search for interface pixels on the frames just converted (`fresh`, in order; only with [`UiSource::Search`]) and then the job into `encoder`, which must be otherwise empty (rule 3) and submitted right after the one with [`Gpu::touch`]. `Err` means nothing of the job was recorded (a raw barrier may have been).
+pub(super) fn record_library(h: &HalHandles, encoder: &mut wgpu::CommandEncoder, gpu: &Gpu, viewer: &mut Viewer, fresh: &[usize], job: Option<&LibJob<'_>>) -> Result<(), String> {
     // One guard at a time: each `as_hal` holds wgpu's snatch lock, which must not be taken recursively.
     let raw = |view: &wgpu::TextureView, what: &str| -> Result<vk::ImageView, String> {
         let g = unsafe { view.as_hal::<Vulkan>() }.ok_or_else(|| format!("{what} view is not a Vulkan view"))?;
         Ok(unsafe { g.raw_handle() })
     };
-    let (pv, cv, ov) = (raw(&gpu.slots[job.prev].img.view, "prev")?, raw(&gpu.slots[job.curr].img.view, "curr")?, raw(&gpu.out.view, "out")?);
+    let slot = |i: usize| raw(&gpu.slots[i].img.view, "ring");
+    let fresh = fresh.iter().map(|&i| slot(i)).collect::<Result<Vec<_>, _>>()?;
+    let views = job.map(|j| Ok::<_, String>((slot(j.prev)?, slot(j.curr)?, raw(&gpu.out.view, "out")?))).transpose()?;
     let dev = &h.device;
     unsafe {
         encoder.as_hal_mut::<Vulkan, _, Result<(), String>>(|enc| {
@@ -419,10 +421,20 @@ pub(super) fn record_library(h: &HalHandles, encoder: &mut wgpu::CommandEncoder,
             dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             viewer.begin_frame();
             let r: Result<(), Error> = (|| {
+                for v in fresh {
+                    viewer.observe(cb, v)?;
+                }
+                let (Some(job), Some((pv, cv, ov))) = (job, views) else { return Ok(()) };
                 match job.estimate {
                     Estimate::Keep => {}
                     Estimate::Local => viewer.estimate_local(cb, pv, cv)?,
-                    Estimate::Import(f) => viewer.estimate_import(cb, pv, cv, f)?,
+                    Estimate::Import(f, ui) => {
+                        match ui {
+                            Some(m) if viewer.ui_source() == UiSource::Mask => viewer.import_ui(cb, pv, cv, m, Viewer::RIM_THRESHOLD)?,
+                            _ => viewer.no_ui(pv, cv),
+                        }
+                        viewer.estimate_import(cb, pv, cv, f)?
+                    }
                 }
                 viewer.synth(cb, pv, cv, ov, job.t)
             })();
@@ -440,12 +452,13 @@ pub(super) fn spawn_create(
     w: u32,
     hgt: u32,
     cache: std::sync::Arc<PipelineCache>,
+    ui: UiSource,
 ) -> std::sync::mpsc::Receiver<Result<Viewer, Error>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("fg-create".into()).spawn(move || {
         // Closing the app meanwhile waits for this (see `DriverWork`).
         let Some(work) = DriverWork::begin() else { return };
-        let r = unsafe { Viewer::new(&h.instance, h.phys, &h.device, w, hgt, cache.get()) };
+        let r = unsafe { Viewer::new(&h.instance, h.phys, &h.device, w, hgt, cache.get(), ui) };
         if let Err(back) = tx.send(r) {
             // nobody is waiting any more: free it here, before the device clone goes
             drop(back);

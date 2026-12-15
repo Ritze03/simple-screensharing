@@ -16,7 +16,7 @@ struct fgc {
     InitInfo ii;
 };
 
-static Settings preset() {
+static Settings preset(int ui, float ui_threshold) {
     Settings s;
     s.motionVersion = MotionVersion::V3;
     s.v3Motion = kV3MotionV35;
@@ -25,7 +25,11 @@ static Settings preset() {
     s.hudBonus = 2.5f;     // static HUD protection "Strong" (the gamescope host maps Strong to 2.5; the library default is 1.0)
     s.subpixel = false;
     s.v3Guard = V3Guard::Off;
-    s.uiProtection = UiProtection::Off;
+    s.uiProtection = ui ? UiProtection::CrosshairV2 : UiProtection::Off;
+    if (ui) {
+        s.uiBoxWidth = s.uiBoxHeight = 16384;   // clamped to the frame: everything on screen is a candidate
+        if (ui_threshold > 0.0f) s.uiStillThreshold = ui_threshold;
+    }
     s.v3ColourWindow = false;
     s.v3DetailSplit = false;
     return s;
@@ -38,7 +42,7 @@ static Frame fr(fgc_frame f) { return Frame((VkImageView)f.view, (VkImageView)f.
 
 extern "C" {
 
-fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view_format, char* err, size_t err_cap) {
+fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view_format, int ui, float ui_threshold, char* err, size_t err_cap) {
     if (!vk || !vk->get_device_proc_addr || !vk->get_phys_mem_props || !vk->device || !vk->physical_device) { put(err, err_cap, "incomplete Vulkan function table"); return nullptr; }
     fgc* h = new (std::nothrow) fgc();
     if (!h) { put(err, err_cap, "out of memory"); return nullptr; }
@@ -53,7 +57,7 @@ fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view
     ii.width = width;
     ii.height = height;
     ii.viewFormat = (VkFormat)view_format;
-    ii.settings = preset();
+    ii.settings = preset(ui, ui_threshold);
     bool ok = false;
     try { ok = h->in.init(ii); } catch (...) { ok = false; }
     if (!ok) {
@@ -61,6 +65,7 @@ fgc* fgc_create(const fgc_vk* vk, uint32_t width, uint32_t height, uint32_t view
         delete h;
         return nullptr;
     }
+    h->in.setUiExplicit();   // a pair nobody gave masks for runs unprotected; the library never searches on its own
     return h;
 }
 
@@ -102,6 +107,21 @@ int fgc_field_layout(const fgc* h, uint32_t* gw, uint32_t* gh, uint64_t* bytes) 
     if (bytes) *bytes = l.bytes;
     return 1;
 }
+
+uint64_t fgc_ui_plane_bytes(const fgc* h) { return h ? h->in.uiPlaneBytes() : 0; }
+int fgc_ui_observe(fgc* h, uint64_t cb, fgc_frame f) {
+    if (!h) return 0;
+    try { return h->in.recordObserve((VkCommandBuffer)cb, fr(f)) ? 1 : 0; } catch (...) { return 0; }
+}
+int fgc_ui_export(fgc* h, uint64_t cb, fgc_frame f, uint64_t dst) {
+    if (!h) return 0;
+    try { return h->in.recordUiExport((VkCommandBuffer)cb, fr(f), (VkBuffer)dst) ? 1 : 0; } catch (...) { return 0; }
+}
+int fgc_ui_import(fgc* h, uint64_t cb, fgc_frame f, fgc_frame other, uint64_t src, float rim) {
+    if (!h) return 0;
+    try { return h->in.recordUiImport((VkCommandBuffer)cb, fr(f), fr(other), (VkBuffer)src, rim) ? 1 : 0; } catch (...) { return 0; }
+}
+void fgc_ui_forget(fgc* h, fgc_frame f) { if (h) h->in.forgetUi(fr(f)); }
 
 int fgc_set_profiling(fgc* h, int on) { return h && h->in.setProfiling(on != 0) ? 1 : 0; }
 size_t fgc_read_timings(fgc* h, size_t cap, char (*names)[32], uint64_t* ticks) {

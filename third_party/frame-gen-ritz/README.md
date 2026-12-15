@@ -23,6 +23,9 @@ The library finds them with `__has_include`, so leaving them out needs no source
    `recordEstimateImport(cb, prev, curr, src, off)` (layout of the field documented in `framegen.h`, "Motion field export / import"),
    two pipelines created with the V3.5 ones, and small hooks in `recordEstimate`.
 3. `regen-spirv.sh` replaces the meson build (same glslang flags and variants as upstream `meson.build` for the built set).
+4. CrosshairV2 over the whole frame, found on one machine and applied on another: `shaders/ui_v2_export.comp`, `shaders/ui_v2_import.comp`;
+   `Interpolator::uiPlaneBytes`, `recordUiExport`, `recordUiImport`, `forgetUi`, `setUiExplicit` (documented in `framegen.h`). `motionFieldLayout` accepts an
+   active CrosshairV2 without the estimate fill. `shaders/ui_v2_update.comp`: `pc.track == 2` (set by `recordUiExport` for Nv12 only) tests the brightness alone.
 
 With the new functions unused the output is identical to the original library: `tools/cmp.cpp`, built once against the original sources
 (SPIR-V from the original shaders with the same script) and once against this copy, printed identical hashes of the generated frames (V1 and V3 defaults,

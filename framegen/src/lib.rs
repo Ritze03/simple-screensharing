@@ -29,6 +29,8 @@ mod pacer;
 #[cfg(target_os = "linux")]
 mod sender;
 #[cfg(target_os = "linux")]
+mod ui;
+#[cfg(target_os = "linux")]
 mod viewer;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -47,5 +49,7 @@ pub use field::{Block, Camera, Field};
 pub use pacer::{Decision, Pacer, PacerInputs, PacerMode, Report};
 #[cfg(target_os = "linux")]
 pub use sender::{DmabufNv12, DmabufPlane, GpuSelector, Sender, SenderConfig};
+#[cfg(target_os = "linux")]
+pub use ui::{UiSource, ui_stride};
 #[cfg(target_os = "linux")]
 pub use viewer::{Viewer, ViewerTimings};

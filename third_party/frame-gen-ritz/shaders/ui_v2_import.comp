@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// (ritz addition) The bit plane of ui_v2_export.comp -> a CrosshairV2 mask of this frame, in the place of ui_v2_update + ui_v2_mask
+// (Interpolator::recordUiImport). Whole frame. Mask bytes as in ui_v2_mask.comp:
+//   a pixel of the plane:          255 (paste)
+//   a pixel next to one (the grow): 255 if it did not change much between the two frames HERE (pc.thr), else 64. The rim of a UI
+//                                   element is background as often as not; its change is large where that matters, so this side's
+//                                   decoded frames are good enough to tell, and the rim's state would be the costliest part to send.
+// S (binding 2) = the plane; binding 1 = the pair's other frame. One thread per 4 pixels.
+#include "ui_common.glsl"
+layout(set = 0, binding = 1, FG_FMT) readonly uniform image2D other;
+layout(local_size_x = 8, local_size_y = 8) in;
+
+int stride() { return (pc.W + 31) / 32; }
+uint bitAt(ivec2 p) {
+    return (st[p.y * stride() + (p.x >> 5)] >> (p.x & 31)) & 1u;
+}
+bool nearCore(ivec2 p) {
+    for (int y = max(p.y - 1, 0); y <= min(p.y + 1, pc.H - 1); y++)
+        for (int x = max(p.x - 1, 0); x <= min(p.x + 1, pc.W - 1); x++)
+            if (bitAt(ivec2(x, y)) != 0u) return true;
+    return false;
+}
+uint wordAt(int x, int y) { return y < 0 || y >= pc.H || x < 0 || x >= stride() ? 0u : st[y * stride() + x]; }
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.maskStride || g.y >= pc.maskH) return;
+    int wx = g.x >> 3;
+    uint any = 0u;
+    for (int y = -1; y <= 1; y++) any |= wordAt(wx, g.y + y) | (wordAt(wx - 1, g.y + y) & 0x80000000u) | (wordAt(wx + 1, g.y + y) & 1u);
+    uint word = 0u;
+    if (any != 0u)
+        for (int k = 0; k < 4; k++) {
+            ivec2 p = ivec2(g.x * 4 + k, g.y);
+            if (p.x >= pc.W) break;
+            uint a = 0u;
+            if (bitAt(p) != 0u) a = 255u;
+            else if (nearCore(p)) {
+                vec3 d = abs(FG_STILL(texelFetch(src, p, 0).rgb) - FG_STILL(imageLoad(other, p).rgb));
+                a = max(d.r, max(d.g, d.b)) <= pc.thr ? 255u : 64u;
+            }
+            word |= a << uint(8 * k);
+        }
+    mk[pc.maskOff + g.y * pc.maskStride + g.x] = word;
+    if (g == ivec2(0)) {
+        mk[0] = 0u;
+        mk[1] = 0u;
+        mk[2] = uint(pc.maskW) | (uint(pc.maskH) << 16);
+        mk[3] = uint(pc.maskStride);
+    }
+}

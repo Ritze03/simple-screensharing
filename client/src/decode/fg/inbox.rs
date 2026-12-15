@@ -12,6 +12,12 @@
 //! looks worse than no generated frame. If the decoder dropped a frame between the two, `prev` is not the packet's
 //! `prev` and the pair simply has no motion: real frames only for that pair.
 //!
+//! # The interface mask
+//!
+//! The packets carry only what changed in the mask (`protocol::motion::ui`), so the inbox keeps the viewer's copy ([`UiView`]) and brings it up to date in
+//! PTS order: at the lookup of a pair it takes every packet up to that pair's and none after it, because the mask must be that pair's own. A packet
+//! pushed out of the window is taken too, not lost. No mask (an older streamer, a packet that came too late): the pair is interpolated unprotected.
+//!
 //! The inbox is bounded (a short window of packets), so a stalled consumer or a flood cannot grow it.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -20,6 +26,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use super::framegen;
 use crate::protocol::motion;
+use crate::protocol::motion::ui::UiView;
 
 /// Packets kept: about 1.5 s at 60 fps, far more than the pacer ever looks back.
 const CAPACITY: usize = 96;
@@ -42,11 +49,29 @@ struct Entry {
     field: Arc<motion::Field>,
 }
 
+/// A pair's motion, and the interface mask of that pair (one bit per pixel, `UiView::bits`).
+pub type PairMotion = (Arc<motion::Field>, Option<Arc<Vec<u32>>>);
+
 #[derive(Default)]
 struct Inner {
     by_curr: BTreeMap<u64, Entry>,
     order: VecDeque<u64>,
     stats: InboxStats,
+    ui: Option<UiView>,
+    /// Packets up to this PTS are in `ui`.
+    ui_pts: u64,
+    version_warned: bool,
+}
+
+impl Inner {
+    /// Brings the mask up to date with packet `pts`.
+    fn take_ui(&mut self, pts: u64, f: &motion::Field) {
+        self.ui_pts = pts;
+        let Some(u) = &f.ui else { return };
+        let size = (f.width, f.height);
+        self.ui.take_if(|v| v.size() != size);
+        self.ui.get_or_insert_with(|| UiView::new(size.0, size.1)).apply(u);
+    }
 }
 
 /// A bounded, thread-safe store of decoded motion packets of one video stream. Cheap to clone (a handle).
@@ -71,12 +96,21 @@ impl MotionInbox {
                     g.order.push_back(pts_us);
                 }
                 while g.order.len() > CAPACITY {
-                    if let Some(old) = g.order.pop_front() {
-                        g.by_curr.remove(&old);
+                    if let Some(old) = g.order.pop_front()
+                        && let Some(e) = g.by_curr.remove(&old)
+                        && old > g.ui_pts
+                    {
+                        g.take_ui(old, &e.field);
                     }
                 }
             }
-            Err(_) => g.stats.rejected += 1,
+            Err(e) => {
+                g.stats.rejected += 1;
+                if let (motion::Error::Version(v), false) = (&e, g.version_warned) {
+                    g.version_warned = true;
+                    tracing::warn!("the streamer sends motion data of version {v}, this app knows up to {}: only real frames are shown (update the app)", motion::VERSION);
+                }
+            }
         }
     }
 
@@ -85,18 +119,26 @@ impl MotionInbox {
         let mut g = self.0.lock().unwrap();
         g.by_curr.clear();
         g.order.clear();
+        g.ui = None;
+        g.ui_pts = 0;
     }
 
     /// The motion of the pair (`prev_pts`, `curr_pts`), if a packet for exactly this pair arrived.
-    pub fn lookup(&self, prev_pts: u64, curr_pts: u64) -> Option<Arc<motion::Field>> {
+    pub fn lookup(&self, prev_pts: u64, curr_pts: u64) -> Option<PairMotion> {
         let mut g = self.0.lock().unwrap();
         let hit = g.by_curr.get(&curr_pts).filter(|e| e.prev_pts == prev_pts).map(|e| e.field.clone());
-        if hit.is_some() {
-            g.stats.matched += 1;
-        } else {
+        let Some(field) = hit else {
             g.stats.missing += 1;
+            return None;
+        };
+        g.stats.matched += 1;
+        let due: Vec<_> = g.by_curr.iter().filter(|(p, _)| **p > g.ui_pts && **p <= curr_pts).map(|(p, e)| (*p, e.field.clone())).collect();
+        for (p, f) in due {
+            g.take_ui(p, &f);
         }
-        hit
+        // (a newer packet is in already: the mask is another pair's)
+        let ui = (field.ui.is_some() && g.ui_pts == curr_pts).then(|| g.ui.as_ref().map(|v| Arc::new(v.bits().to_vec()))).flatten();
+        Some((field, ui))
     }
 
     /// Like [`lookup`](Self::lookup) without counting (a probe).
@@ -210,6 +252,34 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert!(inbox.peek(480, 500));
         assert!(!inbox.peek(490, 500));
+    }
+
+    /// The mask of a pair is the one of that pair, whatever arrived after it, and a gap clears what may be wrong.
+    #[test]
+    fn the_interface_mask_follows_the_pairs() {
+        let inbox = MotionInbox::new();
+        let mut s = motion::ui::UiSender::new(64, 64, 5);
+        let mask = |k: u32| vec![k; 2 * 64];
+        let send = |s: &mut motion::ui::UiSender, pts: u64, k: u32, lost: bool| {
+            let mut f = motion::Field::zeroed(64, 64);
+            f.prev_delta_us = 10;
+            f.ui = s.update(&mask(k));
+            if !lost {
+                inbox.push(pts, &motion::encode(&f));
+            }
+        };
+        (1..=30).for_each(|i| send(&mut s, i * 10, 0b1100, false));
+        send(&mut s, 310, 0b0100, false); // a pixel goes
+        send(&mut s, 320, 0b0100, false);
+        assert_eq!(*inbox.lookup(290, 300).unwrap().1.unwrap(), mask(0b1100));
+        assert_eq!(*inbox.lookup(300, 310).unwrap().1.unwrap(), mask(0b0100));
+        assert!(inbox.lookup(290, 300).unwrap().1.is_none(), "an older pair again: its mask is gone, its motion is not");
+        send(&mut s, 330, 0, true);
+        send(&mut s, 340, 0, false);
+        assert_eq!(*inbox.lookup(330, 340).unwrap().1.unwrap(), mask(0));
+        inbox.clear();
+        inbox.push(10, &packet(64, 64, 10));
+        assert!(inbox.lookup(0, 10).unwrap().1.is_none(), "a streamer without a mask");
     }
 
     #[test]
