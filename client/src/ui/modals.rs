@@ -231,6 +231,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState, modal: &Moda
         Modal::Rename { room } => rename(ctx, cx, st, room),
         Modal::ChooseName => choose_name(ctx, cx, st),
         Modal::SharePick { room, auto, nodes } => share_pick(ctx, cx, *room, *auto, nodes),
+        Modal::UpdateAvailable => update_available(ctx, cx),
         Modal::SourcePick { room, auto, listing } => source_pick(ctx, cx, *room, *auto, listing),
         Modal::StreamSettings { .. } | Modal::AudioSettings { .. } | Modal::WebcamSettings { .. } => {}
     }
@@ -705,6 +706,26 @@ fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
                     drive_dump::line(|| format!("window_sharing {}", if offer { "on" } else { "off" }));
                     if r.changed() {
                         cx.act(UiAction::SetOfferWindowSharing(offer));
+                    }
+                });
+            }
+            if st.settings_tab == SettingsTab::Interface && simple_screensharing_client::winupdate::available() {
+                widgets::card(ui, &tr("ui.settings.updates_card", "Updates"), None, |ui| {
+                    let mut check = cx.shell.check_for_updates;
+                    let label = tr("ui.settings.updates_check", "Check for updates at start");
+                    let r = widgets::ctrl_row(
+                        ui,
+                        &tr("ui.settings.updates", "Updates"),
+                        Some(&tr(
+                            "ui.settings.updates_tip",
+                            "On: when the app starts it quietly looks for a newer version and asks before updating. Only for installs made with the Windows installer. Applies to the next start.",
+                        )),
+                        |ui| widgets::checkbox(ui, &mut check, &label),
+                    );
+                    drive_dump::rect(|| "settings.updates".into(), r.rect);
+                    drive_dump::line(|| format!("updates {}", if check { "on" } else { "off" }));
+                    if r.changed() {
+                        cx.act(UiAction::SetCheckForUpdates(check));
                     }
                 });
             }
@@ -1195,6 +1216,36 @@ fn choose_name(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
     if (click == FooterClick::Trailing(1) || submit) && can_save {
         cx.act(UiAction::SetDisplayName(st.choose_name.trim().to_string()));
         cx.act(UiAction::CloseModal);
+    } else if click == FooterClick::Trailing(0) || a.close {
+        cx.act(UiAction::CloseModal);
+    }
+}
+
+/// "Update available" (Windows, row 252). There is no version number to show (builds follow commits), so the text says
+/// what happens instead. Update starts the installer and quits the app; Later, Escape and the x just close.
+fn update_available(ctx: &egui::Context, cx: &mut Cx) {
+    let title = tr("ui.modal.update_title", "Update available");
+    let spec = ModalSpec { id: "update_available", title: &title, sub: None, width: theme::MODAL_W, head_pill: None };
+    let later = tr("ui.stream.later", "Later");
+    let update = tr("ui.modal.update_button", "Update");
+    let mut click = FooterClick::None;
+    let a = widgets::modal_shell(
+        ctx,
+        &spec,
+        |ui| {
+            paragraph(
+                ui,
+                &tr(
+                    "ui.modal.update_body",
+                    "A new version is available. The app closes, rebuilds on this PC (usually a few minutes) and opens again.",
+                ),
+            );
+        },
+        |ui| click = widgets::modal_footer(ui, &[], None, &[Btn::secondary(&later), Btn::primary(&update)]),
+    );
+    drive_dump::line(|| "update_prompt 1".to_string());
+    if click == FooterClick::Trailing(1) {
+        cx.act(UiAction::StartUpdate);
     } else if click == FooterClick::Trailing(0) || a.close {
         cx.act(UiAction::CloseModal);
     }

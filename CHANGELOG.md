@@ -14,6 +14,9 @@ All notable user-facing changes, newest first. Categories:
   which window to share, instead of always sharing the main screen.
 - **Windows install**: Windows users can now install and update the app with one PowerShell line
   from the README. It builds the app on your own PC and adds Start Menu and Desktop shortcuts.
+- **Update prompt on Windows**: an app installed this way now checks for a newer version when
+  it starts and offers to update, but never during a call or a share. It can be turned off in
+  Settings.
 
 ### Fixed
 - **Two game sessions at once**: when several sessions of the same game run, sharing the one

@@ -60,7 +60,7 @@ call, not in side panels.
 - **The Stream Control / View / Settings nav rail is gone.** Settings is a modal opened
   from the user band's gear; sharing lives in the stage's control bar; watching is the
   the room's stage.
-- **Settings is a modal with four tabs** (Playback is back since 2026-11-04, row 136), Profile | Interface (Language, Display, Window sharing, Sounds) | Playback (Jitter buffer, Catch-up speed) | Diagnostics (a
+- **Settings is a modal with four tabs** (Playback is back since 2026-11-04, row 136), Profile | Interface (Language, Display, Window sharing, Updates (Windows build only), Sounds) | Playback (Jitter buffer, Catch-up speed) | Diagnostics (a
   `widgets::segmented` row, `ModalsState::settings_tab`, opens on Profile and keeps the choice while the app runs); the
   body has one height on every tab (`SETTINGS_BODY_H`). The browser has Profile | Interface (Language, Sounds) | Playback | Connection.
   Level loudness is not in Settings: it is a control-bar button (`SETTINGS.md`, "Level loudness: a control-bar button").
@@ -155,6 +155,7 @@ These were decided in the earlier UIs and are still the rules.
 - **Display name is one global setting** (Settings modal, Profile card), not asked per
   room. *Why:* the wire protocol sends the name once at connect, so a per-room value was
   only ever the same string typed again.
+- **"Update available" modal** (Windows build, row 252; `Modal::UpdateAvailable`, `modals::update_available`, `App::poll_update`): Later / Update. Rules and why: `features/windows.md` "In-app update prompt".
 - **"Choose your name" modal** (`Modal::ChooseName`, `MODAL_W`, `modals::choose_name`): while
   the user never saved a name (`AppState::display_name_set == false`, i.e. empty
   `AppSettings::display_name`; the shown name is then the `whoami_fallback()` OS username),

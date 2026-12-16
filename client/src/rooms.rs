@@ -410,6 +410,10 @@ pub struct AppSettings {
     /// 2026-12-12). Off by default; read at the start of each share (`capture::portal_source_types`).
     #[serde(default)]
     pub offer_window_sharing: bool,
+    /// Settings > Interface > "Updates" (Windows build only, row 252): look for a newer build once at start. On by
+    /// default; the Linux build never reads it.
+    #[serde(default = "AppSettings::default_auto_watch")]
+    pub check_for_updates: bool,
     /// Ceiling, as a percent of wall-clock time, on how much faster than
     /// live the View tab's jitter buffer is allowed to play back queued
     /// video while shrinking back down after a jitter spike
@@ -671,6 +675,7 @@ impl Default for AppSettings {
             max_jitter_buffer_ms: Self::default_max_jitter_buffer_ms(),
             auto_watch: true,
             offer_window_sharing: false,
+            check_for_updates: true,
             catch_up_speed_percent: Self::default_catch_up_speed_percent(),
             start_stream_defaults: StartStreamDefaults::default(),
             display_name: String::new(),
@@ -1142,6 +1147,7 @@ mod tests {
             max_jitter_buffer_ms: 3_500,
             auto_watch: false,
             offer_window_sharing: true,
+            check_for_updates: false,
             catch_up_speed_percent: 8,
             start_stream_defaults: StartStreamDefaults::default(),
             display_name: "mo".to_string(),
@@ -1168,6 +1174,10 @@ mod tests {
         assert!(!parsed.auto_watch);
         assert!(parsed.offer_window_sharing);
         assert!(!AppSettings::default().offer_window_sharing);
+        assert!(!parsed.check_for_updates);
+        assert!(AppSettings::default().check_for_updates);
+        let old: AppSettings = toml::from_str("").unwrap();
+        assert!(old.check_for_updates, "a settings file from before the option checks");
         assert_eq!(parsed.catch_up_speed_percent, 8);
         assert_eq!(parsed.display_name, "mo");
         assert!(parsed.send_diagnostics);

@@ -500,6 +500,26 @@ impl App {
                     tracing::warn!("failed to save the window-sharing preference: {e:#}");
                 }
             }
+            UiAction::SetCheckForUpdates(on) => {
+                self.shell.check_for_updates = on;
+                let mut settings = simple_screensharing_client::rooms::AppSettings::load();
+                settings.check_for_updates = on;
+                if let Err(e) = settings.save() {
+                    tracing::warn!("failed to save the update-check preference: {e:#}");
+                }
+            }
+            UiAction::StartUpdate => {
+                self.nav.modal = None;
+                match simple_screensharing_client::winupdate::launch_update() {
+                    // The normal quit path: `on_exit` leaves the rooms and stops the captures; the installer waits for us.
+                    Ok(()) if !simple_screensharing_client::winupdate::fake() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(()) => {}
+                    Err(e) => {
+                        tracing::warn!("could not start the update: {e:#}");
+                        self.toast(tr("ui.modal.update_failed", "Could not start the update.").to_string(), "error");
+                    }
+                }
+            }
             UiAction::SetSendDiagnostics(on) => self.state.set_send_diagnostics(on),
             UiAction::SetAudioGain(g) => {
                 self.state.set_audio_gain(g);

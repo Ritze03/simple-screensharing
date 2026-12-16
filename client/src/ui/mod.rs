@@ -194,6 +194,9 @@ pub enum Modal {
     /// never saved a display name. Save pushes [`UiAction::SetDisplayName`];
     /// Later / Escape / × just close it.
     ChooseName,
+    /// "Update available" (Windows build, row 252): Update starts the installer script and closes the app
+    /// ([`UiAction::StartUpdate`]), Later / Escape / x closes. Offered once per run by [`App::poll_update`].
+    UpdateAvailable,
 }
 
 /// Which popover is open. Drawn by the screen that owns its anchor button.
@@ -446,6 +449,10 @@ pub enum UiAction {
     SetAutoWatch(bool),
     /// Settings > Interface: "Offer windows in the share picker" (row 226).
     SetOfferWindowSharing(bool),
+    /// Settings > Interface > Updates (Windows, row 252): look for a newer build at start.
+    SetCheckForUpdates(bool),
+    /// The update prompt's "Update": run the installer script in its own console, then quit the app.
+    StartUpdate,
     /// Stream settings > "Offer motion data" for a share (Linux; row 242): live or staged, remembered for the next share.
     SetOfferMotion { capture: simple_screensharing_client::session::CaptureSourceId, on: bool },
     /// Settings > Audio boost: the sender-side multiplier (slider; persisted, pushed to running
@@ -634,6 +641,10 @@ pub struct Shell {
     pub auto_watch: bool,
     /// Settings > Interface > Window sharing (`AppSettings::offer_window_sharing`).
     pub offer_window_sharing: bool,
+    /// Settings > Interface > Updates (`AppSettings::check_for_updates`).
+    pub check_for_updates: bool,
+    /// The update check and its prompt ([`winupdate`]); `Idle` on Linux unless `SSS_UI_FAKE_UPDATE=1`.
+    pub update: simple_screensharing_client::winupdate::Phase,
     /// Per room, the streams already seen ([`AutoWatchSeen`]); what makes a stream "new" for auto-watch.
     auto_seen: HashMap<RoomHandle, AutoWatchSeen>,
 }
@@ -1381,7 +1392,15 @@ impl App {
         simple_screensharing_client::ctl::start_listener(cc.egui_ctx.clone());
         // The one place notification sounds may reach a sound card: tests build the app through `with_state`.
         simple_screensharing_client::sounds::enable_output();
-        Self::with_state(AppState::default())
+        let mut app = Self::with_state(AppState::default());
+        // One update check per start, in the background (Windows installs only; row 252). `with_state` (tests) never starts it.
+        if app.shell.check_for_updates {
+            let ctx = cc.egui_ctx.clone();
+            if let Some(rx) = simple_screensharing_client::winupdate::start_check(move || ctx.request_repaint()) {
+                app.shell.update = simple_screensharing_client::winupdate::Phase::Checking(rx);
+            }
+        }
+        app
     }
 
     /// Build around an existing `AppState` (tests). Queues every saved room
@@ -1395,7 +1414,7 @@ impl App {
             nav: Nav { view, ..Default::default() },
             shell: {
                 let saved = simple_screensharing_client::rooms::AppSettings::load();
-                Shell { stage: StageSettings::from_saved(saved.stage), auto_watch: saved.auto_watch, offer_window_sharing: saved.offer_window_sharing, ..Shell::default() }
+                Shell { stage: StageSettings::from_saved(saved.stage), auto_watch: saved.auto_watch, offer_window_sharing: saved.offer_window_sharing, check_for_updates: saved.check_for_updates, ..Shell::default() }
             },
             videos: VideoViews::default(),
             sidebar: Default::default(),
@@ -1549,6 +1568,7 @@ impl App {
         self.poll_staged(ctx);
         self.poll_level_taps();
         self.prompt_for_name();
+        self.poll_update(ctx);
         let now = ctx.input(|i| i.time);
         self.shell.toasts.retain(|t| t.until > now);
         // A modal or view pointing at something that's gone falls back.
@@ -1611,6 +1631,39 @@ impl App {
         }
         self.shell.name_prompt_shown = true;
         self.nav.modal = Some(Modal::ChooseName);
+    }
+
+    /// The update prompt (row 252): take the background check's answer, and once an update is known show
+    /// [`Modal::UpdateAvailable`] at the first quiet moment, never while in a call, sharing, picking, typing or
+    /// with another modal open. Shown once per run: Later (or Update) ends it until the next start.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        use simple_screensharing_client::winupdate::{Busy, Phase, Verdict, may_show};
+        if let Phase::Checking(rx) = &self.shell.update {
+            match rx.try_recv() {
+                Ok(Verdict::Available) => self.shell.update = Phase::Waiting,
+                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.shell.update = Phase::Done,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !matches!(self.shell.update, Phase::Waiting) {
+            return;
+        }
+        if !self.shell.check_for_updates {
+            self.shell.update = Phase::Done; // switched off while the check ran
+            return;
+        }
+        let busy = Busy {
+            in_call: self.state.rooms.keys().chain(self.state.reconnects.keys()).any(|h| self.state.in_call(*h)),
+            sharing_or_picking: !self.state.captures.is_empty() || !self.shell.staged.is_empty() || self.shell.gamescope_probe.is_some(),
+            modal_open: self.nav.modal.is_some(),
+            typing: ctx.wants_keyboard_input(),
+        };
+        if may_show(busy) {
+            self.shell.update = Phase::Done;
+            self.nav.modal = Some(Modal::UpdateAvailable);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
     }
 
     fn on_joined(&mut self, handle: RoomHandle) {

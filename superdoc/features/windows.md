@@ -314,14 +314,14 @@ environment changes into the session (everything is set process-scoped and resto
    `master`. `GET /repos/Ritze03/simple-screensharing/commits/<branch>` with `Accept: application/vnd.github.sha` gives
    the commit; exactly that commit is downloaded as `https://codeload.github.com/<repo>/zip/<sha>` (no git needed).
    **A 404 for the branch** (deleted) prints a note and falls back to `master`; if `master` fails too, the run fails
-   changing nothing. The in-app check (row 252) must do the same.
+   changing nothing. The in-app check (row 252) gets this for free: it runs the script's `-CheckOnly`.
 2. **Up to date?** `install.json` in the install folder holds `{"branch","commit","checked","built","format":1}`.
    `commit` = the commit that was built, `checked` = the newest commit known to need no rebuild. Rule: with the same
    branch, up to date means `checked == newest`, or `GET /compare/<checked>...<newest>` lists **no changed file** under
    `client/`, `protocol/`, `framegen/`, `third_party/` and not `Cargo.toml` / `Cargo.lock`. A docs-only commit therefore
    only moves `checked` (rewritten in place), no rebuild. A compare that fails, or lists 300 or more files (the API
    cap), counts as changed. A different `-Branch` than recorded always rebuilds. `-CheckOnly` prints the verdict and
-   exits 0 (up to date) or 10 (update available); the app can use that or reimplement the same rule over the same two API calls.
+   exits 0 (up to date) or 10 (update available); the app uses that ("In-app update prompt" section).
 3. **Refuses when the app runs** from the install folder (asks the user to close it, never kills it), before the
    build and again right before the swap.
 4. **Toolchain**, in `%LOCALAPPDATA%\simple-screensharing-build\` (`ToolsDir`; **if that path has a non-ASCII character it is `%ProgramData%\simple-screensharing-build`, then `%SystemDrive%\simple-screensharing-build`**, see "Folders with spaces and non-ASCII names"; `-Remove` cleans every candidate), private, reused: the user's PATH and any
@@ -415,6 +415,53 @@ Windows, `Start-Process -NoNewWindow -Wait` exit codes, shortcut creation (`WScr
 OneDrive Desktop folders, winget, the toolchain stages of the script itself (they only ran as manual Wine equivalents), SmartScreen on the
 built exe (locally built, no download mark: expected no warning), and a first build on a real PC.
 
+## In-app update prompt (row 252)
+
+An app installed by `win-install.ps1` looks for a newer build once per start and offers **Update** / **Later**
+(`client/src/winupdate.rs`, UI in `ui/modals.rs` `update_available`, `ui/mod.rs` `App::poll_update`). **Windows only**:
+the Linux build is distributed through ritz-get, the AppImage and Flatpak, so it has no update network code, no prompt
+and no Settings row. What compiles everywhere is pure logic (exit-code meaning, argument lists, `may_show`) so Linux
+unit tests cover it; the process spawning is `#[cfg(windows)]`.
+
+- **Only when installed by the script**: `install.json` and `win-install.ps1` both lie next to the running exe
+  (`installed_script`). A zip or developer build has neither and never checks.
+- **The check is the installed script's `-CheckOnly`**, run in the background at start (never delays the window):
+  exit 0 = up to date, 10 = update available, anything else (offline, rate limit 60/h per IP, deleted branch with
+  master failing too) = nothing shown, one log line. *Why:* the up-to-date rule (branch, recorded commit, compare
+  against build-relevant paths, 404 fallback to master) then exists once, in the script. `-CheckOnly` is safe while
+  the app runs: it never reads input, never takes the "app is running" refusal (that comes after it), and only rewrites
+  `install.json` (`checked`) when a docs-only commit moved the branch, a file the app never reads. The app passes
+  `-InstallDir <exe folder>` so the script judges the folder the app really runs from.
+- **Process**: `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` by full path, `-NoProfile -NonInteractive
+  -ExecutionPolicy Bypass -File <script> -CheckOnly -InstallDir <dir>`, `CREATE_NO_WINDOW`, no stdio, killed after 120 s.
+  Every path is its own argument (`Command::args`, never a built string): user names with spaces or non-ASCII
+  letters are quoted by Rust.
+- **Prompt text** says the app closes, rebuilds on this PC (usually a few minutes) and opens again. There is **no
+  version number** (builds follow commits). Shown once per run: Later (or x, Escape) means not again until the next
+  start. *Never interrupts*: held back while any room is in the call (also a suspended one), while anything is
+  shared or staged or a picker is being prepared, while any modal is open or a text field has focus; polled every 2 s
+  and shown at the first quiet moment (so after hang-up).
+- **Update**: copies the installed `win-install.ps1` to a fresh temp folder (so the install folder can be swapped) and
+  starts it with `-WaitForPid <own pid> -Restart -InstallDir <dir>` in a **visible** console (`CREATE_NEW_CONSOLE |
+  CREATE_NEW_PROCESS_GROUP`, stdio inherited so the new console shows progress and errors; the script itself pauses on
+  an error), detached, then closes the app through the normal quit path (`ViewportCommand::Close`, so `on_exit` leaves
+  the rooms). If starting fails the app keeps running and shows the error toast "Could not start the update."
+  The installed copy is used, not a fresh download; the build packages the *new* source's `win-install.ps1` into
+  the new install, so the script updates itself for the next time (first update after this feature runs the old
+  script, every later one the previous build's).
+- **Setting**: Settings > Interface > Updates > "Check for updates at start" (`AppSettings::check_for_updates`,
+  default on, `UiAction::SetCheckForUpdates`), shown only on Windows. Applies from the next start.
+- **Debug override**: `SSS_UI_FAKE_UPDATE=1` (like `SSS_UI_FAKE_WINDOW_SOURCES`) makes any platform "find" an update 8 s
+  after start (late, so a rig can get into a call first), shows the setting, and Update only logs
+  (`update requested (SSS_UI_FAKE_UPDATE): nothing started`) and keeps the app open. Not for users.
+- **Tested** (2026-12-16): unit tests (`winupdate::`, settings round trip), the Windows cross-build, `win-install.ps1
+  -CheckOnly` under PowerShell 7 against a fake GitHub (docs-only compare: exit 0, `checked` moved; client file
+  changed: exit 10; server unreachable: exit 1 without any prompt), and the prompt in the real Linux app in the rig
+  (idle shown, held back in a call, shown after hang-up, Later = not again, setting off = no prompt, client without the
+  switch = nothing). **Not proven on real Windows**: spawning PowerShell with `CREATE_NO_WINDOW` (no flash), the visible
+  console and its detachment from the closing app, argument passing with a non-ASCII user name, Windows PowerShell
+  5.1 running `-CheckOnly` from the install folder, a real update ending in the app restarting.
+
 ## Known limits
 
 - No Windows audio capture/sharing: the audio capture code is PipeWire-based and nothing starts an audio share off Linux. Only `die_with_parent` in `audio.rs` is cfg-gated (`#[cfg(target_os = "linux")]` / `not`, `audio.rs:765,787`); the rest of the file compiles on Windows.
@@ -430,6 +477,7 @@ built exe (locally built, no download mark: expected no warning), and a first bu
 
 | File | Role |
 | --- | --- |
+| `client/src/winupdate.rs` | the in-app update check and launch (row 252) |
 | `client/packaging/windows/build.ps1` | environment + `cargo build --release` |
 | `client/packaging/windows/package.ps1` | folder + zip with exe, DLL closure, curated plugins; self-check |
 | `client/packaging/windows/windows-plugins.txt`, `windows-elements.txt` | the curated plugin list and the elements the packaged set must resolve |
