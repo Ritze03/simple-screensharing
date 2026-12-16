@@ -1068,8 +1068,11 @@ fn ensure_gstreamer_initialized() -> Result<()> {
 enum CaptureSource {
     #[cfg(unix)]
     Portal(PortalCapture),
+    /// Windows: `d3d11screencapturesrc`. `fragment` is the element already resolved for what the user picked (a
+    /// screen or a window, [`crate::winsource`]), `token` what a restart needs to find the same source again; both
+    /// `None`/default for a capture with no choice (the first monitor).
     #[cfg(windows)]
-    Windows,
+    Windows { fragment: String, token: Option<String> },
     /// A webcam (task I8, Linux only: `v4l2src`, see [`webcam`]). Needs no portal and no consent flow; the
     /// frames enter the System domain like Windows' desktop capture does.
     #[cfg(target_os = "linux")]
@@ -1147,6 +1150,8 @@ impl CaptureSource {
             // What a restart needs to find the same source again, see [`gamescope::TOKEN_PREFIX`].
             #[cfg(target_os = "linux")]
             CaptureSource::Gamescope(node) => Some(gamescope::Wanted::of(node).token()),
+            #[cfg(windows)]
+            CaptureSource::Windows { token, .. } => token.clone(),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -1230,31 +1235,15 @@ impl CaptureSource {
                 )
             }
             #[cfg(windows)]
-            CaptureSource::Windows => {
-                // monitor-index=0: single primary-monitor capture, matching
-                // the Linux path's current "capture this monitor" scope. A
-                // full monitor-picker UI (mirroring a fuller portal source
-                // picker) is a future enhancement, not required for this
-                // pass. `d3d11screencapturesrc` is part of gst-plugins-bad's
-                // D3D11 plugin — GStreamer's own wrapper around DXGI Desktop
-                // Duplication, keeping this project's "use GStreamer
-                // elements, not hand-rolled platform FFI" principle
-                // consistent with how VAAPI hardware encode was already
-                // handled via `vah264enc` on Linux.
+            CaptureSource::Windows { fragment, .. } => {
+                // `fragment` is `d3d11screencapturesrc` (gst-plugins-bad's D3D11 plugin: DXGI Desktop Duplication, or
+                // Windows Graphics Capture for a window) for the screen or window the user picked, see
+                // [`crate::winsource::fragment`]; the default (no choice) is the first monitor.
                 //
-                // No `keepalive-time`-equivalent property was applied here:
-                // unlike `pipewiresrc` (see the Linux arm above),
-                // `d3d11screencapturesrc` has no such property to
-                // `gst-inspect-1.0` on this (Linux) dev machine, since the
-                // plugin isn't installed here — verifying/fixing the same
-                // idle-gap behavior on Windows, if DXGI Desktop Duplication's
-                // `AcquireNextFrame` exhibits it too, needs a Windows
-                // environment and is out of this pass's scope. The
-                // downstream `videorate` fix (see [`build_pipeline`]) still
-                // applies here regardless, so Windows is no worse off than
-                // before.
+                // No `keepalive-time`-equivalent exists on this element, unlike `pipewiresrc` above; the downstream
+                // `videorate` (see [`build_pipeline`]) covers a still screen.
                 let _ = framerate;
-                "d3d11screencapturesrc monitor-index=0 do-timestamp=true".to_string()
+                fragment.clone()
             }
             #[cfg(target_os = "linux")]
             CaptureSource::Webcam(spec) => {
@@ -1297,12 +1286,21 @@ async fn acquire_capture_source_restoring(restore_token: Option<String>) -> Resu
 
 #[cfg(windows)]
 async fn acquire_capture_source() -> Result<CaptureSource> {
-    Ok(CaptureSource::Windows)
+    acquire_capture_source_restoring(None).await
 }
 
+/// Windows: `restore_token` is a [`crate::winsource::Source::token`] (what the in-app picker chose, kept by the capture
+/// so an automatic restart reuses it and never asks again). The source is looked up afresh, because a monitor's
+/// `HMONITOR` can change after a display change; one that is gone is an error, never another screen. No token: the
+/// first monitor, as before the picker existed.
 #[cfg(windows)]
-async fn acquire_capture_source_restoring(_restore_token: Option<String>) -> Result<CaptureSource> {
-    Ok(CaptureSource::Windows)
+async fn acquire_capture_source_restoring(restore_token: Option<String>) -> Result<CaptureSource> {
+    let Some(token) = restore_token else {
+        return Ok(CaptureSource::Windows { fragment: crate::winsource::DEFAULT_FRAGMENT.to_string(), token: None });
+    };
+    let source = crate::winsource::Source::from_token(&token).ok_or_else(|| anyhow!("unknown capture source \"{token}\""))?;
+    let fragment = crate::winsource::resolve_fragment(&source)?;
+    Ok(CaptureSource::Windows { fragment, token: Some(token) })
 }
 
 /// Everything obtained from the xdg-desktop-portal `ScreenCast` interface
@@ -6723,7 +6721,9 @@ pub mod destination {
             return (0, 0);
         }
         if !tier_is_effective(tier, source.height) {
-            return (source.width, source.height);
+            // Even sides, rounded down: a window can be 1001x700, and software x264 refuses odd sizes ("width not
+            // divisible by 2") where a screen never is one. At most one pixel is scaled away.
+            return (source.width.max(2) & !1, source.height.max(2) & !1);
         }
         // round(sw * tier / sh / 2) * 2, in integers.
         let (sw, sh, t) = (u64::from(source.width), u64::from(source.height), u64::from(tier));
@@ -7970,6 +7970,9 @@ pub mod destination {
         #[test]
         fn native_and_a_tier_that_is_not_smaller_than_the_source_send_the_source_size() {
             assert_eq!(size_for_tier(src(1920, 1080), 0), (1920, 1080));
+            // A window can have an odd size; the encoder never gets one (software x264 refuses it).
+            assert_eq!(size_for_tier(src(1001, 701), 0), (1000, 700));
+            assert_eq!(size_for_tier(src(1001, 701), 1440), (1000, 700));
             assert_eq!(size_for_tier(src(1920, 1080), 1440), (1920, 1080), "never upscale");
             assert_eq!(size_for_tier(src(1920, 1080), 1080), (1920, 1080), "same height: nothing to do");
             assert_eq!(size_for_tier(src(0, 0), 720), (0, 0), "unknown source: whatever it is");

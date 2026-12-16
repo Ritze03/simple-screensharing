@@ -65,6 +65,19 @@ presets use 250 and 1000, the webcam 2000, and the useful range is a handful of 
 keeps the card's height.
 *Why (user, 2026-11-05):* "In the settings, of the stream, it should only show a preset, if the settings match it perfectly. Also, FPS should be below the preset line." (a screenshot of 120 fps + Quality + 250 ms with Text lit).
 
+## Windows: the app's own screen and window picker (row 250, 2026-12-16)
+
+Where the portal would ask, Windows shows `Modal::SourcePick { room, auto, listing }` (`ui/modals.rs` `source_pick`, `winsource::list_for_picker`):
+cards Screens and Windows, one button each (dump rects `source_pick.screen0..`, `source_pick.window0..`, line `source_pick screens=N windows=M`),
+footer Refresh (`UiAction::RefreshSourcePick`) and Cancel. A choice pushes `UiAction::SourcePicked { room, auto, token }` and then continues as
+`SharePicked` does (`auto` = the bar's Share button goes live at once; else the stream-settings modal); Cancel / Escape / x = `CloseModal`, nothing
+staged. `App::stage_share` is the one choke point (the Share button, the menu entry, the "share another screen" rows). It runs before the Linux
+gamescope look-up and only when `list_for_picker()` is `Some`, so Linux is unchanged unless `SSS_UI_FAKE_WINDOW_SOURCES=1` (rig). Backend, token,
+recovery and the *why*: `features/windows.md` "Screen and window picker".
+
+**Several gamescopes (row 252, 2026-12-16).** When more than one gamescope node is listed the "What do you want to share?" buttons read the game's
+name (or `pid <n>`, else `#<serial>`) instead of all saying "Gamescope". `features/stream/capture-sources.md`.
+
 ## Share asks "screen or gamescope" when a gamescope node exists (2026-11-05, row 142)
 
 `Modal::SharePick { room, auto, node }` (`ui/modals.rs` `share_pick`, a small question in the `LeaveConfirm` style): body text naming the node, two

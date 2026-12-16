@@ -7,7 +7,11 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
-## [0.1.2] – 2026-12-16
+## [0.2.0] – 2026-12-16
+
+### Added
+- **Screen and window picker on Windows**: when you share, you now choose which screen or
+  which window to share, instead of always sharing the main screen.
 
 ### Fixed
 - **Two game sessions at once**: when several sessions of the same game run, sharing the one

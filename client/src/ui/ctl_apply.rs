@@ -138,8 +138,8 @@ impl App {
             .map(|(id, _)| *id)
             .collect();
         // A Share click whose gamescope look-up or choice dialog is still open has no capture yet.
-        let pending_pick = self.shell.gamescope_probe.take().is_some() | matches!(self.nav.modal, Some(Modal::SharePick { .. }));
-        if pending_pick && matches!(self.nav.modal, Some(Modal::SharePick { .. })) {
+        let pending_pick = self.shell.gamescope_probe.take().is_some() | matches!(self.nav.modal, Some(Modal::SharePick { .. } | Modal::SourcePick { .. }));
+        if pending_pick && matches!(self.nav.modal, Some(Modal::SharePick { .. } | Modal::SourcePick { .. })) {
             self.nav.modal = None;
         }
         if screens.is_empty() && !pending_pick {

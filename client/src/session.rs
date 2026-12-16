@@ -2604,16 +2604,23 @@ impl AppState {
     /// state `stop_share` already knows how to tear down; no separate cancel
     /// path is needed.
     pub fn stage_video_share(&mut self) -> CaptureSourceId {
-        self.stage_share_of(None)
+        self.stage_share_of(None, None)
+    }
+
+    /// [`Self::stage_video_share`] for a source the app's own picker chose (Windows, `winsource`): `token` is its
+    /// `winsource::Source::token`, handed to the capture start exactly as a restart hands it, so the same source is
+    /// found again after a recovery and no picker is asked twice.
+    pub fn stage_picked_share(&mut self, token: String) -> CaptureSourceId {
+        self.stage_share_of(None, Some(token))
     }
 
     /// [`Self::stage_video_share`] for a gamescope or OBS-camera node (rows 142, 173, `capture::gamescope`): no portal,
     /// the capture reads the PipeWire node `node` directly. The share is labelled with the node kind's label.
     pub fn stage_gamescope_share(&mut self, node: capture::gamescope::Node) -> CaptureSourceId {
-        self.stage_share_of(Some(node))
+        self.stage_share_of(Some(node), None)
     }
 
-    fn stage_share_of(&mut self, node: Option<capture::gamescope::Node>) -> CaptureSourceId {
+    fn stage_share_of(&mut self, node: Option<capture::gamescope::Node>, token: Option<String>) -> CaptureSourceId {
         let capture_id = self.alloc_capture_id();
         let framerate = self.framerate;
         tracing::info!("screen share starting: capture {capture_id:?}, {framerate} fps, {}", if node.is_some() { "direct node" } else { "portal" });
@@ -2634,7 +2641,7 @@ impl AppState {
             let started = match node {
                 #[cfg(target_os = "linux")]
                 Some(n) => capture::start_gamescope_capture(framerate, n.kind, Some(capture::gamescope::Wanted::of(&n))).await,
-                _ => capture::start_capture(framerate).await,
+                _ => capture::start_capture_restoring(framerate, token).await,
             };
             let result = started.map(ShareHandle::Video).map_err(|e| start_error_string(&e));
             let _ = tx.send(result);
@@ -6102,6 +6109,12 @@ impl AppState {
     pub fn stage_video_share_with_saved_defaults(&mut self) -> CaptureSourceId {
         self.apply_start_stream_defaults();
         self.stage_video_share()
+    }
+
+    /// [`Self::stage_video_share_with_saved_defaults`] for a source of the app's own picker ([`Self::stage_picked_share`]).
+    pub fn stage_picked_share_with_saved_defaults(&mut self, token: String) -> CaptureSourceId {
+        self.apply_start_stream_defaults();
+        self.stage_picked_share(token)
     }
 
     /// [`Self::stage_video_share_with_saved_defaults`] for the gamescope node `node` (row 142).

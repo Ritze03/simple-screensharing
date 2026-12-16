@@ -4506,7 +4506,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-screensharing-client"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4546,7 +4546,7 @@ dependencies = [
 
 [[package]]
 name = "simple-screensharing-framegen"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "ash",
  "cc",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "simple-screensharing-protocol"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "simple-screensharing-server"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.0",

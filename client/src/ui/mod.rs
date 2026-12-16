@@ -182,6 +182,10 @@ pub enum Modal {
     /// camera exists (`capture::gamescope`, rows 142, 173). Screen or one of the `nodes` push [`UiAction::SharePicked`].
     /// `auto` as for [`UiAction::ShareNow`]. Rendered by `modals`.
     SharePick { room: RoomHandle, auto: bool, nodes: Vec<simple_screensharing_client::capture::gamescope::Node> },
+    /// "Choose what to share" (Windows, row 250): the app's own screen and window picker, in the place of the portal's.
+    /// A choice pushes [`UiAction::SourcePicked`], Refresh [`UiAction::RefreshSourcePick`], Cancel / Escape closes it
+    /// (nothing is staged, like a dismissed portal picker). `auto` as for [`UiAction::ShareNow`]. Rendered by `modals`.
+    SourcePick { room: RoomHandle, auto: bool, listing: simple_screensharing_client::winsource::Listing },
     /// "Forget X?" — confirm with [`UiAction::Forget`].
     ForgetConfirm { room: RoomKey },
     /// "Rename room" — confirm with [`UiAction::Rename`].
@@ -369,6 +373,11 @@ pub enum UiAction {
     /// The answer of [`Modal::SharePick`]: stage the capture of the screen (`node` `None`: the portal's picker) or of
     /// that gamescope / OBS camera node (no picker). `auto` as for [`Self::ShareNow`].
     SharePicked { room: RoomHandle, auto: bool, node: Option<simple_screensharing_client::capture::gamescope::Node> },
+    /// The answer of [`Modal::SourcePick`]: stage the capture of that screen or window (`token` is its
+    /// `winsource::Source::token`, which the capture keeps for every restart). `auto` as for [`Self::ShareNow`].
+    SourcePicked { room: RoomHandle, auto: bool, token: String },
+    /// Re-list the screens and windows of the open [`Modal::SourcePick`].
+    RefreshSourcePick,
     /// Go live with a staged capture in `room` (saves the settings as
     /// defaults, closes its settings modal).
     GoLive { capture: CaptureSourceId, room: RoomHandle },
@@ -507,6 +516,11 @@ pub enum ProbeOutcome {
 /// first, none goes straight to the portal.
 pub fn share_after_probe(room: RoomHandle, auto: bool, found: Vec<simple_screensharing_client::capture::gamescope::Node>) -> ProbeOutcome {
     if found.is_empty() { ProbeOutcome::Stage(room, auto) } else { ProbeOutcome::Ask(Modal::SharePick { room, auto, nodes: found }) }
+}
+
+/// The modal a Share click opens when this platform asks the user what to share itself ([`App::stage_share`]).
+pub fn source_pick_modal(room: RoomHandle, auto: bool, listing: simple_screensharing_client::winsource::Listing) -> Modal {
+    Modal::SourcePick { room, auto, listing }
 }
 
 impl StagedShare {
@@ -1543,7 +1557,7 @@ impl App {
         {
             self.nav.modal = None;
         }
-        if let Some(Modal::LeaveConfirm { room } | Modal::AudioSettings { room } | Modal::WebcamSettings { room } | Modal::SharePick { room, .. }) = &self.nav.modal
+        if let Some(Modal::LeaveConfirm { room } | Modal::AudioSettings { room } | Modal::WebcamSettings { room } | Modal::SharePick { room, .. } | Modal::SourcePick { room, .. }) = &self.nav.modal
             && !self.state.rooms.contains_key(room)
         {
             self.nav.modal = None;

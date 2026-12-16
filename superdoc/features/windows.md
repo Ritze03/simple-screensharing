@@ -116,8 +116,8 @@ installer, otherwise SmartScreen warns on first start. The zip is the "friends" 
 | `client/src/capture.rs` | test source path in gst-launch syntax uses `/` | a backslash is an escape in `gst-launch` syntax, so `filesrc location=C:\dir\...` pointed nowhere (2 orientation tests) |
 | `client/src/capture.rs`, `Cargo.toml` | cargo feature `test-source` exposes the `videotestsrc` capture seam | for the headless `test_sender` example, see below |
 
-`capture.rs` already had the Windows capture source from the Electron era (`d3d11screencapturesrc
-monitor-index=0`, `CaptureSource::Windows`); it compiles unchanged. Encoding is `x264enc` (software):
+`capture.rs` has the Windows capture source `CaptureSource::Windows { fragment, token }` (`d3d11screencapturesrc`; the in-app picker below
+chooses what it reads, no choice = `monitor-index=0` as before). Encoding is `x264enc` (software):
 `vah264enc` is looked up, not found, and the software path is taken, logged at info. Windows hardware encode
 (`mfh264enc`, `nvh264enc`, `qsvh264enc`) is the documented fast follow-up, not done.
 
@@ -250,6 +250,45 @@ Windows nothing runs in a helper, and that is left open on purpose:
   and the cross-compile check below does not link. Shipping untested process plumbing on a platform where the crash it
   guards against has not been seen was judged worse than the open item. Revisit with a real Windows machine with a GPU,
   or when Windows hardware encode (`mfh264enc`, `amfh264enc`, ...) is added.
+
+## Screen and window picker (row 250, 2026-12-16)
+
+Windows has no portal, so the app asks itself: the bar's Share button, the "Share your screen..." entry and every "change source" action
+(all go through `App::stage_share`) open `Modal::SourcePick` (`ui/modals.rs` `source_pick`) in place of the portal's picker. Two cards: **Screens**
+(`Screen N: W x H`, `(primary)` marked) and **Windows** (title, then the program name), one full-width button each, footer **Refresh** and
+**Cancel**; no thumbnails. A choice pushes `UiAction::SourcePicked { room, auto, token }`, which stages the capture exactly as a granted portal does
+(Share button: live at once; menu entry: stream-settings modal). Cancel, Escape and x close it with nothing staged: the share state stays Idle, no
+toast, like a dismissed portal picker. The list is made when the modal opens and again on Refresh (synchronous: the Win32 calls take milliseconds).
+Strings: `ui.modal.source_pick_*` (en, de).
+
+- **Code split.** `client/src/winsource.rs` is platform-neutral and unit-tested on Linux: `Listing`/`Screen`/`Window`, `filter_windows`, the token
+  (`Source::token` / `from_token`) and the pipeline fragment (`fragment`). Only `winsource::sys` (EnumDisplayMonitors, GetMonitorInfoW,
+  EnumDisplaySettingsW, EnumWindows, GetWindowTextW, DwmGetWindowAttribute(DWMWA_CLOAKED), GetWindowLongW, IsIconic, IsWindow,
+  QueryFullProcessImageNameW; windows-sys 0.61 with the features `Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`,
+  `Win32_System_Threading`, `Win32_UI_WindowsAndMessaging`) is `#[cfg(windows)]`. Off Windows `winsource::list_for_picker()` is `None`, so Linux is
+  unchanged; `SSS_UI_FAKE_WINDOW_SOURCES=1` makes it return a fixed sample so the modal can be driven in the headless rig (the rig's way of showing it).
+- **Window filter.** Visible, titled, not cloaked (other virtual desktop, suspended UWP), not `WS_EX_TOOLWINDOW` (unless `WS_EX_APPWINDOW`), not
+  minimized, not our own process, not the desktop shell (`Progman`), with a size. *Why minimized ones are left out:* Windows Graphics Capture
+  delivers no frames from a minimized window; the card says so ("Restore one and press Refresh").
+- **Capture.** Screen: `d3d11screencapturesrc monitor-handle=<HMONITOR> do-timestamp=true` (default API, DXGI duplication with WGC as the
+  element's own fallback, as before). Window: `window-handle=<HWND> capture-api=wgc do-timestamp=true` (the element also forces WGC by itself when
+  a window handle is set). Property names and types were checked against the GStreamer 1.26 documentation and `gstd3d11screencapturesrc.cpp`
+  (`monitor-handle`, `window-handle`: `guint64`; `capture-api`: `dxgi|wgc`). `show-cursor` is left at the element's default (false), as it
+  always was for screens.
+- **Restart and recovery.** The choice is the capture's restore token (`win:monitor:\\.\DISPLAY2` or `win:window:<hwnd>`), the same channel
+  the portal token and the gamescope token use, so an automatic restart (`start_capture_restoring`) reuses it and never opens the picker. A screen
+  is found again by its device name (an `HMONITOR` can change after a display change), a window by its `HWND` (`IsWindow`). A source that is gone is
+  an error (`the screen \\.\DISPLAY2 is gone` / `the shared window is gone`) that runs through the existing recovery schedule and ends in the normal
+  share-error path; it never falls back to another screen or window (privacy). A capture with no token (tests, `start_sharing`) keeps
+  `monitor-index=0`.
+- **Odd sizes and resizes (found, row 250).** Windows can be odd-sized and change size while shared. WGC makes the element renegotiate its caps
+  (`FLOW_SIZE_CHANGED` in `gstd3d11winrtcapture.cpp`); the existing source-resize path (`CaptureHandle::poll_resize`, `rescale_for_new_source`)
+  then swaps the destination branches, the same as for a portal source. Odd sizes were not handled for Native resolution: `size_for_tier` passed
+  the source's own size through, and software x264 (all Windows has) refuses odd dimensions. Native now rounds both sides down to even (at most one
+  pixel is scaled away), which also covers odd Linux sources.
+- **Unproven on real Windows:** that the enumeration lists what the desktop shows (verified to compile for the `x86_64-pc-windows-gnu` target
+  only), WGC window capture and `monitor-handle` capture themselves, the resize renegotiation of a real window, and the modal's look in the
+  Windows exe.
 
 ## Known limits
 

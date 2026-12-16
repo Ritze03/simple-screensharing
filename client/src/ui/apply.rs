@@ -23,6 +23,12 @@ impl App {
         if self.shell.staged.contains_key(&room) || !self.state.rooms.contains_key(&room) || !self.state.in_call(room) || self.shell.gamescope_probe.is_some() {
             return;
         }
+        // Windows has no portal: the app's own picker asks (row 250; elsewhere only with the fake-sources switch).
+        if let Some(listing) = simple_screensharing_client::winsource::list_for_picker() {
+            self.nav.modal = Some(super::source_pick_modal(room, auto, listing));
+            self.nav.popover = None;
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -38,12 +44,18 @@ impl App {
 
     /// Stage the capture: the portal's picker, or the gamescope node `node` (no picker).
     pub(super) fn stage_share_now(&mut self, room: simple_screensharing_client::session::RoomHandle, auto: bool, node: Option<simple_screensharing_client::capture::gamescope::Node>) {
+        self.stage_share_of(room, auto, node, None);
+    }
+
+    /// [`Self::stage_share_now`] for a source of the app's own picker: `token` as in `UiAction::SourcePicked`.
+    fn stage_share_of(&mut self, room: simple_screensharing_client::session::RoomHandle, auto: bool, node: Option<simple_screensharing_client::capture::gamescope::Node>, token: Option<String>) {
         if self.shell.staged.contains_key(&room) || !self.state.rooms.contains_key(&room) || !self.state.in_call(room) {
             return;
         }
-        let capture = match node {
-            Some(node) => self.state.stage_gamescope_share_with_saved_defaults(node),
-            None => self.state.stage_video_share_with_saved_defaults(),
+        let capture = match (node, token) {
+            (Some(node), _) => self.state.stage_gamescope_share_with_saved_defaults(node),
+            (None, Some(token)) => self.state.stage_picked_share_with_saved_defaults(token),
+            (None, None) => self.state.stage_video_share_with_saved_defaults(),
         };
         self.shell.staged.insert(room, StagedShare { capture, modal_opened: false, auto });
         self.nav.popover = None;
@@ -290,6 +302,19 @@ impl App {
                     self.nav.modal = None;
                 }
                 self.stage_share_now(room, auto, node);
+            }
+            UiAction::SourcePicked { room, auto, token } => {
+                if matches!(self.nav.modal, Some(Modal::SourcePick { .. })) {
+                    self.nav.modal = None;
+                }
+                self.stage_share_of(room, auto, None, Some(token));
+            }
+            UiAction::RefreshSourcePick => {
+                if let Some(Modal::SourcePick { listing, .. }) = &mut self.nav.modal
+                    && let Some(fresh) = simple_screensharing_client::winsource::list_for_picker()
+                {
+                    *listing = fresh;
+                }
             }
             UiAction::GoLive { capture, room } => {
                 self.state.go_live_and_save_defaults(capture, room);

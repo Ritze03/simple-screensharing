@@ -47,3 +47,4 @@ pub mod protocol;
 pub mod rooms;
 pub mod session;
 pub mod sounds;
+pub mod winsource;

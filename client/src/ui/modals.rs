@@ -231,6 +231,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState, modal: &Moda
         Modal::Rename { room } => rename(ctx, cx, st, room),
         Modal::ChooseName => choose_name(ctx, cx, st),
         Modal::SharePick { room, auto, nodes } => share_pick(ctx, cx, *room, *auto, nodes),
+        Modal::SourcePick { room, auto, listing } => source_pick(ctx, cx, *room, *auto, listing),
         Modal::StreamSettings { .. } | Modal::AudioSettings { .. } | Modal::WebcamSettings { .. } => {}
     }
 }
@@ -1036,6 +1037,71 @@ fn share_pick(ctx: &egui::Context, cx: &mut Cx, room: RoomHandle, auto: bool, no
     );
     if let Some(node) = picked {
         cx.act(UiAction::SharePicked { room, auto, node });
+    } else if matches!(click, FooterClick::Trailing(0)) || a.close {
+        cx.act(UiAction::CloseModal);
+    }
+}
+
+/// "Choose what to share" (Windows, row 250): the app's own picker, in the place of the portal's. A card of screens
+/// (number, resolution, primary marked) and one of windows (title, program), each entry a full-width button (dump rects
+/// `source_pick.screen0..`, `source_pick.window0..`); the footer has Refresh (leading) and Cancel. No thumbnails.
+/// Cancel, Escape and x close it and stage nothing, like a dismissed portal picker.
+fn source_pick(ctx: &egui::Context, cx: &mut Cx, room: RoomHandle, auto: bool, listing: &simple_screensharing_client::winsource::Listing) {
+    let title = tr("ui.modal.source_pick_title", "Choose what to share");
+    let refresh = tr("ui.modal.source_pick_refresh", "Refresh");
+    let cancel = tr("ui.modal.cancel", "Cancel");
+    let screens = tr("ui.modal.source_pick_screens", "Screens");
+    let windows = tr("ui.modal.source_pick_windows", "Windows");
+    let spec = ModalSpec { id: "source_pick", title: &title, sub: None, width: theme::MODAL_W, head_pill: None };
+    let mut click = FooterClick::None;
+    let mut picked: Option<simple_screensharing_client::winsource::Source> = None;
+    let a = widgets::modal_shell(
+        ctx,
+        &spec,
+        |ui| {
+            widgets::card(ui, &screens, None, |ui| {
+                for (i, s) in listing.screens.iter().enumerate() {
+                    let (w, h) = (s.width.to_string(), s.height.to_string());
+                    let args = [("number", s.number.to_string()), ("width", w), ("height", h)];
+                    let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                    let label = if s.primary {
+                        tr_with("ui.modal.source_pick_screen_primary", "Screen %{number}: %{width} x %{height} (primary)", &args)
+                    } else {
+                        tr_with("ui.modal.source_pick_screen", "Screen %{number}: %{width} x %{height}", &args)
+                    };
+                    let r = Btn::secondary(&label).show_sized(ui, ui.available_width());
+                    drive_dump::rect(|| format!("source_pick.screen{i}"), r.rect);
+                    if r.clicked() {
+                        picked = Some(s.source());
+                    }
+                }
+            });
+            widgets::card(ui, &windows, None, |ui| {
+                if listing.windows.is_empty() {
+                    paragraph(ui, &tr("ui.modal.source_pick_no_windows", "No open windows found."));
+                }
+                for (i, win) in listing.windows.iter().enumerate() {
+                    let label = if win.app.is_empty() {
+                        win.title.clone()
+                    } else {
+                        tr_with("ui.modal.source_pick_window", "%{title}  -  %{app}", &[("title", &win.title), ("app", &win.app)])
+                    };
+                    let r = Btn::secondary(&label).show_sized(ui, ui.available_width());
+                    drive_dump::rect(|| format!("source_pick.window{i}"), r.rect);
+                    if r.clicked() {
+                        picked = Some(win.source());
+                    }
+                }
+                paragraph(ui, &tr("ui.modal.source_pick_minimized", "Minimized windows are not listed. Restore one and press Refresh."));
+            });
+        },
+        |ui| click = widgets::modal_footer(ui, &[Btn::secondary(&refresh)], None, &[Btn::secondary(&cancel)]),
+    );
+    drive_dump::line(|| format!("source_pick screens={} windows={}", listing.screens.len(), listing.windows.len()));
+    if let Some(source) = picked {
+        cx.act(UiAction::SourcePicked { room, auto, token: source.token() });
+    } else if matches!(click, FooterClick::Leading(0)) {
+        cx.act(UiAction::RefreshSourcePick);
     } else if matches!(click, FooterClick::Trailing(0)) || a.close {
         cx.act(UiAction::CloseModal);
     }
