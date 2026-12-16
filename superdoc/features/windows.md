@@ -335,6 +335,9 @@ environment changes into the session (everything is set process-scoped and resto
    `downloads\` cached installers, `mingw64\` (winlibs GCC 16.2.0, UCRT), `rustup\` + `cargo\` (Rust 1.96.1, windows-gnu,
    minimal profile), `gstreamer\bundle` (what ships) and `gstreamer\lib` (link stubs), `src\` (fixed path), `target\`
    (kept, so updates are incremental: dependencies are not rebuilt; the workspace crates are), `tools.ok`.
+   The script sets every source file's date to now after unpacking. **Why:** cargo compares dates, and GitHub's zip dates files by commit time in a
+   US time zone (about 9 hours behind Germany), so an update soon after the last build recompiled nothing and installed the old exe again
+   (found 2026-12-16: "no taskbar icon"). The client's `rebuild-2026-12-16` feature forces one rebuild for installs whose script lacks this.
 5. **Build**: `cargo build --locked --release -p simple-screensharing-client`, no `--target` (the gnu toolchain's host is the target).
 6. **Package** into `<install>.new`: exe (stripped), the DLL closure, `gst-plugins\`, the scanner, `win-install.ps1`
    (the app's update button runs it from there; it is copied to a temp folder first, and the script also moves its own

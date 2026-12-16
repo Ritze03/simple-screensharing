@@ -21,6 +21,8 @@ All notable user-facing changes, newest first. Categories:
   Settings, where a "Check for updates" button also looks for one on demand.
 
 ### Fixed
+- **Windows updates**: an update could finish and still leave you with the old app; it now always
+  brings the new one.
 - **Windows shortcuts**: they are now called "Simple Screensharing" and have the app's icon.
 - **Two game sessions at once**: when several sessions of the same game run, sharing the one
   you pick now really shows that one, not the one that started first.

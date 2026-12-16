@@ -22,6 +22,10 @@ path = "src/main.rs"
 # needs neither a display nor a portal. Off by default, so a normal build is
 # unchanged.
 test-source = []
+# Unused. Its only purpose: cargo recompiles the client when this list changes, whatever the file dates say. Windows installs
+# made before 2026-12-17 update with a script that left the zip's old dates, so cargo kept the old app; this line gets them
+# out of that (the script now sets the dates itself).
+rebuild-2026-12-16 = []
 
 [[example]]
 name = "test_sender"

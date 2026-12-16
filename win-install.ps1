@@ -555,6 +555,11 @@ function Invoke-SssInstall {
       if ($top.Count -ne 1 -or -not (Test-Path (Join-Path $top[0].FullName "Cargo.toml"))) { Fail "other" "The downloaded source looks wrong (no Cargo.toml). Nothing was changed." }
       $srcNew = $top[0].FullName
       $pluginsTxt = Join-Path $srcNew "client\packaging\windows\windows-plugins.txt"
+      # cargo decides by file date what to recompile, and the files in GitHub's zip are dated hours or days back (commit time,
+      # in another time zone): older than the last build, so it would keep the old app. Dated now, our own code is always
+      # recompiled; the libraries it uses (most of the work) stay built.
+      $now = Get-Date
+      Get-ChildItem $srcNew -Recurse -File -Force | ForEach-Object { $_.LastWriteTime = $now }
       Step "source" "done"
 
       # 4. Toolchain, then build, then assemble the stage folder.
@@ -562,6 +567,7 @@ function Invoke-SssInstall {
       if ($fake) {
         foreach ($id in @("tools", "video")) { Step $id "start"; Step $id "done" }
         Step "build" "start"
+        if ((Get-Item (Join-Path $srcNew "Cargo.toml")).LastWriteTime -lt (Get-Date).AddHours(-1)) { Fail "build" "The source files are dated in the past: cargo would not recompile them." }
         if ($env:SSS_TEST_SLOW) { Start-Sleep -Seconds ([int]$env:SSS_TEST_SLOW) }
         Set-Content -Path (Join-Path $stage $ExeName) -Value "#!/bin/sh`necho started >> `"`$(dirname `"`$0`")/started.log`""
         if (-not $isWin) { & chmod +x (Join-Path $stage $ExeName) }
