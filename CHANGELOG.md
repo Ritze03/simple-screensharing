@@ -20,6 +20,8 @@ All notable user-facing changes, newest first. Categories:
   it starts and offers to update, but never during a call or a share. It can be turned off in
   Settings, where a "Check for updates" button also looks for one on demand.
 
+- **Faster updates on Windows**: small updates now take much less time to build.
+
 ### Fixed
 - **Windows updates**: an update could finish and still leave you with the old app; it now always
   brings the new one.

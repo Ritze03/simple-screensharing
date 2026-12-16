@@ -339,6 +339,9 @@ environment changes into the session (everything is set process-scoped and resto
    US time zone (about 9 hours behind Germany), so an update soon after the last build recompiled nothing and installed the old exe again
    (found 2026-12-16: "no taskbar icon"). The client's `rebuild-2026-12-16` feature forces one rebuild for installs whose script lacks this.
 5. **Build**: `cargo build --locked --release -p simple-screensharing-client`, no `--target` (the gnu toolchain's host is the target).
+   `CARGO_INCREMENTAL=1` (off by default in release): an update then reuses the unchanged parts of our own crates. Measured on the Linux cross build,
+   6 threads: 32 s without, 30 s the first time with it, 4 s for a small change after that; about 500 MB more in `target\`. It covers workspace
+   crates only (no dependency was recompiled when it was switched on), so the trade-off, slightly less optimised code, does not touch the media libraries.
 6. **Package** into `<install>.new`: exe (stripped), the DLL closure, `gst-plugins\`, the scanner, `win-install.ps1`
    (the app's update button runs it from there; it is copied to a temp folder first, and the script also moves its own
    location out of the folder it swaps), `install.json`. Every DLL the exe imports must be in the package or a Windows

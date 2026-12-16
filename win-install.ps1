@@ -376,6 +376,7 @@ function Invoke-SssInstall {
     Set-Env "RUSTUP_HOME" $rustupHome; Set-Env "CARGO_HOME" $cargoHome
     Set-Env "PATH" ((Join-Path $mingwDir "bin") + ";" + (Join-Path $cargoHome "bin") + ";" + $env:PATH)
     Set-Env "CARGO_TARGET_DIR" $targetDir
+    Set-Env "CARGO_INCREMENTAL" "1"      # release builds have this off: with it an update reuses the unchanged parts of the app itself
     # Encoded flags (separated by U+001F) survive spaces in the path (a user name like "John Doe"); cargo uses
     # CARGO_ENCODED_RUSTFLAGS before any other rustflags, and the user's own RUSTFLAGS are cleared for this build.
     Set-Env "CARGO_ENCODED_RUSTFLAGS" ("-L" + [char]0x1f + "native=$libDir")
