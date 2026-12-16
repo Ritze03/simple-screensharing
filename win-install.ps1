@@ -69,7 +69,16 @@ function Invoke-SssInstall {
   $AppName = "simple-screensharing"
   $ExeName = "simple-screensharing-client.exe"
   if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName" }
-  if (-not $ToolsDir) { $ToolsDir = Join-Path $env:LOCALAPPDATA "$AppName-build" }
+  # The build tools (MinGW ld/gcc, strip, objdump) are not safe with a space or a non-ASCII letter in their folder
+  # (a real Wine build failed on both: `ld: cannot find Z:/.../John`, and a wrong code page for "J<o-umlaut>rg"), and both are
+  # common in user names. So the tools live in an ASCII path without spaces: LOCALAPPDATA if it is one, else ProgramData (any
+  # user may create a folder there), else the system drive. -Remove cleans every candidate.
+  $toolsCandidates = @()
+  foreach ($b in @($env:LOCALAPPDATA, $env:ProgramData, $env:SystemDrive)) { if ($b) { $toolsCandidates += (Join-Path $b "$AppName-build") } }
+  if (-not $ToolsDir) {
+    $ToolsDir = $toolsCandidates[0]
+    foreach ($c in $toolsCandidates) { if ($c -and $c -cmatch '^[\x21-\x7E]+$') { $ToolsDir = $c; break } }
+  } else { $toolsCandidates = @($ToolsDir) }
   $InstallDir = $InstallDir.TrimEnd("\", "/"); $ToolsDir = $ToolsDir.TrimEnd("\", "/")
   if (-not $StartMenuDir) { $StartMenuDir = [Environment]::GetFolderPath("Programs") }
   if (-not $DesktopDir) { $DesktopDir = [Environment]::GetFolderPath("DesktopDirectory") }
@@ -265,7 +274,11 @@ function Invoke-SssInstall {
     Set-Env "RUSTUP_HOME" $rustupHome; Set-Env "CARGO_HOME" $cargoHome
     Set-Env "PATH" ((Join-Path $mingwDir "bin") + ";" + (Join-Path $cargoHome "bin") + ";" + $env:PATH)
     Set-Env "CARGO_TARGET_DIR" $targetDir
-    Set-Env "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS" "-L native=$libDir"
+    # Encoded flags (separated by U+001F) survive spaces in the path (a user name like "John Doe"); cargo uses
+    # CARGO_ENCODED_RUSTFLAGS before any other rustflags, and the user's own RUSTFLAGS are cleared for this build.
+    Set-Env "CARGO_ENCODED_RUSTFLAGS" ("-L" + [char]0x1f + "native=$libDir")
+    Set-Env "RUSTFLAGS" $null
+    Set-Env "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS" $null
     foreach ($k in $GstLibs.Keys) {          # no pkg-config on Windows: tell the gstreamer-rs build scripts directly
       Set-Env "SYSTEM_DEPS_${k}_NO_PKG_CONFIG" "1"
       Set-Env "SYSTEM_DEPS_${k}_LIB" $GstLibs[$k]
@@ -294,7 +307,7 @@ function Invoke-SssInstall {
 
     if ($Remove) {
       if (Get-Running) { throw "simple-screensharing is running. Close it and run this again. Nothing was removed." }
-      foreach ($d in @($InstallDir, $newDir, $oldDir, $ToolsDir)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+      foreach ($d in (@($InstallDir, $newDir, $oldDir, $ToolsDir) + $toolsCandidates)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
       foreach ($l in @($startLnk, $deskLnk)) { if (Test-Path $l) { Remove-Item -Force $l } }
       Say "simple-screensharing and its build tools were removed. Your settings (in %APPDATA%\$AppName) were left alone."
       return $true
@@ -371,7 +384,9 @@ function Invoke-SssInstall {
     $pluginsTxt = Join-Path $srcNew "client\packaging\windows\windows-plugins.txt"
 
     # 5. Toolchain, then build, then assemble the new folder beside the old one.
-    $stage = Join-Path $work "stage"; New-Item -ItemType Directory -Force $stage | Out-Null
+    # the stage folder is handed to strip and objdump, so it lives in the (ASCII) tools folder, not in %TEMP%
+    if ($fake) { $stage = Join-Path $work "stage" } else { $stage = Join-Path $ToolsDir "stage"; if (Test-Path $stage) { Remove-Item -Recurse -Force $stage } }
+    New-Item -ItemType Directory -Force $stage | Out-Null
     if ($fake) {
       Set-Content -Path (Join-Path $stage $ExeName) -Value "#!/bin/sh`necho started >> `"`$(dirname `"`$0`")/started.log`""
       if (-not $isWin) { & chmod +x (Join-Path $stage $ExeName) }
@@ -404,6 +419,7 @@ function Invoke-SssInstall {
     foreach ($d in @($newDir, $oldDir)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
     New-Item -ItemType Directory -Force (Split-Path $InstallDir) | Out-Null
     Copy-Item $stage $newDir -Recurse
+    if (-not $fake) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
     if (Get-Running) { Remove-Item -Recurse -Force $newDir; throw "simple-screensharing was started meanwhile. Close it and run this again. Nothing was changed." }
     $hadOld = Test-Path $InstallDir
     try {

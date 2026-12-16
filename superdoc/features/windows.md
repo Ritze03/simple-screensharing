@@ -285,7 +285,7 @@ environment changes into the session (everything is set process-scoped and resto
    exits 0 (up to date) or 10 (update available); the app can use that or reimplement the same rule over the same two API calls.
 3. **Refuses when the app runs** from the install folder (asks the user to close it, never kills it), before the
    build and again right before the swap.
-4. **Toolchain**, in `%LOCALAPPDATA%\simple-screensharing-build\` (`ToolsDir`), private, reused: the user's PATH and any
+4. **Toolchain**, in `%LOCALAPPDATA%\simple-screensharing-build\` (`ToolsDir`; **if that path has a non-ASCII character it is `%ProgramData%\simple-screensharing-build`, then `%SystemDrive%\simple-screensharing-build`**, see "Folders with spaces and non-ASCII names"; `-Remove` cleans every candidate), private, reused: the user's PATH and any
    Rust of theirs are untouched (`RUSTUP_HOME`, `CARGO_HOME` and `PATH` are set only for the child processes).
    `downloads\` cached installers, `mingw64\` (winlibs GCC 16.2.0, UCRT), `rustup\` + `cargo\` (Rust 1.96.1, windows-gnu,
    minimal profile), `gstreamer\bundle` (what ships) and `gstreamer\lib` (link stubs), `src\` (fixed path), `target\`
@@ -303,6 +303,20 @@ environment changes into the session (everything is set process-scoped and resto
 9. **VC++ runtime**: if `vcruntime140.dll`, `vcruntime140_1.dll` or `msvcp140.dll` is missing in System32 (the GStreamer
    DLLs need it, the package does not contain it), installs `Microsoft.VCRedist.2015+.x64` with winget (this one step may
    show an admin prompt, the script says so) and otherwise prints `https://aka.ms/vs/17/release/vc_redist.x64.exe`.
+
+### Folders with spaces and non-ASCII names
+
+Both are common in user names and both **fail** with the MinGW toolchain (Wine builds of the real client from `...\John Doe\...`
+and from a folder with an accented letter): `ld.exe: cannot find Z:/.../John:` (the path is split at the space, somewhere between
+rustc, the gcc driver and ld), and with the accented letter the path arrives in the wrong code page (GNU binutils use the ANSI
+code page). Whether real Windows has the same problems is unproven, so the script does not rely on it: the tools folder
+(compiler, Rust, GStreamer, source, target, and the stage folder handed to `strip`/`objdump`) must match `^[\x21-\x7E]+$`; if
+`%LOCALAPPDATA%\simple-screensharing-build` does not, it is `%ProgramData%\simple-screensharing-build`, then
+`%SystemDrive%\simple-screensharing-build`. `-Remove` deletes every candidate. The install folder and the zip in `%TEMP%` can have
+spaces and non-ASCII letters (only the app and `Expand-Archive` touch them; the fake-build test ran from such a folder).
+Other spaces are handled anyway: arguments to `7zr`/`msiexec` are quoted, and the link flags go in `CARGO_ENCODED_RUSTFLAGS`
+(`-L` and `native=<dir>` separated by U+001F, because cargo splits `RUSTFLAGS` on spaces; it also overrides the user's own
+`RUSTFLAGS`, which are cleared for the build).
 
 ### Parameters for the app (row 252)
 
