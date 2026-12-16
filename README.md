@@ -18,7 +18,8 @@ This is a monorepo.
 
 ## Dependencies
 
-Only for building and running from source; the AppImage and Flatpak bundle GStreamer. The client also needs a
+Only for building and running from source on Linux; the AppImage and Flatpak bundle GStreamer, and the Windows
+installer fetches everything it needs by itself. The client also needs a
 C++ compiler (cargo builds the frame generation library; Arch's `base-devel`, Fedora's `gcc-c++` and Debian/Ubuntu's
 `build-essential` bring one). No meson, glslang or Vulkan SDK is needed.
 
@@ -76,7 +77,7 @@ sudo dnf install cargo gcc gcc-c++ pkgconf-pkg-config \
   rm -rf ~/.cache/gstreamer-1.0
   gst-inspect-1.0 vah264enc >/dev/null && echo ok   # prints ok when hardware H.264 works
   ```
-- `pw-cli`/`pw-link`/`pw-dump`/`pw-loopback` (per-app audio) come with `pipewire-utils`.
+- `pw-cli`/`pw-link`/`pw-dump` (per-app audio) come with `pipewire-utils`.
 
 </details>
 
@@ -131,7 +132,7 @@ Linux only (normal install and AppImage; not the Flatpak, not Windows).
   install with `flatpak install --user ./simple-screensharing-client.flatpak`, run with
   `flatpak run io.github.ritze03.SimpleScreensharing`. Uses the Freedesktop 25.08 runtime's GStreamer;
   screen capture goes through the portal. See [`client/packaging/README.md`](client/packaging/README.md).
-- **Windows:** open PowerShell (Start menu, type "PowerShell") and paste this one line. It installs the app, builds it
+- **Windows (new, not yet tested much on real PCs):** open PowerShell (Start menu, type "PowerShell") and paste this one line. It installs the app, builds it
   on your PC (the first time this downloads about 350 MB, needs about 5 GB of disk and takes several minutes) and puts
   a shortcut on the Start Menu and the Desktop:
 
@@ -139,7 +140,8 @@ Linux only (normal install and AppImage; not the Flatpak, not Windows).
   irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/master/win-install.ps1 | iex
   ```
 
-  Run the same line again to update; it only rebuilds when the app itself changed. Remove the app and its build tools
+  After that, start it from the shortcut: the app tells you when there is a new version and updates itself if you agree.
+  Running the same line again also updates it; it only rebuilds when the app itself changed. Remove the app and its build tools
   (your settings stay) with:
 
   ```powershell
@@ -148,20 +150,22 @@ Linux only (normal install and AppImage; not the Flatpak, not Windows).
 
   Close the app before installing, updating or removing. One step, installing Microsoft's Visual C++ runtime, may show a
   Windows permission prompt, and only when that runtime is missing. Because you build the app yourself, Windows SmartScreen
-  does not warn about it. On Windows, audio sharing, webcam sharing and frame generation are not available (Linux only).
+  does not warn about it. On Windows, audio sharing, webcam sharing and frame generation are not available (Linux only),
+  and shares are encoded on the processor, not the graphics card, so high resolutions and frame rates cost a lot of CPU.
   Details for developers: [`superdoc/features/windows.md`](superdoc/features/windows.md).
-- **Browser:** the client in `docs/` is meant to be served by GitHub Pages (not enabled yet).
-  Locally: `node docs/dev/headless.mjs serve --port 8123`, see [`docs/dev/README.md`](docs/dev/README.md).
+- **Browser:** nothing to install, open https://ritze03.github.io/simple-screensharing/ (served from `docs/` on `master`).
+  To run it locally: `node docs/dev/headless.mjs serve --port 8123`, see [`docs/dev/README.md`](docs/dev/README.md).
 
 ## Performance
 
-240 fps end to end is reached: H.265 with VA-API encode and decode; AV1 and the H.264 Gaming
+240 fps end to end is reached (measured at 1080p on an AMD GPU): H.265 with VA-API encode and decode; AV1 and the H.264 Gaming
 presets get about 240 with the Performance setting.
 
-**Frame generation (Linux):** a streamer can offer motion data (about 2 Mbit/s on top of the stream), and a Linux
-viewer can turn on frame generation for that stream: the viewer's app adds pictures in between, so a 60 fps stream
-looks smooth on a faster display, for a little extra delay. Needs the Vsync presentation mode (the Linux default),
-a GPU encode on the sharer and 75 fps or less. Details: [`superdoc/features/video/frame-generation.md`](superdoc/features/video/frame-generation.md).
+**Frame generation (Linux):** a streamer can offer motion data (about 2 Mbit/s on top of the stream at 60 fps, up to
+about double at 120, and only while someone uses it), and a Linux viewer can turn on frame generation for that stream:
+the viewer's app adds pictures in between, so a 60 fps stream looks smooth on a faster display, for a little extra
+delay. It works for streams of up to 120 fps, for one stream at a time. Needs the Vsync presentation mode (the Linux
+default), a GPU encode on the sharer and a display at least 10 % faster than the stream (about 132 Hz for 120 fps). Details: [`superdoc/features/video/frame-generation.md`](superdoc/features/video/frame-generation.md).
 
 ## Contributing / agents
 
@@ -169,4 +173,4 @@ Start at [`CLAUDE.md`](CLAUDE.md) and [`superdoc/architecture/overview.md`](supe
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). The AppImage and Windows zip bundle the GPL-licensed x264 GStreamer plugin and LGPL GStreamer/FFmpeg libraries; those keep their own licenses.
+MIT, see [`LICENSE`](LICENSE). The AppImage and the installed Windows app include the GPL-licensed x264 GStreamer plugin and LGPL GStreamer/FFmpeg libraries; those keep their own licenses.

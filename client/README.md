@@ -3,14 +3,14 @@
 The native desktop client: one Rust binary with an egui UI. Share your screen (and an
 app's audio) to one or more rooms, or watch others', end to end encrypted; the relay
 (`../server/`) only forwards ciphertext. Linux first (Wayland portal + PipeWire, VA-API
-GPU encode and decode); Windows is in progress, see `../superdoc/features/windows.md`.
+GPU encode and decode); Windows is new, little tested and has fewer features, see `../superdoc/features/windows.md`.
 
 ## What it does
 
 - **Share** a screen and/or one application's audio to several rooms at once (fan-out,
   move a stream between rooms, edit resolution / fps / bitrate while live).
 - **Codecs** H.264, H.265, AV1 (picked per stream; options the GPU cannot do are greyed
-  out), four encoder presets (Low-Latency, Balanced, Quality, Gaming) plus hand tuning.
+  out), three presets (Text, Quality, Gaming) plus your own fps, encoding and keyframe settings.
   Hardware VA-API encode with a software `x264enc` fallback.
 - **Watch** many streams: hardware decode (software fallback), NV12 uploaded to the GPU and
   converted in a shader, per-stream pop-out windows.
