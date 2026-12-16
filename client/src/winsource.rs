@@ -53,13 +53,13 @@ impl Source {
 /// `guint64`, `capture-api` the enum `dxgi|wgc`.
 pub fn fragment(source: &Source, monitor_handle: u64) -> String {
     match source {
-        Source::Monitor { .. } => format!("d3d11screencapturesrc monitor-handle={monitor_handle} do-timestamp=true"),
-        Source::Window { hwnd } => format!("d3d11screencapturesrc window-handle={hwnd} capture-api=wgc do-timestamp=true"),
+        Source::Monitor { .. } => format!("d3d11screencapturesrc monitor-handle={monitor_handle} show-cursor=true do-timestamp=true"),
+        Source::Window { hwnd } => format!("d3d11screencapturesrc window-handle={hwnd} capture-api=wgc show-cursor=true do-timestamp=true"),
     }
 }
 
 /// The fragment of a capture with no choice (a test, a restart with no token): the first monitor, as it always was.
-pub const DEFAULT_FRAGMENT: &str = "d3d11screencapturesrc monitor-index=0 do-timestamp=true";
+pub const DEFAULT_FRAGMENT: &str = "d3d11screencapturesrc monitor-index=0 show-cursor=true do-timestamp=true";
 
 /// One screen in the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,9 +357,9 @@ mod tests {
     #[test]
     fn the_fragments_use_the_gstreamer_property_names() {
         let m = fragment(&Source::Monitor { device: r"\\.\DISPLAY2".into() }, 65_537);
-        assert_eq!(m, "d3d11screencapturesrc monitor-handle=65537 do-timestamp=true");
+        assert_eq!(m, "d3d11screencapturesrc monitor-handle=65537 show-cursor=true do-timestamp=true");
         let w = fragment(&Source::Window { hwnd: 4242 }, 0);
-        assert_eq!(w, "d3d11screencapturesrc window-handle=4242 capture-api=wgc do-timestamp=true");
+        assert_eq!(w, "d3d11screencapturesrc window-handle=4242 capture-api=wgc show-cursor=true do-timestamp=true");
     }
 
     #[test]

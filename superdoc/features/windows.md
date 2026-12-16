@@ -270,11 +270,11 @@ Strings: `ui.modal.source_pick_*` (en, de).
 - **Window filter.** Visible, titled, not cloaked (other virtual desktop, suspended UWP), not `WS_EX_TOOLWINDOW` (unless `WS_EX_APPWINDOW`), not
   minimized, not our own process, not the desktop shell (`Progman`), with a size. *Why minimized ones are left out:* Windows Graphics Capture
   delivers no frames from a minimized window; the card says so ("Restore one and press Refresh").
-- **Capture.** Screen: `d3d11screencapturesrc monitor-handle=<HMONITOR> do-timestamp=true` (default API, DXGI duplication with WGC as the
-  element's own fallback, as before). Window: `window-handle=<HWND> capture-api=wgc do-timestamp=true` (the element also forces WGC by itself when
+- **Capture.** Screen: `d3d11screencapturesrc monitor-handle=<HMONITOR> show-cursor=true do-timestamp=true` (default API, DXGI duplication with WGC as the
+  element's own fallback, as before). Window: `window-handle=<HWND> capture-api=wgc show-cursor=true do-timestamp=true` (the element also forces WGC by itself when
   a window handle is set). Property names and types were checked against the GStreamer 1.26 documentation and `gstd3d11screencapturesrc.cpp`
-  (`monitor-handle`, `window-handle`: `guint64`; `capture-api`: `dxgi|wgc`). `show-cursor` is left at the element's default (false), as it
-  always was for screens.
+  (`monitor-handle`, `window-handle`: `guint64`; `capture-api`: `dxgi|wgc`). `show-cursor=true` because the element's default is
+  false and Linux shares embed the cursor too (`CursorMode::Embedded`).
 - **Restart and recovery.** The choice is the capture's restore token (`win:monitor:\\.\DISPLAY2` or `win:window:<hwnd>`), the same channel
   the portal token and the gamescope token use, so an automatic restart (`start_capture_restoring`) reuses it and never opens the picker. A screen
   is found again by its device name (an `HMONITOR` can change after a display change), a window by its `HWND` (`IsWindow`). A source that is gone is
