@@ -1423,7 +1423,7 @@ fn a_gamescope_node_asks_first_and_none_goes_to_the_portal() {
     for auto in [true, false] {
         use simple_screensharing_client::capture::gamescope::{Kind, Node};
         assert_eq!(share_after_probe(room, auto, vec![]), ProbeOutcome::Stage(room, auto));
-        let nodes = vec![Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: None, camera: None }, Node { kind: Kind::ObsCamera, name: "OBS Virtual Camera".into(), serial: None, camera: None }];
+        let nodes = vec![Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: None, detail: None, camera: None }, Node { kind: Kind::ObsCamera, name: "OBS Virtual Camera".into(), serial: None, detail: None, camera: None }];
         assert_eq!(share_after_probe(room, auto, nodes.clone()), ProbeOutcome::Ask(Modal::SharePick { room, auto, nodes }));
     }
 }

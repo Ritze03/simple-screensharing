@@ -1146,7 +1146,7 @@ impl CaptureSource {
             CaptureSource::Portal(portal) => portal.restore_token.clone(),
             // What a restart needs to find the same source again, see [`gamescope::TOKEN_PREFIX`].
             #[cfg(target_os = "linux")]
-            CaptureSource::Gamescope(node) => Some(format!("{}{}", node.kind.token_prefix(), node.name)),
+            CaptureSource::Gamescope(node) => Some(gamescope::Wanted::of(node).token()),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -1220,7 +1220,10 @@ impl CaptureSource {
             CaptureSource::Gamescope(node) => {
                 // The same element as the portal's minus `fd`/`path`: it connects to the default PipeWire daemon and
                 // looks the node up by `node.name`. Keepalive and buffers as there (a still game sends nothing).
-                let name: String = node.name.chars().filter(|c| !matches!(c, '"' | '\\')).collect();
+                // The object.serial when the node has one: two sessions of the same game share a `node.name`, the serial
+                // is what tells them apart (row 252). The name stays the target of a node without a serial.
+                let target = node.serial.map(|s| s.to_string()).unwrap_or_else(|| node.name.clone());
+                let name: String = target.chars().filter(|c| !matches!(c, '"' | '\\')).collect();
                 format!(
                     "{GAMESCOPE_SOURCE_PREFIX}\"{name}\" do-timestamp=true keepalive-time={} min-buffers={PORTAL_MIN_BUFFERS}",
                     keepalive_ms(framerate)
@@ -3160,8 +3163,8 @@ pub async fn start_capture_restoring(framerate: u32, restore_token: Option<Strin
     ensure_gstreamer_initialized()?;
     // A gamescope capture's "token" names its node: look it up again (its id may have changed) and never ask the portal.
     #[cfg(target_os = "linux")]
-    if let Some((kind, name)) = restore_token.as_deref().and_then(gamescope::Kind::from_token) {
-        return start_gamescope_capture(framerate, kind, Some(name.to_string())).await;
+    if let Some(wanted) = restore_token.as_deref().and_then(gamescope::Wanted::from_token) {
+        return start_gamescope_capture(framerate, wanted.kind, Some(wanted)).await;
     }
     let capture_source = acquire_capture_source_restoring(restore_token.clone()).await?;
     match start_capture_with_source(framerate, capture_source).await {
@@ -3197,11 +3200,11 @@ pub async fn start_capture_restoring(framerate: u32, restore_token: Option<Strin
 /// No portal and no picker, on a restart too. Fails with a plain error (not a portal error) when there is no such
 /// node; the session's restart schedule retries it, so a gamescope that comes back is picked up again.
 #[cfg(target_os = "linux")]
-pub async fn start_gamescope_capture(framerate: u32, kind: gamescope::Kind, name: Option<String>) -> Result<CaptureHandle> {
+pub async fn start_gamescope_capture(framerate: u32, kind: gamescope::Kind, wanted: Option<gamescope::Wanted>) -> Result<CaptureHandle> {
     ensure_gstreamer_initialized()?;
     let what = kind.label();
-    let node = gamescope::find(kind, name.as_deref()).await.ok_or_else(|| match &name {
-        Some(n) => anyhow!("the {what} capture \"{n}\" is gone"),
+    let node = gamescope::find(kind, wanted.as_ref()).await.ok_or_else(|| match &wanted {
+        Some(w) => anyhow!("the {what} capture \"{}\" is gone", w.name),
         None => anyhow!("no {what} capture found"),
     })?;
     tracing::info!("capturing {what} node (object.serial {:?})", node.serial);
@@ -11746,10 +11749,6 @@ pub mod gamescope {
                 Kind::ObsCamera => OBS_TOKEN_PREFIX,
             }
         }
-        /// The kind and node name a [`CaptureHandle::restore_token`] stands for.
-        pub fn from_token(token: &str) -> Option<(Kind, &str)> {
-            [Kind::Gamescope, Kind::ObsCamera].into_iter().find_map(|k| token.strip_prefix(k.token_prefix()).map(|n| (k, n)))
-        }
         /// The kind a wire/stage label stands for.
         pub fn from_label(label: &str) -> Option<Kind> {
             [Kind::Gamescope, Kind::ObsCamera].into_iter().find(|k| k.label() == label)
@@ -11759,11 +11758,132 @@ pub mod gamescope {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Node {
         pub kind: Kind,
-        /// `node.name`: what `pipewiresrc target-object=` takes and what survives a restart of the game.
+        /// `node.name`: what survives a restart of the game. Several sessions of one game share it.
         pub name: String,
+        /// `object.serial`: unique and ever increasing, so it names exactly one session and orders sessions by age.
+        /// It is what `pipewiresrc target-object=` is given when there is one.
         pub serial: Option<u64>,
+        /// What tells this session from another of the same name: the game's process name (a child of the gamescope
+        /// process `application.process.id`), else `pid <n>` of gamescope itself. `None` for an OBS camera.
+        pub detail: Option<String>,
         /// An OBS camera's device and mode (the device number can change, so only `name` survives a restart).
         pub camera: Option<webcam::Spec>,
+    }
+
+    /// Which node a capture is after, and what a restart may substitute (row 252): the content of a
+    /// [`CaptureHandle::restore_token`] of a direct node.
+    ///
+    /// Token: `node:<serial>:<floor>:<name>` (gamescope; the numbers may be empty) or `obs:<card name>`. A token of the
+    /// older shape `node:<name>` still parses (no serial, no floor).
+    /// *Why a serial:* two sessions of one game have the same `node.name` (`gamescope-ritz`), the picker listed both and the
+    /// capture always showed the one started first. *Why a floor:* when the chosen serial is gone, a relaunch of the game
+    /// may be adopted, but never a session that was already running (even one started during the share): closing game A
+    /// must not start showing game B. `object.serial` only ever grows, so the highest serial seen when the capture was lost
+    /// is the line: only a node above it is new. [`Self::with_floor`] sets it at the loss.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Wanted {
+        pub kind: Kind,
+        pub name: String,
+        pub serial: Option<u64>,
+        /// Only nodes with a serial above this may replace a vanished `serial`.
+        pub floor: Option<u64>,
+    }
+
+    impl Wanted {
+        /// The node as chosen (no floor yet).
+        pub fn of(node: &Node) -> Self {
+            Self { kind: node.kind, name: node.name.clone(), serial: node.serial, floor: None }
+        }
+
+        pub fn token(&self) -> String {
+            match self.kind {
+                Kind::ObsCamera => format!("{}{}", OBS_TOKEN_PREFIX, self.name),
+                Kind::Gamescope => {
+                    let n = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
+                    format!("{TOKEN_PREFIX}{}:{}:{}", n(self.serial), n(self.floor), self.name)
+                }
+            }
+        }
+
+        pub fn from_token(token: &str) -> Option<Wanted> {
+            if let Some(name) = token.strip_prefix(OBS_TOKEN_PREFIX) {
+                return Some(Wanted { kind: Kind::ObsCamera, name: name.to_string(), serial: None, floor: None });
+            }
+            let rest = token.strip_prefix(TOKEN_PREFIX)?;
+            let mut parts = rest.splitn(3, ':');
+            let (a, b, c) = (parts.next()?, parts.next(), parts.next());
+            let num = |s: &str| if s.is_empty() { Some(None) } else { s.parse::<u64>().ok().map(Some) };
+            if let (Some(b), Some(c)) = (b, c)
+                && let (Some(serial), Some(floor)) = (num(a), num(b))
+            {
+                return Some(Wanted { kind: Kind::Gamescope, name: c.to_string(), serial, floor });
+            }
+            // The older `node:<name>` (the name may contain colons).
+            Some(Wanted { kind: Kind::Gamescope, name: rest.to_string(), serial: None, floor: None })
+        }
+
+        /// `token` with the floor set (`None` when it is not a gamescope token).
+        pub fn with_floor(token: &str, floor: u64) -> Option<String> {
+            let mut w = Self::from_token(token).filter(|w| w.kind == Kind::Gamescope)?;
+            w.floor = Some(floor);
+            Some(w.token())
+        }
+
+        /// The node of `nodes` this stands for now: the chosen serial if it still exists; else, for a node that had a
+        /// serial, a same-named node newer than the floor (none without a floor: nothing is adopted blindly); a node
+        /// without any serial is found by name, as before.
+        pub fn pick<'a>(&self, nodes: &'a [Node]) -> Option<&'a Node> {
+            let mut same = nodes.iter().filter(|n| n.kind == self.kind && n.name == self.name);
+            match (self.kind, self.serial) {
+                (Kind::ObsCamera, _) | (_, None) => same.next(),
+                (_, Some(s)) => {
+                    let mut same: Vec<&Node> = same.collect();
+                    if let Some(n) = same.iter().find(|n| n.serial == Some(s)) {
+                        return Some(n);
+                    }
+                    let floor = self.floor?;
+                    same.retain(|n| n.serial.is_some_and(|x| x > floor));
+                    same.into_iter().min_by_key(|n| n.serial)
+                }
+            }
+        }
+    }
+
+    /// The highest `object.serial` of anything in a `pw-dump` snapshot.
+    pub(crate) fn max_serial_in(objects: &[PwObject]) -> Option<u64> {
+        objects.iter().filter_map(|o| prop_u64(o.info.as_ref()?.props.as_ref()?, "object.serial")).max()
+    }
+
+    /// [`max_serial_in`] of now (`None` for a failing `pw-dump` or a timeout): what the session takes when a gamescope
+    /// capture is lost ([`Wanted::with_floor`]).
+    pub async fn serial_floor() -> Option<u64> {
+        let dump = tokio::time::timeout(DETECT_TIMEOUT, tokio::task::spawn_blocking(run_pw_dump)).await.ok()?.ok()?.ok()?;
+        max_serial_in(&dump)
+    }
+
+    /// The name of the game inside gamescope process `pid`: the first descendant (two levels) whose command is not a
+    /// wrapper or gamescope itself; else `pid <pid>`.
+    fn describe(pid: Option<u64>) -> Option<String> {
+        let pid = pid?;
+        // Every thread lists the children it forked itself, so all threads are read.
+        let children = |p: u64| -> Vec<u64> {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else { return Vec::new() };
+            tasks
+                .flatten()
+                .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+                .flat_map(|s| s.split_whitespace().filter_map(|c| c.parse().ok()).collect::<Vec<u64>>())
+                .collect()
+        };
+        let comm = |p: u64| std::fs::read_to_string(format!("/proc/{p}/comm")).ok().map(|c| c.trim().to_string());
+        let skip = |c: &str| c.starts_with("gamescope") || matches!(c, "sh" | "bash" | "env" | "sleep" | "reaper" | "pressure-vessel");
+        let mut level = children(pid);
+        for _ in 0..4 {
+            if let Some(c) = level.iter().filter_map(|p| comm(*p)).find(|c| !skip(c)) {
+                return Some(c);
+            }
+            level = level.iter().flat_map(|p| children(*p)).collect();
+        }
+        Some(format!("pid {pid}"))
     }
 
     /// Every gamescope video node of a `pw-dump` snapshot, in graph order.
@@ -11779,7 +11899,17 @@ pub mod gamescope {
                 let name = prop_str(props, "node.name")?;
                 let hit = |s: &str| s.to_ascii_lowercase().contains("gamescope");
                 (hit(name) || prop_str(props, "media.name").is_some_and(hit))
-                    .then(|| Node { kind: Kind::Gamescope, name: name.to_string(), serial: prop_u64(props, "object.serial"), camera: None })
+                    .then(|| Node {
+                        kind: Kind::Gamescope,
+                        name: name.to_string(),
+                        serial: prop_u64(props, "object.serial"),
+                        // The node's own `application.process.id`, else the one of the client that owns it.
+                        detail: describe(prop_u64(props, "application.process.id").or_else(|| {
+                            let client = prop_u64(props, "client.id")?;
+                            objects.iter().find(|c| u64::from(c.id) == client).and_then(|c| prop_u64(c.info.as_ref()?.props.as_ref()?, "application.process.id"))
+                        })),
+                        camera: None,
+                    })
             })
             .collect()
     }
@@ -11794,16 +11924,19 @@ pub mod gamescope {
             .filter(|c| c.name.to_ascii_lowercase().contains(&OBS_CARD.to_ascii_lowercase()))
             .filter_map(|c| {
                 let mode = c.modes.iter().max_by_key(|m| (m.pixels(), m.framerate()))?.clone();
-                Some(Node { kind: Kind::ObsCamera, name: OBS_CARD.to_string(), serial: None, camera: Some(webcam::Spec { device: c.device.clone(), mode }) })
+                Some(Node { kind: Kind::ObsCamera, name: OBS_CARD.to_string(), serial: None, detail: None, camera: Some(webcam::Spec { device: c.device.clone(), mode }) })
             })
             .collect()
     }
 
-    /// The node of `kind` called `name`, or the first one of that kind when `None`. Runs `pw-dump` off the async threads and
-    /// answers `None` for a missing node, a failing `pw-dump` and a timeout alike.
-    // ponytail: two gamescopes at once: the first listed wins (a restart keeps its name, so it stays on the same one).
-    pub async fn find(kind: Kind, name: Option<&str>) -> Option<Node> {
-        find_all().await.into_iter().find(|n| n.kind == kind && name.is_none_or(|w| n.name == w))
+    /// The node `wanted` stands for ([`Wanted::pick`]), or the first one of `kind` when `None`. Runs `pw-dump` off the
+    /// async threads and answers `None` for a missing node, a failing `pw-dump` and a timeout alike.
+    pub async fn find(kind: Kind, wanted: Option<&Wanted>) -> Option<Node> {
+        let all = find_all().await;
+        match wanted {
+            Some(w) => w.pick(&all).cloned(),
+            None => all.into_iter().find(|n| n.kind == kind),
+        }
     }
 
     /// Every such node now (empty for a failing `pw-dump` or a timeout): what a Share click asks.
@@ -11843,8 +11976,8 @@ pub mod gamescope {
             assert_eq!(
                 nodes,
                 vec![
-                    Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: Some(777), camera: None },
-                    Node { kind: Kind::Gamescope, name: "stream.7".into(), serial: None, camera: None },
+                    Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: Some(777), detail: None, camera: None },
+                    Node { kind: Kind::Gamescope, name: "stream.7".into(), serial: None, detail: None, camera: None },
                 ]
             );
             assert!(nodes_in(&[]).is_empty());
@@ -11854,13 +11987,92 @@ pub mod gamescope {
         // `CaptureSource::Gamescope` exists on Linux only (Windows `cargo check --all-targets`, row 231).
         #[cfg(target_os = "linux")]
         fn a_gamescope_capture_restarts_on_its_node_by_name() {
-            let source = CaptureSource::Gamescope(Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: Some(1), camera: None });
-            assert_eq!(source.restore_token().as_deref(), Some("node:gamescope-ritz"));
+            let source = CaptureSource::Gamescope(Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: Some(1), detail: None, camera: None });
+            assert_eq!(source.restore_token().as_deref(), Some("node:1::gamescope-ritz"));
             let fragment = source.launch_fragment(60);
-            assert!(fragment.starts_with("pipewiresrc target-object=\"gamescope-ritz\" ") && !fragment.contains("fd="), "{fragment}");
+            assert!(fragment.starts_with("pipewiresrc target-object=\"1\" ") && !fragment.contains("fd="), "{fragment}");
+            // No serial: the name is the target, as before.
+            let nameless = CaptureSource::Gamescope(Node { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: None, detail: None, camera: None });
+            assert!(nameless.launch_fragment(60).starts_with("pipewiresrc target-object=\"gamescope-ritz\" "));
+            assert_eq!(nameless.restore_token().as_deref(), Some("node:::gamescope-ritz"));
             assert_eq!(source.wire_label(), LABEL);
             assert!(source.silence_means_lost());
-            assert_eq!(Kind::from_token("node:gamescope-ritz"), Some((Kind::Gamescope, "gamescope-ritz")));
+            assert_eq!(Wanted::from_token("node:gamescope-ritz"), Some(Wanted { kind: Kind::Gamescope, name: "gamescope-ritz".into(), serial: None, floor: None }));
+        }
+
+        fn node(name: &str, serial: Option<u64>) -> Node {
+            Node { kind: Kind::Gamescope, name: name.into(), serial, detail: None, camera: None }
+        }
+
+        #[test]
+        fn the_second_of_two_same_named_sessions_is_captured_and_remembered_by_its_serial() {
+            let nodes = [node("gamescope-ritz", Some(257_346)), node("gamescope-ritz", Some(263_382))];
+            let wanted = Wanted::of(&nodes[1]);
+            assert_eq!(wanted.pick(&nodes), Some(&nodes[1]));
+            let source = CaptureSource::Gamescope(nodes[1].clone());
+            assert!(source.launch_fragment(60).starts_with("pipewiresrc target-object=\"263382\" "));
+            let token = source.restore_token().unwrap();
+            assert_eq!(token, "node:263382::gamescope-ritz");
+            assert_eq!(Wanted::from_token(&token), Some(wanted));
+        }
+
+        #[test]
+        fn a_restart_stays_on_the_chosen_session_while_it_exists() {
+            let nodes = [node("gamescope-ritz", Some(10)), node("gamescope-ritz", Some(20))];
+            let w = Wanted::from_token("node:20:25:gamescope-ritz").unwrap();
+            assert_eq!(w.pick(&nodes), Some(&nodes[1]));
+        }
+
+        #[test]
+        fn a_vanished_session_is_never_replaced_by_one_that_was_already_running() {
+            // A (10) was shared, B (20) was running when A was lost (floor 20): closing A must not show B.
+            let w = Wanted::from_token("node:10:20:gamescope-ritz").unwrap();
+            assert_eq!(w.pick(&[node("gamescope-ritz", Some(20))]), None, "B was already running");
+            // ... not even one started after the share began but before the loss.
+            assert_eq!(w.pick(&[node("gamescope-ritz", Some(15))]), None);
+            // A relaunch (30, newer than the floor) is adopted; the oldest of several new ones.
+            let relaunch = [node("gamescope-ritz", Some(20)), node("gamescope-ritz", Some(31)), node("gamescope-ritz", Some(30))];
+            assert_eq!(w.pick(&relaunch).and_then(|n| n.serial), Some(30));
+            // Another name is never adopted.
+            assert_eq!(w.pick(&[node("gamescope", Some(99))]), None);
+            // Without a floor nothing is adopted blindly.
+            let no_floor = Wanted::from_token("node:10::gamescope-ritz").unwrap();
+            assert_eq!(no_floor.pick(&[node("gamescope-ritz", Some(99))]), None);
+        }
+
+        #[test]
+        fn tokens_round_trip_and_the_floor_is_added_at_the_loss() {
+            assert_eq!(Wanted::with_floor("node:263382::gamescope-ritz", 300_000).as_deref(), Some("node:263382:300000:gamescope-ritz"));
+            // A name with colons survives, and the older token shape still parses.
+            let w = Wanted::from_token("node:5:6:a:b").unwrap();
+            assert_eq!((w.serial, w.floor, w.name.as_str()), (Some(5), Some(6), "a:b"));
+            let old = Wanted::from_token("node:stream:7").unwrap();
+            assert_eq!((old.serial, old.name.as_str()), (None, "stream:7"));
+            assert_eq!(Wanted::with_floor("obs:OBS Virtual Camera", 1), None);
+            assert_eq!(Wanted::from_token("win:window:1"), None);
+        }
+
+        #[test]
+        fn the_highest_serial_of_any_object_is_the_floor() {
+            let objects: Vec<PwObject> = serde_json::from_str(
+                r#"[{"id":1,"type":"PipeWire:Interface:Core","info":{"props":{"object.serial":5}}},
+                    {"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":42}}},
+                    {"id":3,"type":"PipeWire:Interface:Port"}]"#,
+            )
+            .unwrap();
+            assert_eq!(max_serial_in(&objects), Some(42));
+            assert_eq!(max_serial_in(&[]), None);
+        }
+
+        #[test]
+        fn two_same_named_nodes_in_a_dump_keep_their_own_serials() {
+            let objects: Vec<PwObject> = serde_json::from_str(
+                r#"[{"id":50,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Video/Source","node.name":"gamescope-ritz","media.name":"gamescope","object.serial":257346}}},
+                    {"id":60,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Video/Source","node.name":"gamescope-ritz","media.name":"gamescope","object.serial":263382}}}]"#,
+            )
+            .unwrap();
+            let serials: Vec<_> = nodes_in(&objects).iter().map(|n| n.serial).collect();
+            assert_eq!(serials, [Some(257_346), Some(263_382)]);
         }
 
         #[test]
@@ -11884,10 +12096,10 @@ pub mod gamescope {
         fn an_obs_camera_capture_restarts_by_card_name_with_its_own_label() {
             let mode = webcam::Mode { format: "YUY2".into(), width: 1280, height: 720, fps_num: 30, fps_den: 1 };
             let camera = Some(webcam::Spec { device: "/dev/video2".into(), mode });
-            let source = CaptureSource::Gamescope(Node { kind: Kind::ObsCamera, name: OBS_CARD.into(), serial: None, camera });
+            let source = CaptureSource::Gamescope(Node { kind: Kind::ObsCamera, name: OBS_CARD.into(), serial: None, detail: None, camera });
             let token = source.restore_token().unwrap();
             assert_eq!(token, "obs:OBS Virtual Camera");
-            assert_eq!(Kind::from_token(&token), Some((Kind::ObsCamera, OBS_CARD)));
+            assert_eq!(Wanted::from_token(&token), Some(Wanted { kind: Kind::ObsCamera, name: OBS_CARD.into(), serial: None, floor: None }));
             assert!(source.launch_fragment(30).starts_with("v4l2src device=\"/dev/video2\""));
             assert_eq!(source.wire_label(), OBS_LABEL);
             assert_eq!(Kind::from_label(OBS_LABEL), Some(Kind::ObsCamera));

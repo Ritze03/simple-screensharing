@@ -983,9 +983,16 @@ fn share_pick(ctx: &egui::Context, cx: &mut Cx, room: RoomHandle, auto: bool, no
     let title = tr("ui.modal.share_pick_title", "What do you want to share?");
     let body = tr("ui.modal.share_pick_body", "Share your whole screen, or one of these on its own?");
     let screen = tr("ui.modal.share_pick_screen", "Screen");
+    // Several gamescope sessions look the same: say which game (or pid) each one is (row 252).
+    let several = nodes.iter().filter(|n| n.kind == Kind::Gamescope).count() > 1;
     let names: Vec<String> = nodes
         .iter()
         .map(|n| match n.kind {
+            Kind::Gamescope if several => {
+                // The game or pid; the serial when PipeWire tells neither.
+                let detail = n.detail.clone().or_else(|| n.serial.map(|s| format!("#{s}"))).unwrap_or_default();
+                tr_with("ui.modal.share_pick_gamescope_of", "%{detail}", &[("detail", &detail)])
+            }
             Kind::Gamescope => tr("ui.modal.share_pick_gamescope", "Gamescope"),
             Kind::ObsCamera => tr("ui.modal.share_pick_obs_camera", "OBS Virtual Camera"),
         })

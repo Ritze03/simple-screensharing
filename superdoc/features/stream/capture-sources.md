@@ -20,7 +20,7 @@ finishes it: none = today's flow, found = `Modal::SharePick` ("Screen" / "Gamesc
 Gamescope = `stage_gamescope_share_with_saved_defaults(node)`: no portal, the main button goes live at once, the menu path opens the Stream
 settings modal. The decision is `ui::share_after_probe` (tested).
 
-**Capture.** `CaptureSource::Gamescope(Node)`: `pipewiresrc target-object="<node.name>" do-timestamp=true keepalive-time=.. min-buffers=..`
+**Capture.** `CaptureSource::Gamescope(Node)`: `pipewiresrc target-object="<object.serial, else node.name>" do-timestamp=true keepalive-time=.. min-buffers=..`
 (the portal's fragment without `fd`/`path`: it connects to the default PipeWire daemon). Same pipeline after the source: the GPU domain
 (DMA-BUF, `vapostproc`) with the CPU fallback on a failed start, `SizeWatch`, preview, encoder choice. The share is labelled `Gamescope` on the
 wire (any non-`Webcam` label is a screen to every viewer). The xdpw start-up workarounds (`decoupled_source` queue, the 30 ms pause, `repair_portal_start`) also run
@@ -29,11 +29,23 @@ because they key on `pipewiresrc`; they are harmless here (the first-buffer wait
 heartbeat, and with it a silent tee means the node is gone.
 
 **The node dies.** `pipewiresrc` reports `stream error: target not found` on the bus (measured, rig): the capture is marked lost and the session's
-recovery runs (`CAPTURE_RESTART_DELAYS`: 0, 2, 5, 10, 30 s). The "restore token" of a gamescope capture is `node:<node.name>`
-(`gamescope::TOKEN_PREFIX`), and `start_capture_restoring` answers it with `start_gamescope_capture`, which looks the node up again by name each
-attempt (its id changes), never the portal. A game back within the schedule is picked up (measured: attempt 4 attached to the new node);
-otherwise the share ends with `capture lost: the gamescope capture "gamescope" is gone`.
-`ponytail:` two gamescopes at once: the first listed wins.
+recovery runs (`CAPTURE_RESTART_DELAYS`: 0, 2, 5, 10, 30 s). The "restore token" of a gamescope capture is
+`node:<serial>:<floor>:<node.name>` (`gamescope::Wanted`; the numbers may be empty; the older `node:<name>` still parses), and
+`start_capture_restoring` answers it with `start_gamescope_capture`, which runs `pw-dump` again each attempt (the node id changes), never the
+portal. A game back within the schedule is picked up (measured: attempt 4 attached to the new node); otherwise the share ends with
+`capture lost: the gamescope capture "gamescope" is gone`.
+
+**Several gamescope sessions of one game (row 252, 2026-12-16).** Two sessions have the **same** `node.name` (`gamescope-ritz`) and
+`media.name`; only `object.serial` (and `application.process.id`, gamescope's own pid) differ. The picker listed both, but the capture
+targeted the name and PipeWire took the first, so the second choice showed the first game. Now the chosen node's `object.serial` is the
+`target-object` (a node without a serial falls back to the name), and the token carries it, so a resize restart stays on the chosen session.
+*Why a floor:* when the chosen serial is gone, a relaunch of the same game may be adopted (as before), but never a session that was already
+running, even one started after the share began: closing game A must not start showing game B (privacy). `object.serial` only grows, so the
+session takes the highest serial of any PipeWire object right when the capture is lost (`session.rs` `serial_floor_of`, a `pw-dump` in the
+background; a failed one is the highest line possible: nothing is adopted) and writes it into the token (`Wanted::with_floor`); `Wanted::pick`
+adopts only a same-named node above it, the oldest of those. Without a floor nothing is adopted. Tokens live only in memory (the recovery
+record), none is persisted. Picker rows: when more than one gamescope is listed each reads `<game>` (`Gamescope` alone otherwise), the game being the first
+non-wrapper descendant process of gamescope's pid (`/proc/<pid>/task/<pid>/children`, `comm`), else `pid <n>` (a node carrying no process id of its own is looked up through its PipeWire client), else `#<serial>`.
 
 **Measured (rig, 2026-11-05, release).** Real `gamescope --backend headless -W 1280 -H 720 -- vkcube` inside the rig's sway and private PipeWire:
 node `gamescope`, capture started in the Gpu domain, viewer decodes 1280x720 30 fps H.264 via `vah264dec`, 6 Mbps. Main button and menu path

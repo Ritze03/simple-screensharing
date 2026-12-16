@@ -1919,6 +1919,34 @@ pub fn restart_floor(restore_token: Option<&str>, reason: &str) -> Duration {
     if gamescope && reason != capture::SOURCE_RESIZED_TEXT { capture::GAMESCOPE_ERROR_RESTART_MIN } else { Duration::ZERO }
 }
 
+/// A gamescope capture's token names one session by its serial; whatever may replace it must be newer than everything
+/// that existed when the capture was lost (`capture::gamescope::Wanted`). This takes that line now, in the background.
+fn serial_floor_of(token: Option<&str>) -> Option<std::sync::Arc<std::sync::OnceLock<u64>>> {
+    let wanted = token.and_then(capture::gamescope::Wanted::from_token)?;
+    if wanted.kind != capture::gamescope::Kind::Gamescope || wanted.serial.is_none() {
+        return None;
+    }
+    let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+    let out = cell.clone();
+    tokio::spawn(async move {
+        // A failed look-up is the highest line there is: nothing is adopted, the capture is reported gone.
+        let _ = out.set(capture::gamescope::serial_floor().await.unwrap_or(u64::MAX));
+    });
+    Some(cell)
+}
+
+/// `token` with the line of [`serial_floor_of`] written in, waiting a moment for it (a restart after a resize runs at once).
+async fn with_serial_floor(token: Option<String>, floor: Option<std::sync::Arc<std::sync::OnceLock<u64>>>) -> Option<String> {
+    let (Some(t), Some(cell)) = (token.clone(), floor) else { return token };
+    for _ in 0..80 {
+        if cell.get().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    capture::gamescope::Wanted::with_floor(&t, cell.get().copied().unwrap_or(u64::MAX)).or(Some(t))
+}
+
 /// See [`CAPTURE_RESTART_DELAYS`]; `None` once the schedule is used up.
 pub fn capture_restart_delay(attempt: u32) -> Option<Duration> {
     CAPTURE_RESTART_DELAYS.get(attempt as usize).copied()
@@ -1949,6 +1977,10 @@ pub struct CaptureRecovery {
     deferred: Vec<(RoomHandle, PendingRole, capture::destination::VideoParams)>,
     framerate: u32,
     restore_token: Option<String>,
+    /// For a direct gamescope capture: the highest PipeWire `object.serial` at the moment the capture was lost, filled by
+    /// a `pw-dump` a moment later ([`capture::gamescope::Wanted`]: only a node newer than this may replace the lost
+    /// session). `None` for every other source.
+    serial_floor: Option<std::sync::Arc<std::sync::OnceLock<u64>>>,
     /// The schedule position this recovery started at (0 unless the capture
     /// died again soon after the previous recovery).
     start_pos: u32,
@@ -2601,7 +2633,7 @@ impl AppState {
         tokio::spawn(async move {
             let started = match node {
                 #[cfg(target_os = "linux")]
-                Some(n) => capture::start_gamescope_capture(framerate, n.kind, Some(n.name)).await,
+                Some(n) => capture::start_gamescope_capture(framerate, n.kind, Some(capture::gamescope::Wanted::of(&n))).await,
                 _ => capture::start_capture(framerate).await,
             };
             let result = started.map(ShareHandle::Video).map_err(|e| start_error_string(&e));
@@ -3880,10 +3912,11 @@ impl AppState {
             match &mut recovery.phase {
                 RecoveryPhase::Waiting { until } if now >= *until => {
                     recovery.attempt += 1;
-                    let (framerate, token) = (recovery.framerate, recovery.restore_token.clone());
+                    let (framerate, token, floor) = (recovery.framerate, recovery.restore_token.clone(), recovery.serial_floor.clone());
                     tracing::info!("capture {capture_id:?}: restart attempt {} (portal restore token: {})", recovery.attempt, token.is_some());
                     let (tx, rx) = oneshot::channel();
                     tokio::spawn(async move {
+                        let token = with_serial_floor(token, floor).await;
                         let result = capture::start_capture_restoring(framerate, token).await.map_err(|e| start_error_string(&e));
                         let _ = tx.send(result);
                     });
@@ -3948,6 +3981,7 @@ impl AppState {
                     phase: RecoveryPhase::Waiting { until: now },
                     deferred: Vec::new(),
                     framerate,
+                    serial_floor: serial_floor_of(restore_token.as_deref()),
                     restore_token,
                     start_pos: attempt,
                 },
@@ -3964,6 +3998,7 @@ impl AppState {
                 phase: RecoveryPhase::Waiting { until: now + delay },
                 deferred: Vec::new(),
                 framerate,
+                serial_floor: serial_floor_of(restore_token.as_deref()),
                 restore_token,
                 start_pos: attempt,
             },
@@ -6902,6 +6937,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );
@@ -6949,6 +6985,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );
@@ -6979,6 +7016,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );
@@ -7116,6 +7154,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );
@@ -7142,6 +7181,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );
@@ -7167,6 +7207,7 @@ mod ui_ops_tests {
                 deferred: Vec::new(),
                 framerate: 30,
                 restore_token: None,
+                serial_floor: None,
                 start_pos: 0,
             },
         );

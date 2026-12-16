@@ -7,6 +7,12 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## [0.1.2] – 2026-12-16
+
+### Fixed
+- **Two game sessions at once**: when several sessions of the same game run, sharing the one
+  you pick now really shows that one, not the one that started first.
+
 ## [0.1.1] – 2026-12-15
 
 ### Added
