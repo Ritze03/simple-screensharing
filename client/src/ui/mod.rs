@@ -451,6 +451,11 @@ pub enum UiAction {
     SetOfferWindowSharing(bool),
     /// Settings > Interface > Updates (Windows, row 252): look for a newer build at start.
     SetCheckForUpdates(bool),
+    /// Settings > Interface > Updates > "Check for updates": a check now, same as at start (not while one runs).
+    CheckForUpdates,
+    /// Settings > Interface > Updates > "Update": [`UiAction::StartUpdate`], but with a call or a share running first
+    /// the [`Modal::UpdateAvailable`] warning (it replaces Settings, no stacking).
+    UpdateFromSettings,
     /// The update prompt's "Update": run the installer script in its own console, then quit the app.
     StartUpdate,
     /// Stream settings > "Offer motion data" for a share (Linux; row 242): live or staged, remembered for the next share.
@@ -1396,8 +1401,8 @@ impl App {
         // One update check per start, in the background (Windows installs only; row 252). `with_state` (tests) never starts it.
         if app.shell.check_for_updates {
             let ctx = cc.egui_ctx.clone();
-            if let Some(rx) = simple_screensharing_client::winupdate::start_check(move || ctx.request_repaint()) {
-                app.shell.update = simple_screensharing_client::winupdate::Phase::Checking(rx);
+            if let Some(rx) = simple_screensharing_client::winupdate::start_check(false, move || ctx.request_repaint()) {
+                app.shell.update = simple_screensharing_client::winupdate::Phase::Checking { rx, manual: false };
             }
         }
         app
@@ -1638,18 +1643,27 @@ impl App {
     /// with another modal open. Shown once per run: Later (or Update) ends it until the next start.
     fn poll_update(&mut self, ctx: &egui::Context) {
         use simple_screensharing_client::winupdate::{Busy, Phase, Verdict, may_show};
-        if let Phase::Checking(rx) = &self.shell.update {
-            match rx.try_recv() {
-                Ok(Verdict::Available) => self.shell.update = Phase::Waiting,
-                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.shell.update = Phase::Done,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        if let Phase::Checking { rx, manual } = &self.shell.update {
+            let manual = *manual;
+            let answer = match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Verdict::Unknown),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(v) = answer {
+                self.shell.update = match v {
+                    // The user's own check shows its answer in the card and never raises the start-up prompt.
+                    Verdict::Available if !manual => Phase::Waiting,
+                    Verdict::Unknown if !manual => Phase::Idle, // the start-up check fails silently
+                    v => Phase::Done(v),
+                };
             }
         }
         if !matches!(self.shell.update, Phase::Waiting) {
             return;
         }
         if !self.shell.check_for_updates {
-            self.shell.update = Phase::Done; // switched off while the check ran
+            self.shell.update = Phase::Done(Verdict::Available); // switched off while the check ran
             return;
         }
         let busy = Busy {
@@ -1659,11 +1673,15 @@ impl App {
             typing: ctx.wants_keyboard_input(),
         };
         if may_show(busy) {
-            self.shell.update = Phase::Done;
+            self.shell.update = Phase::Done(Verdict::Available);
             self.nav.modal = Some(Modal::UpdateAvailable);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
+    }
+
+    pub(crate) fn in_call_or_sharing(&self) -> bool {
+        call_or_share_active(&self.state)
     }
 
     fn on_joined(&mut self, handle: RoomHandle) {
@@ -1984,6 +2002,11 @@ impl eframe::App for App {
         simple_screensharing_client::ctl::cleanup();
         self.state.shutdown_blocking(std::time::Duration::from_millis(1500));
     }
+}
+
+/// A room's call is on, or something is shared: what an app update would end.
+pub(crate) fn call_or_share_active(state: &AppState) -> bool {
+    state.rooms.keys().chain(state.reconnects.keys()).any(|h| state.in_call(*h)) || !state.captures.is_empty()
 }
 
 /// The shell regions laid out in the latest pass, by name ("brand",

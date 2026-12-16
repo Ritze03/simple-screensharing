@@ -508,6 +508,25 @@ impl App {
                     tracing::warn!("failed to save the update-check preference: {e:#}");
                 }
             }
+            UiAction::CheckForUpdates => {
+                use simple_screensharing_client::winupdate::{Phase, Verdict, start_check};
+                if !matches!(self.shell.update, Phase::Checking { .. }) {
+                    let c = ctx.clone();
+                    self.shell.update = match start_check(true, move || c.request_repaint()) {
+                        Some(rx) => Phase::Checking { rx, manual: true },
+                        None => Phase::Done(Verdict::Unknown),
+                    };
+                }
+            }
+            UiAction::UpdateFromSettings => {
+                // Handled from the card: the start-up prompt (if still waiting) must not come again afterwards.
+                self.shell.update = simple_screensharing_client::winupdate::Phase::Done(simple_screensharing_client::winupdate::Verdict::Available);
+                if self.in_call_or_sharing() {
+                    self.nav.modal = Some(Modal::UpdateAvailable);
+                } else {
+                    self.apply(ctx, UiAction::StartUpdate);
+                }
+            }
             UiAction::StartUpdate => {
                 self.nav.modal = None;
                 match simple_screensharing_client::winupdate::launch_update() {

@@ -4,7 +4,7 @@
 //! **Windows only, in what runs.** The Linux build is distributed through ritz-get, the AppImage and Flatpak, so it
 //! never checks anything. The pure logic here (what the script's exit code means, the argument lists, when the prompt may
 //! show) compiles everywhere so Linux unit tests cover it; only [`start_check`]'s process spawning and
-//! [`launch_update`]'s are `#[cfg(windows)]`. Off Windows the only way in is `SSS_UI_FAKE_UPDATE=1` (the debug
+//! [`launch_update`]'s are `#[cfg(windows)]`. Off Windows the only way in is `SSS_UI_FAKE_UPDATE` (`1`, `none`, `fail`, `notinstalled`; the debug
 //! override in the style of `SSS_UI_FAKE_WINDOW_SOURCES`): a fake "update available", and "Update" only logs.
 //!
 //! **Why the installed script decides.** `win-install.ps1 -CheckOnly` holds the one copy of the up-to-date rule (branch,
@@ -23,6 +23,8 @@ const INFO: &str = "install.json";
 
 /// How long the fake check takes before it answers "available".
 const FAKE_DELAY_SECS: u64 = 8;
+/// ... and for a check the Settings button started.
+const FAKE_MANUAL_DELAY_SECS: u64 = 2;
 
 /// What a check found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +44,31 @@ pub fn verdict_from_exit(code: Option<i32>) -> Verdict {
     }
 }
 
-/// Whether the debug override is on (`SSS_UI_FAKE_UPDATE=1`).
+/// The debug override's value (`SSS_UI_FAKE_UPDATE`): `1` = an update is available, `none` = up to date, `fail` = the check
+/// fails, `notinstalled` = not an install made by the script. Anything else (or unset) is off.
+fn fake_mode() -> Option<String> {
+    std::env::var("SSS_UI_FAKE_UPDATE").ok().filter(|v| matches!(v.as_str(), "1" | "none" | "fail" | "notinstalled"))
+}
+
+/// Whether the debug override is on.
 pub fn fake() -> bool {
-    std::env::var("SSS_UI_FAKE_UPDATE").is_ok_and(|v| v == "1")
+    fake_mode().is_some()
+}
+
+/// Whether this app can check at all: it was installed by the script (see [`installed_script`]); with the override,
+/// everything but `notinstalled`. A zip or developer build gets the Settings note instead of the button.
+pub fn installed() -> bool {
+    if let Some(m) = fake_mode() {
+        return m != "notinstalled";
+    }
+    #[cfg(windows)]
+    {
+        std::env::current_exe().ok().and_then(|e| e.parent().and_then(installed_script)).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Whether this build has update checking at all: Windows, or the debug override.
@@ -104,23 +128,34 @@ pub enum Phase {
     /// Nothing started (or checking is off / not installed).
     #[default]
     Idle,
-    /// The background check runs.
-    Checking(std::sync::mpsc::Receiver<Verdict>),
-    /// An update exists; the prompt waits for a quiet moment.
+    /// The background check runs. `manual`: the user asked for it (Settings > Updates), so its answer is shown in the
+    /// card, never as the start-up prompt, and a failure is not silent.
+    Checking { rx: std::sync::mpsc::Receiver<Verdict>, manual: bool },
+    /// The start-up check found an update; the prompt waits for a quiet moment.
     Waiting,
-    /// The prompt was shown (Later, or Update): not again before the next start.
-    Done,
+    /// The last answer (shown in the Settings card); also what remains after the prompt was shown (Later / Update):
+    /// the prompt does not come again before the next start. A failed start-up check stays `Idle`.
+    Done(Verdict),
 }
 
-/// Starts the background check once. `None`: not applicable here (Linux without the override, not installed by the
-/// script). Never blocks; `repaint` wakes the UI when the answer is in.
-pub fn start_check(repaint: impl Fn() + Send + 'static) -> Option<std::sync::mpsc::Receiver<Verdict>> {
+/// Starts a background check (at start, or the Settings button). `None`: not applicable here (Linux without the
+/// override, not installed by the script). Never blocks; `repaint` wakes the UI when the answer is in.
+pub fn start_check(manual: bool, repaint: impl Fn() + Send + 'static) -> Option<std::sync::mpsc::Receiver<Verdict>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    if fake() {
+    if let Some(mode) = fake_mode() {
+        if mode == "notinstalled" {
+            return None;
+        }
+        let verdict = match mode.as_str() {
+            "none" => Verdict::UpToDate,
+            "fail" => Verdict::Unknown,
+            _ => Verdict::Available,
+        };
         // Late, like a real check (two network calls), so the rig can get into a call before the answer arrives.
+        let secs = if manual { FAKE_MANUAL_DELAY_SECS } else { FAKE_DELAY_SECS };
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(FAKE_DELAY_SECS));
-            let _ = tx.send(Verdict::Available);
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let _ = tx.send(verdict);
             repaint();
         });
         return Some(rx);

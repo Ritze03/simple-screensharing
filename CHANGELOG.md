@@ -16,7 +16,7 @@ All notable user-facing changes, newest first. Categories:
   from the README. It builds the app on your own PC and adds Start Menu and Desktop shortcuts.
 - **Update prompt on Windows**: an app installed this way now checks for a newer version when
   it starts and offers to update, but never during a call or a share. It can be turned off in
-  Settings.
+  Settings, where a "Check for updates" button also looks for one on demand.
 
 ### Fixed
 - **Windows shortcuts**: they are now called "Simple Screensharing" and have the app's icon.

@@ -454,8 +454,21 @@ unit tests cover it; the process spawning is `#[cfg(windows)]`.
   script, every later one the previous build's).
 - **Setting**: Settings > Interface > Updates > "Check for updates at start" (`AppSettings::check_for_updates`,
   default on, `UiAction::SetCheckForUpdates`), shown only on Windows. Applies from the next start.
-- **Debug override**: `SSS_UI_FAKE_UPDATE=1` (like `SSS_UI_FAKE_WINDOW_SOURCES`) makes any platform "find" an update 8 s
-  after start (late, so a rig can get into a call first), shows the setting, and Update only logs
+- **"Check for updates" button** (row 254, same card): runs `winupdate::start_check(manual = true)`, the same background
+  check, any number of times, also with the start-up check switched off and after Later. While a check runs (a
+  start-up one counts) it is disabled and says "Checking..."; there is never a second one. The answer is one line in
+  the card: "You're up to date", "Could not check for updates. Are you online?" (a manual check must not fail
+  silently, unlike the start-up one) or "Update available" plus an **Update** button. `Phase` carries it:
+  `Checking { manual }`, `Done(Verdict)` (the last answer, also what is left after the prompt), `Waiting` (start-up
+  found one, prompt pending; the card shows it too). A manual answer never raises the start-up prompt, and
+  clicking the card's Update (`UpdateFromSettings`) marks a pending prompt as handled. With a call or a share running
+  that Update opens the same `UpdateAvailable` modal (replacing Settings: no stacking) with the extra line "This ends
+  your call and your shares."; otherwise it starts the update at once. Not installed by the script (zip or developer
+  build, `winupdate::installed()`): no button, one line "Updates work only for installs made with the Windows
+  installer."
+- **Debug override**: `SSS_UI_FAKE_UPDATE` (like `SSS_UI_FAKE_WINDOW_SOURCES`): `1` = an update is found 8 s after start
+  (late, so a rig can get into a call first), `none` = up to date, `fail` = the check fails, `notinstalled` = not an
+  install by the script; a manual check answers after 2 s. It also shows the card on Linux, and Update only logs
   (`update requested (SSS_UI_FAKE_UPDATE): nothing started`) and keeps the app open. Not for users.
 - **Tested** (2026-12-16): unit tests (`winupdate::`, settings round trip), the Windows cross-build, `win-install.ps1
   -CheckOnly` under PowerShell 7 against a fake GitHub (docs-only compare: exit 0, `checked` moved; client file

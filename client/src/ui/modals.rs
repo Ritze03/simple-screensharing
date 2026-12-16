@@ -710,24 +710,7 @@ fn settings(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
                 });
             }
             if st.settings_tab == SettingsTab::Interface && simple_screensharing_client::winupdate::available() {
-                widgets::card(ui, &tr("ui.settings.updates_card", "Updates"), None, |ui| {
-                    let mut check = cx.shell.check_for_updates;
-                    let label = tr("ui.settings.updates_check", "Check for updates at start");
-                    let r = widgets::ctrl_row(
-                        ui,
-                        &tr("ui.settings.updates", "Updates"),
-                        Some(&tr(
-                            "ui.settings.updates_tip",
-                            "On: when the app starts it quietly looks for a newer version and asks before updating. Only for installs made with the Windows installer. Applies to the next start.",
-                        )),
-                        |ui| widgets::checkbox(ui, &mut check, &label),
-                    );
-                    drive_dump::rect(|| "settings.updates".into(), r.rect);
-                    drive_dump::line(|| format!("updates {}", if check { "on" } else { "off" }));
-                    if r.changed() {
-                        cx.act(UiAction::SetCheckForUpdates(check));
-                    }
-                });
+                widgets::card(ui, &tr("ui.settings.updates_card", "Updates"), None, |ui| updates_card(ui, cx));
             }
             if st.settings_tab == SettingsTab::Playback {
                 widgets::card(ui, &tr("ui.settings.playback", "Playback"), None, |ui| {
@@ -1221,6 +1204,65 @@ fn choose_name(ctx: &egui::Context, cx: &mut Cx, st: &mut ModalsState) {
     }
 }
 
+/// Settings > Interface > Updates (Windows build, or the `SSS_UI_FAKE_UPDATE` override; rows 252, 254): the start-up
+/// switch, the "Check for updates" button and the last answer. Without an install made by the script: one line.
+fn updates_card(ui: &mut Ui, cx: &mut Cx) {
+    use simple_screensharing_client::winupdate::{Phase, Verdict};
+    if !simple_screensharing_client::winupdate::installed() {
+        paragraph(ui, &tr("ui.settings.updates_not_installed", "Updates work only for installs made with the Windows installer."));
+        drive_dump::line(|| "updates notinstalled".to_string());
+        return;
+    }
+    let mut check = cx.shell.check_for_updates;
+    let label = tr("ui.settings.updates_check", "Check for updates at start");
+    let r = widgets::ctrl_row(
+        ui,
+        &tr("ui.settings.updates", "Updates"),
+        Some(&tr(
+            "ui.settings.updates_tip",
+            "On: when the app starts it quietly looks for a newer version and asks before updating. Only for installs made with the Windows installer. Applies to the next start.",
+        )),
+        |ui| widgets::checkbox(ui, &mut check, &label),
+    );
+    drive_dump::rect(|| "settings.updates".into(), r.rect);
+    drive_dump::line(|| format!("updates {}", if check { "on" } else { "off" }));
+    if r.changed() {
+        cx.act(UiAction::SetCheckForUpdates(check));
+    }
+    let checking = matches!(cx.shell.update, Phase::Checking { .. });
+    let button = if checking { tr("ui.settings.updates_checking", "Checking...") } else { tr("ui.settings.updates_now", "Check for updates") };
+    let r = widgets::ctrl_row(ui, &tr("ui.settings.updates_now_label", "Now"), None, |ui| Btn::secondary(&button).enabled(!checking).show(ui));
+    drive_dump::rect(|| "settings.updates_check".into(), r.rect);
+    if r.clicked() {
+        cx.act(UiAction::CheckForUpdates);
+    }
+    let (text, available) = match &cx.shell.update {
+        Phase::Done(Verdict::UpToDate) => (Some(tr("ui.settings.updates_up_to_date", "You're up to date")), false),
+        Phase::Done(Verdict::Unknown) => (Some(tr("ui.settings.updates_failed", "Could not check for updates. Are you online?")), false),
+        Phase::Done(Verdict::Available) | Phase::Waiting => (Some(tr("ui.settings.updates_available", "Update available")), true),
+        _ => (None, false),
+    };
+    if let Some(text) = text {
+        drive_dump::line(|| format!("updates_result {text}"));
+        let r = widgets::ctrl_row(ui, &tr("ui.settings.updates_result_label", "Status"), None, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(text.to_string()).color(theme::TEXT_DIM));
+                if available {
+                    let u = Btn::primary(&tr("ui.modal.update_button", "Update")).show(ui);
+                    drive_dump::rect(|| "settings.updates_update".into(), u.rect);
+                    u.clicked()
+                } else {
+                    false
+                }
+            })
+            .inner
+        });
+        if r {
+            cx.act(UiAction::UpdateFromSettings);
+        }
+    }
+}
+
 /// "Update available" (Windows, row 252). There is no version number to show (builds follow commits), so the text says
 /// what happens instead. Update starts the installer and quits the app; Later, Escape and the x just close.
 fn update_available(ctx: &egui::Context, cx: &mut Cx) {
@@ -1228,6 +1270,7 @@ fn update_available(ctx: &egui::Context, cx: &mut Cx) {
     let spec = ModalSpec { id: "update_available", title: &title, sub: None, width: theme::MODAL_W, head_pill: None };
     let later = tr("ui.stream.later", "Later");
     let update = tr("ui.modal.update_button", "Update");
+    let busy = super::call_or_share_active(cx.state);
     let mut click = FooterClick::None;
     let a = widgets::modal_shell(
         ctx,
@@ -1240,6 +1283,9 @@ fn update_available(ctx: &egui::Context, cx: &mut Cx) {
                     "A new version is available. The app closes, rebuilds on this PC (usually a few minutes) and opens again.",
                 ),
             );
+            if busy {
+                paragraph(ui, &tr("ui.modal.update_busy", "This ends your call and your shares."));
+            }
         },
         |ui| click = widgets::modal_footer(ui, &[], None, &[Btn::secondary(&later), Btn::primary(&update)]),
     );

@@ -155,7 +155,7 @@ These were decided in the earlier UIs and are still the rules.
 - **Display name is one global setting** (Settings modal, Profile card), not asked per
   room. *Why:* the wire protocol sends the name once at connect, so a per-room value was
   only ever the same string typed again.
-- **"Update available" modal** (Windows build, row 252; `Modal::UpdateAvailable`, `modals::update_available`, `App::poll_update`): Later / Update. Rules and why: `features/windows.md` "In-app update prompt".
+- **"Update available" modal** (Windows build, row 252; `Modal::UpdateAvailable`, `modals::update_available`, `App::poll_update`): Later / Update. Rules and why: `features/windows.md` "In-app update prompt". Settings > Interface > Updates also has a "Check for updates" button with a result line (row 254, `modals::updates_card`); its Update opens this modal when a call or share is running.
 - **"Choose your name" modal** (`Modal::ChooseName`, `MODAL_W`, `modals::choose_name`): while
   the user never saved a name (`AppState::display_name_set == false`, i.e. empty
   `AppSettings::display_name`; the shown name is then the `whoami_fallback()` OS username),
