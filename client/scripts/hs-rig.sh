@@ -7,6 +7,7 @@
 #
 # Usage:
 #   hs-rig.sh up              build (release), bring everything up, print the join link
+#                             (HS_ONLY_SWAY=1: only the headless sway + virtual pointer, no build, for other programs' windows)
 #   hs-rig.sh status          what is running, outputs, windows, ports
 #   hs-rig.sh run -- CMD...   run CMD inside the rig's environment (grim, swaymsg, wtype, ...)
 #   hs-rig.sh down [--purge]  stop everything this rig started, remove the private runtime dir
@@ -35,7 +36,8 @@ case "$cmd" in
     PORT="${HS_PORT:-$(hs_free_port)}"   # launch-lib.sh pre-sets PORT=4433, so a separate variable
     RIG_OK=0
     trap 'if [[ $RIG_OK != 1 ]]; then echo "bring-up failed: tearing down (logs stay in $SCRATCH)" >&2; hs_kill_all; tmux kill-session -t "=${TMUX_SESSION:-none}" 2>/dev/null; rm -rf "$RT"; rm -f "$HS_STATE"; fi' EXIT
-    hs_build
+    CLIENT_BIN="${CLIENT_BIN:-}"; RELAY_BIN="${RELAY_BIN:-}"
+    [[ "${HS_ONLY_SWAY:-0}" == 1 ]] || hs_build      # HS_ONLY_SWAY=1: no build (a GUI that is not the client, e.g. the setup program)
     [[ -e "$RT" ]] && rm -rf "$RT"
     mkdir -p "$RT" && chmod 700 "$RT"
     cat >"$HS_STATE" <<EOF
@@ -48,6 +50,13 @@ EOF
     hs_write_portal_conf
     # Each step dies (-> trap -> teardown) on failure.
     hs_start_sway
+    if [[ "${HS_ONLY_SWAY:-0}" == 1 ]]; then
+      # Just the private headless sway (3 outputs) and the virtual pointer: for testing another program's window.
+      hs_start_vptr
+      RIG_OK=1
+      log "sway-only rig is up (HS_ONLY_SWAY=1). Outputs HEADLESS-1/2/3; run programs with: hs-rig.sh run -- CMD"
+      exit 0
+    fi
     hs_start_bus
     hs_start_pipewire
     hs_start_portal

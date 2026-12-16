@@ -1,0 +1,30 @@
+[package]
+name = "simple-screensharing-setup"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+description = "Windows setup program: a small window around win-install.ps1"
+
+# Deliberately NOT a dependency of the client crate or of GStreamer: a friend downloads this one exe. It reuses the client's
+# look by including `client/src/theme.rs` and the widget helpers with `#[path]` (see src/main.rs), not by depending on the crate.
+
+[[bin]]
+name = "simple-screensharing-setup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.33.3"
+serde_json = "1.0.145"
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "wgsl"] }
+
+# Renderer on Windows: Direct3D 12 (every Windows 10/11 has it, and its software rasteriser WARP, so the window also works on a
+# VM or an old PC without a good GPU driver; OpenGL would not: Windows' own opengl32 is version 1.1) and Vulkan when the GPU
+# driver brings it (same set as the client; wgpu takes the first adapter of the best kind). Both load their DLLs at run time.
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+libc = "0.2"

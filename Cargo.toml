@@ -1,6 +1,16 @@
 [workspace]
-members = ["client", "protocol", "server", "framegen"]
+members = ["client", "protocol", "server", "framegen", "setup"]
 resolver = "3"
 
 [workspace.package]
 version = "0.2.0"
+
+# The setup program (`setup/`) is what a friend downloads, so its release exe is built small:
+# `cargo build --profile setup --target x86_64-pc-windows-gnu -p simple-screensharing-setup` (see `setup/build-release.sh`).
+# Only that package is built with this profile; the client's release profile is unchanged.
+[profile.setup]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

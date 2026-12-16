@@ -41,7 +41,8 @@
                       events and fields, so a newer script does not break an older reader.
   Test seams: -ApiBase, -CodeloadBase, -InstallDir, -ToolsDir, -StartMenuDir, -DesktopDir, and the
   environment variable SSS_TEST_FAKE_BUILD=1 (skips toolchain and compiler, installs a stand-in exe),
-  SSS_TEST_FAIL_SWAP=1, SSS_TEST_START_AT_SWAP=1 (acts as if the app was opened during the build), SSS_TEST_FREE_GB.
+  SSS_TEST_FAIL_SWAP=1, SSS_TEST_START_AT_SWAP=1 (acts as if the app was opened during the build), SSS_TEST_FREE_GB,
+  SSS_TEST_SLOW=N (the fake build waits N seconds).
 #>
 param(
   [switch]$Remove,
@@ -561,6 +562,7 @@ function Invoke-SssInstall {
       if ($fake) {
         foreach ($id in @("tools", "video")) { Step $id "start"; Step $id "done" }
         Step "build" "start"
+        if ($env:SSS_TEST_SLOW) { Start-Sleep -Seconds ([int]$env:SSS_TEST_SLOW) }
         Set-Content -Path (Join-Path $stage $ExeName) -Value "#!/bin/sh`necho started >> `"`$(dirname `"`$0`")/started.log`""
         if (-not $isWin) { & chmod +x (Join-Path $stage $ExeName) }
       } else {
