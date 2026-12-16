@@ -82,8 +82,10 @@ function Invoke-SssInstall {
   $InstallDir = $InstallDir.TrimEnd("\", "/"); $ToolsDir = $ToolsDir.TrimEnd("\", "/")
   if (-not $StartMenuDir) { $StartMenuDir = [Environment]::GetFolderPath("Programs") }
   if (-not $DesktopDir) { $DesktopDir = [Environment]::GetFolderPath("DesktopDirectory") }
-  $startLnk = Join-Path $StartMenuDir "$AppName.lnk"
-  $deskLnk = Join-Path $DesktopDir "$AppName.lnk"
+  $startLnk = Join-Path $StartMenuDir "Simple Screensharing.lnk"
+  $deskLnk = Join-Path $DesktopDir "Simple Screensharing.lnk"
+  $oldStartLnk = Join-Path $StartMenuDir "$AppName.lnk"      # the names of the first version of this script
+  $oldDeskLnk = Join-Path $DesktopDir "$AppName.lnk"
   $newDir = "$InstallDir.new"; $oldDir = "$InstallDir.old"
   $exe = Join-Path $InstallDir $ExeName
   $infoFile = Join-Path $InstallDir "install.json"
@@ -111,8 +113,14 @@ function Invoke-SssInstall {
     New-Item -ItemType Directory -Force (Split-Path $lnk) | Out-Null
     if ($isWin) {
       $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-      $s.TargetPath = $target; $s.WorkingDirectory = $dir; $s.Description = "simple-screensharing"; $s.Save()
+      $s.TargetPath = $target; $s.WorkingDirectory = $dir; $s.IconLocation = "$target,0"; $s.Description = "Simple Screensharing"; $s.Save()
     } else { Set-Content -Path $lnk -Value $target }   # test stand-in off Windows
+  }
+  # Start Menu always; Desktop only on the first install (a deleted one stays deleted) or to rename one with the old name.
+  function Update-Shortcuts($first) {
+    New-Lnk $startLnk $exe $InstallDir
+    if ($first -or (Test-Path $oldDeskLnk)) { New-Lnk $deskLnk $exe $InstallDir }
+    foreach ($l in @($oldStartLnk, $oldDeskLnk)) { if (Test-Path $l) { Remove-Item -Force $l } }
   }
   function Get-Running {
     $list = @()
@@ -308,7 +316,7 @@ function Invoke-SssInstall {
     if ($Remove) {
       if (Get-Running) { throw "simple-screensharing is running. Close it and run this again. Nothing was removed." }
       foreach ($d in (@($InstallDir, $newDir, $oldDir, $ToolsDir) + $toolsCandidates)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
-      foreach ($l in @($startLnk, $deskLnk)) { if (Test-Path $l) { Remove-Item -Force $l } }
+      foreach ($l in @($startLnk, $deskLnk, $oldStartLnk, $oldDeskLnk)) { if (Test-Path $l) { Remove-Item -Force $l } }
       Say "simple-screensharing and its build tools were removed. Your settings (in %APPDATA%\$AppName) were left alone."
       return $true
     }
@@ -353,6 +361,7 @@ function Invoke-SssInstall {
     if (-not $needBuild) {
       $info.checked = $sha
       Set-Content -Path $infoFile -Value ($info | ConvertTo-Json) -Encoding ASCII
+      if (-not $CheckOnly) { Update-Shortcuts $false }      # renames shortcuts of an older install
       Say "simple-screensharing is up to date (branch $Branch, built from $(([string]$info.commit).Substring(0,7)))."
       if ($Restart) { Start-App "Starting simple-screensharing..." }
       return $true
@@ -435,9 +444,8 @@ function Invoke-SssInstall {
     }
     if (Test-Path $oldDir) { try { Remove-Item -Recurse -Force $oldDir } catch { Say "Note: could not delete the old copy at $oldDir; it is harmless." } }
 
-    # 7. Shortcuts: Start Menu always; Desktop only on the first install (a deleted one stays deleted).
-    New-Lnk $startLnk $exe $InstallDir
-    if ($fresh) { New-Lnk $deskLnk $exe $InstallDir }
+    # 7. Shortcuts.
+    Update-Shortcuts $fresh
 
     # 8. The Microsoft VC++ runtime the GStreamer DLLs need.
     if ($isWin -and -not $fake) {

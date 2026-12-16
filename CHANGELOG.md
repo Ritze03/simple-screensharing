@@ -19,6 +19,7 @@ All notable user-facing changes, newest first. Categories:
   Settings.
 
 ### Fixed
+- **Windows shortcuts**: they are now called "Simple Screensharing" and have the app's icon.
 - **Two game sessions at once**: when several sessions of the same game run, sharing the one
   you pick now really shows that one, not the one that started first.
 

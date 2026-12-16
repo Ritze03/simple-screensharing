@@ -98,7 +98,9 @@ falls back to it as designed. Lesson: every element `capture.rs`/`decode/` puts 
 `windows-elements.txt`; the headless `test_sender` run against the packaged folder (below) exercises the encode
 branch and is the check that would have shown it. Why: the user hit it on 2026-10-15 double-clicking the packaged exe.
 
-The window icon is set from `client/assets/icon.png` (see `ui/APP-SHELL.md`); the exe itself has no icon resource.
+The window icon is set from `client/assets/icon.png` (see `ui/APP-SHELL.md`); the exe carries `client/assets/icon.ico`
+(exported from the root `icon.svg`; `client/build.rs` `windows_icon`, through MinGW's `windres`, so only in `windows-gnu` builds), which Explorer,
+the shortcuts and the taskbar show.
 
 The user-facing way to get the app is `win-install.ps1`, which builds it on the user's PC (see "Installer" below); the zip from `package.ps1` is a developer/test artifact.
 
@@ -336,7 +338,8 @@ environment changes into the session (everything is set process-scoped and resto
    DLL, else it fails changing nothing.
 7. **Swap with rollback**: rename old to `.old`, `.new` into place, on any failure put `.old` back; delete `.old`.
    After a failed update with `-Restart` the old version is started again.
-8. **Shortcuts**: Start Menu always; Desktop (`GetFolderPath("DesktopDirectory")`, may be OneDrive-redirected) only on
+8. **Shortcuts** ("Simple Screensharing"; the first version of the script named them `simple-screensharing`, those are renamed, also by a run that finds
+   the app up to date): Start Menu always; Desktop (`GetFolderPath("DesktopDirectory")`, may be OneDrive-redirected) only on
    the first install, so a deleted one stays deleted. `-Remove` deletes both, the install folder, leftovers and the
    toolchain folder; `%APPDATA%\simple-screensharing` (config) and `%LOCALAPPDATA%\simple-screensharing` (log) are never touched.
 9. **VC++ runtime**: if `vcruntime140.dll`, `vcruntime140_1.dll` or `msvcp140.dll` is missing in System32 (the GStreamer
