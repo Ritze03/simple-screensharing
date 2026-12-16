@@ -60,3 +60,4 @@ appending. This file stays in context for the whole session.
 - **Frame generation** (rows 241/242) — a Linux viewer's switch that adds synthesised pictures between a stream's real frames, using the sharer's motion data; needs Vsync. `features/video/frame-generation.md`.
 - **Whole screen V2** — the HUD and crosshair protection of frame generation: still, contrasty pixels are found on the streamer and kept whole in generated pictures. `features/video/frame-generation.md`.
 - **Motion data / Motion stream** — the block motion of each pair of streamed frames a sharer offers; a relay stream of kind `Motion` beside the video, sent only to viewers that use it. `architecture/protocol-spec.md` §4.1.2, §6.8.
+- **Setup program** (row 255) — `simple-screensharing-setup.exe`, the one-file egui window that runs `win-install.ps1` (install, update, repair, uninstall, shortcuts); not the PowerShell one-liner itself. `features/windows-setup.md`.

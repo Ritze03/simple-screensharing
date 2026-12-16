@@ -30,6 +30,7 @@ cd client/scripts                         # SCRATCH defaults to <target>/hs-scra
 ./hs-drive.sh uclick 2 ctl.layout         # by dumped name: any control of client 2 (names below)
 ./hs-drive.sh udrag 2 bar.v0.0 60 0 1500 & # a real drag, held 1.5 s at the end; meanwhile:
 ./hs-drive.sh val 2 chrome                # read a dumped value
+HS_ONLY_SWAY=1 ./hs-rig.sh up             # only sway + virtual pointer (no build, no clients): for GUIs that need just a compositor, e.g. setup/scripts/
 ./hs-rig.sh down                          # stop everything, remove the private runtime dir
 ```
 

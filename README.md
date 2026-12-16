@@ -13,6 +13,7 @@ This is a monorepo.
 | [`client/`](client/README.md) | native desktop app (Rust, egui): capture, hardware encode/decode, GPU rendering |
 | [`server/`](server/) | relay: QUIC for native clients, WebTransport for browsers, ratatui admin TUI, self-signed rotating ECDSA cert whose hash rides in the join link |
 | [`protocol/`](protocol/) | shared wire-types crate used by client and relay |
+| [`setup/`](setup/) | Windows setup program (`simple-screensharing-setup.exe`, egui): a window around `win-install.ps1`; one self-contained exe, built with `setup/build-release.sh` |
 | [`docs/`](docs/) | browser client (watch and share), static site for GitHub Pages; `docs/js/core` protocol and media core, `docs/js/ui` UI, `docs/dev` local test harness |
 | [`superdoc/`](superdoc/architecture/overview.md) | design docs, protocol spec, feature notes |
 

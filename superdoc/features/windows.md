@@ -292,6 +292,10 @@ Strings: `ui.modal.source_pick_*` (en, de).
 
 ## Installer: `win-install.ps1` (row 251)
 
+The script also has a GUI front end, the setup program (`windows-setup.md`), and for it the switches `-Repair`,
+`-Shortcuts`, `-ShortcutsOnly`, `-Status`, `-CleanDownloads`, `-Progress json`, a kept finished build and half-swap
+recovery (row 255); they are described there.
+
 One script in the repo root, for install, update and removal. The user pastes one line in PowerShell and the
 script builds the app from source on their own PC:
 
@@ -494,6 +498,8 @@ unit tests cover it; the process spawning is `#[cfg(windows)]`.
 | File | Role |
 | --- | --- |
 | `client/src/winupdate.rs` | the in-app update check and launch (row 252) |
+| `setup/` | the setup program (row 255), `windows-setup.md` |
+| `client/packaging/windows/test-install/` | the fake-GitHub test suite of `win-install.ps1` (`run.sh`) |
 | `client/packaging/windows/build.ps1` | environment + `cargo build --release` |
 | `client/packaging/windows/package.ps1` | folder + zip with exe, DLL closure, curated plugins; self-check |
 | `client/packaging/windows/windows-plugins.txt`, `windows-elements.txt` | the curated plugin list and the elements the packaged set must resolve |

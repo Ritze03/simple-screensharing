@@ -3,7 +3,7 @@
 //! tests: `superdoc/features/windows-setup.md`.
 //!
 //! It does not depend on the client crate or GStreamer. The look comes from the client's own files, included by path:
-//! `theme.rs` (colours, fonts, sizes) and the widget helpers `paint`, `layout`, `controls`, `containers`.
+//! `theme.rs` (colours, fonts, sizes) and the widget helpers `paint`, `layout`, `controls`.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(dead_code)]
 

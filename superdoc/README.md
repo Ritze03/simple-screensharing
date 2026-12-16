@@ -64,6 +64,7 @@ A page that was split keeps its old name as a hub: the hub lists its pages, and 
 - [Relay transport](features/relay-transport.md): QUIC congestion control, datagram eviction, idle timeout.
 - [Presentation modes](features/presentation-modes.md): the render vsync mode setting.
 - [Windows client](features/windows.md): the Windows build and what differs from Linux.
+- [Windows setup program](features/windows-setup.md): `simple-screensharing-setup.exe`, the one-file GUI around `win-install.ps1`; script switches and event stream, build check, tests.
 
 ## ui/ - the native egui client's screens
 
