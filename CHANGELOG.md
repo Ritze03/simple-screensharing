@@ -7,6 +7,13 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## [0.1.2] – 2026-12-16
+
+### Added
+- **Windows install**: Windows users can now install and update the app with one PowerShell line from the
+  README. It builds the app on your own PC, adds Start Menu and Desktop shortcuts, and the same line
+  removes it again.
+
 ## [0.1.1] – 2026-12-15
 
 ### Added

@@ -100,9 +100,7 @@ branch and is the check that would have shown it. Why: the user hit it on 2026-1
 
 The window icon is set from `client/assets/icon.png` (see `ui/APP-SHELL.md`); the exe itself has no icon resource.
 
-What an installer would take (not done): wrap that folder with Inno Setup or WiX (Start Menu shortcut,
-per-user install under `%LOCALAPPDATA%\Programs`, uninstaller), and Authenticode-sign the exe and the
-installer, otherwise SmartScreen warns on first start. The zip is the "friends" distribution until then.
+The user-facing way to get the app is `win-install.ps1`, which builds it on the user's PC (see "Installer" below); the zip from `package.ps1` is a developer/test artifact.
 
 ## What is Windows-specific in the code
 
@@ -250,6 +248,119 @@ Windows nothing runs in a helper, and that is left open on purpose:
   and the cross-compile check below does not link. Shipping untested process plumbing on a platform where the crash it
   guards against has not been seen was judged worse than the open item. Revisit with a real Windows machine with a GPU,
   or when Windows hardware encode (`mfh264enc`, `amfh264enc`, ...) is added.
+
+## Installer: `win-install.ps1` (row 251)
+
+One script in the repo root, for install, update and removal. The user pastes one line in PowerShell and the
+script builds the app from source on their own PC:
+
+```powershell
+irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/master/win-install.ps1 | iex
+# another branch (the line for testing a branch):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/dev/win-install.ps1))) -Branch dev
+# uninstall (also deletes the build tools; settings stay):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/master/win-install.ps1))) -Remove
+```
+
+Why: **no release binaries are ever shipped**: the user chose building from source on the user's machine (like
+`install.sh` on Linux), so there is no release step, no signing and no binary to trust. Why one `.ps1` and no
+`.bat` wrapper: the `irm | iex` line is not blocked by the execution policy, which is all a `.bat` would solve.
+Must run on the stock Windows PowerShell 5.1 (ASCII only, TLS 1.2 switched on, no `??`, no `-AsHashtable`), needs no admin
+rights for the app, and with `iex` never calls `exit` (it would close the user's window) nor leaks preference or
+environment changes into the session (everything is set process-scoped and restored in `finally`).
+
+### What it does
+
+1. **Branch and commit.** Branch = `-Branch`, else `$env:SSS_BRANCH`, else the one recorded in `install.json`, else
+   `master`. `GET /repos/Ritze03/simple-screensharing/commits/<branch>` with `Accept: application/vnd.github.sha` gives
+   the commit; exactly that commit is downloaded as `https://codeload.github.com/<repo>/zip/<sha>` (no git needed).
+   **A 404 for the branch** (deleted) prints a note and falls back to `master`; if `master` fails too, the run fails
+   changing nothing. The in-app check (row 252) must do the same.
+2. **Up to date?** `install.json` in the install folder holds `{"branch","commit","checked","built","format":1}`.
+   `commit` = the commit that was built, `checked` = the newest commit known to need no rebuild. Rule: with the same
+   branch, up to date means `checked == newest`, or `GET /compare/<checked>...<newest>` lists **no changed file** under
+   `client/`, `protocol/`, `framegen/`, `third_party/` and not `Cargo.toml` / `Cargo.lock`. A docs-only commit therefore
+   only moves `checked` (rewritten in place), no rebuild. A compare that fails, or lists 300 or more files (the API
+   cap), counts as changed. A different `-Branch` than recorded always rebuilds. `-CheckOnly` prints the verdict and
+   exits 0 (up to date) or 10 (update available); the app can use that or reimplement the same rule over the same two API calls.
+3. **Refuses when the app runs** from the install folder (asks the user to close it, never kills it), before the
+   build and again right before the swap.
+4. **Toolchain**, in `%LOCALAPPDATA%\simple-screensharing-build\` (`ToolsDir`), private, reused: the user's PATH and any
+   Rust of theirs are untouched (`RUSTUP_HOME`, `CARGO_HOME` and `PATH` are set only for the child processes).
+   `downloads\` cached installers, `mingw64\` (winlibs GCC 16.2.0, UCRT), `rustup\` + `cargo\` (Rust 1.96.1, windows-gnu,
+   minimal profile), `gstreamer\bundle` (what ships) and `gstreamer\lib` (link stubs), `src\` (fixed path), `target\`
+   (kept, so updates are incremental: dependencies are not rebuilt; the workspace crates are), `tools.ok`.
+5. **Build**: `cargo build --locked --release -p simple-screensharing-client`, no `--target` (the gnu toolchain's host is the target).
+6. **Package** into `<install>.new`: exe (stripped), the DLL closure, `gst-plugins\`, the scanner, `win-install.ps1`
+   (the app's update button runs it from there; it is copied to a temp folder first, and the script also moves its own
+   location out of the folder it swaps), `install.json`. Every DLL the exe imports must be in the package or a Windows
+   DLL, else it fails changing nothing.
+7. **Swap with rollback**: rename old to `.old`, `.new` into place, on any failure put `.old` back; delete `.old`.
+   After a failed update with `-Restart` the old version is started again.
+8. **Shortcuts**: Start Menu always; Desktop (`GetFolderPath("DesktopDirectory")`, may be OneDrive-redirected) only on
+   the first install, so a deleted one stays deleted. `-Remove` deletes both, the install folder, leftovers and the
+   toolchain folder; `%APPDATA%\simple-screensharing` (config) and `%LOCALAPPDATA%\simple-screensharing` (log) are never touched.
+9. **VC++ runtime**: if `vcruntime140.dll`, `vcruntime140_1.dll` or `msvcp140.dll` is missing in System32 (the GStreamer
+   DLLs need it, the package does not contain it), installs `Microsoft.VCRedist.2015+.x64` with winget (this one step may
+   show an admin prompt, the script says so) and otherwise prints `https://aka.ms/vs/17/release/vc_redist.x64.exe`.
+
+### Parameters for the app (row 252)
+
+`-WaitForPid N [-WaitTimeoutSec 60]` waits for process N to exit, then fails cleanly (nothing changed) on timeout.
+`-Restart` starts the app afterwards (the previous version after a failed update). `-NoPause`: in `-WaitForPid` mode an
+error ends with "Press Enter to close this window", so the message cannot vanish with a closing window; `-NoPause`
+turns that off. Exit codes when run as a file: 0 ok, 1 failure, 10 update available (`-CheckOnly`). Test seams (not for users):
+`-ApiBase`, `-CodeloadBase`, `-InstallDir`, `-ToolsDir`, `-StartMenuDir`, `-DesktopDir`, env `SSS_TEST_FAKE_BUILD=1`
+(skips toolchain and compiler, installs a stand-in exe) and `SSS_TEST_FAIL_SWAP=1` (fails the swap after the first rename).
+
+### Why this toolchain (evaluated 2026-12-16)
+
+The hard requirement: the `d3d11` plugin must support `capture-api=wgc` with `window-handle` (the window picker, row 250).
+
+| | A: rustup gnu + portable MinGW-w64 + official MSVC GStreamer runtime (chosen) | B: MSYS2 packages |
+| --- | --- | --- |
+| WGC | official `gstd3d11.dll` contains "Windows Graphics Capture" and `capture-api` (checked) | MSYS2 1.28.8 `libgstd3d11.dll` has `capture-api` and `window-handle` but no "Windows Graphics Capture" string: **no WGC**, so B is out |
+| Download | rustup-init 14 MB + Rust 1.96.1 about 145 MB, winlibs 7z 107 MB (+ 7zr 0.6 MB), GStreamer MSI 88 MB: about 350 MB | n/a |
+| Disk | rustup 818 MB, cargo home about 480 MB, MinGW 953 MB, GStreamer reduced about 100 MB (+ MSI 88 MB cached), target 1.3 GB: about 4.5 GB; peak +412 MB while the MSI is unpacked | n/a |
+| Admin | none (`msiexec /a` is an administrative image, not an install) | needs pacman bootstrap |
+
+Pinned (all SHA-256-checked): rustup-init 1.28.2, Rust 1.96.1 (rustc 1.99 crashes on this target with an ICE in
+rustybuzz's layout; 1.96.1 is what was proven), winlibs GCC 16.2.0 `mingw-w64ucrt` r3 without LLVM (same GCC and UCRT flavour as the
+Linux cross build that was proven; the exe imports `api-ms-win-crt-*`, like the GStreamer DLLs), 7zr 26.06 (unpacks the `.7z`; PowerShell 5.1 cannot), GStreamer 1.26.9 MSVC runtime MSI.
+Only rustup, winlibs, 7-Zip and gstreamer.freedesktop.org are used. Downloads resume (HTTP range) and retry 8 times,
+because the GStreamer host is flaky (see Package above); a 4xx other than 408/429 is not retried.
+
+**No devel package, no pkg-config.** The runtime MSI is unpacked (`msiexec /a ... ADDLOCAL=ALL TARGETDIR=...`; without
+`ADDLOCAL=ALL` the x264 and libav plugins are missing) and cut down: the closure of `windows-plugins.txt`, the scanner and the
+linked libraries is computed with MinGW's `objdump -p` (no `dumpbin`; the same DLLs as `package.ps1`'s closure, plus the unused `gstallocators`), the rest is deleted. For linking, GNU `ld`
+links straight against a DLL, so the nine libraries get copies named `libNAME.dll` (from `NAME-0.dll`) in `gstreamer\lib`, and the
+gstreamer-rs build scripts are told what to link with `SYSTEM_DEPS_<LIB>_NO_PKG_CONFIG=1`, `_LIB=<name>`,
+`_SEARCH_NATIVE=<dir>` (the `system-deps` crate's overrides) instead of `pkg-config`. Note the link names are
+`gstbase-1.0`, `gstapp-1.0`, `gstvideo-1.0`, `gstallocators-1.0`, not `gstreamer-base-1.0`.
+The GStreamer stage is redone when `windows-plugins.txt` or the MSI pin changes (stamp file).
+
+### Packaging from Linux (developer tool)
+
+`client/packaging/windows/package-from-linux.sh [SOURCE_ZIP]` cross-builds the client with `x86_64-pc-windows-gnu`
+and writes a test package `dist/simple-screensharing-windows.zip` without a Windows machine. It takes the GStreamer DLLs from an
+existing package zip (default that same path), links against them, strips with `x86_64-w64-mingw32-strip`, adds `win-install.ps1`,
+checks that every imported DLL is bundled or a known Windows one and every plugin of `windows-plugins.txt` is present, and zips with
+forward-slash paths to a temp name, then `mv`, so the result is itself a valid source for the next run. Scratch is `target/win-package`.
+Traps: the old zip has backslash paths (`unzip` exits 1, a warning) and an empty `share\` tree without permissions (chmod, delete);
+the toolchain is pinned to `1.96.1` (`RUST_TOOLCHAIN` overrides) because of the rustc 1.99 ICE. Not mentioned to users.
+
+### What was tested, and what was not (2026-12-16)
+
+On Linux: `package-from-linux.sh` ran for real (40 MB zip, exe `--help` prints under Wine); the same build with no `pkg-config`
+and the `SYSTEM_DEPS_*` overrides linked fine; under Wine, the **real downloaded** rustup-init (hash checked), Rust 1.96.1 and winlibs
+built the real client in about 5 minutes (4 jobs) and that exe's `--help` runs; `msiexec /a ... ADDLOCAL=ALL` under Wine produced the layout
+the script searches (`...\bin\gstreamer-1.0-0.dll`, x264 and libav present); the closure code reproduces `package.ps1`'s DLL list (plus `gstallocators`); the whole
+script logic (branch resolution, compare rule, up to date, docs-only commit, update, deleted branch fallback, failed swap with
+relaunch, app running, wait-for-pid timeout and restart, `-CheckOnly`, remove) ran under PowerShell 7 on Linux against a fake GitHub with the fake build.
+**Not proven without real Windows PowerShell 5.1:** 5.1 syntax/behaviour (PowerShell 7 was used), `msiexec /a` without admin on real
+Windows, `Start-Process -NoNewWindow -Wait` exit codes, shortcut creation (`WScript.Shell`), `Get-Process .Path`, the real Start-Menu and
+OneDrive Desktop folders, winget, the toolchain stages of the script itself (they only ran as manual Wine equivalents), SmartScreen on the
+built exe (locally built, no download mark: expected no warning), and a first build on a real PC.
 
 ## Known limits
 

@@ -56,6 +56,7 @@ $pluginFiles = foreach ($p in $plugins) {
   $f
 }
 Copy-Item "$Gst\libexec\gstreamer-1.0\gst-plugin-scanner.exe" $Out
+Copy-Item (Join-Path $Repo "win-install.ps1") $Out   # the app's update button runs it from here
 
 # Dependency closure: every DLL that the exe, the plugins and the scanner import and that
 # lives in $Gst\bin (Windows system DLLs are not copied).
