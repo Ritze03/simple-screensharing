@@ -2,7 +2,7 @@
 
 **Website (watch/share in the browser): https://ritze03.github.io/simple-screensharing/**
 
-Screensharing for a group of friends: share a screen, your desktop's or one app's audio (alone or with the screen) and a webcam into a room
+Screensharing for a group of friends (Linux and Windows, plus a website that works in the browser): share a screen, your desktop's or one app's audio (alone or with the screen) and a webcam into a room
 and everyone with the room's link watches, in low latency and end to end encrypted. The
 relay forwards ciphertext and never holds the room key.
 
@@ -131,7 +131,25 @@ Linux only (normal install and AppImage; not the Flatpak, not Windows).
   install with `flatpak install --user ./simple-screensharing-client.flatpak`, run with
   `flatpak run io.github.ritze03.SimpleScreensharing`. Uses the Freedesktop 25.08 runtime's GStreamer;
   screen capture goes through the portal. See [`client/packaging/README.md`](client/packaging/README.md).
-- **Windows:** builds with MSVC + GStreamer 1.26.9 and is packaged by `client/packaging/windows/package.ps1`; Linux<->Windows sharing is verified headless. The GUI window and screen capture on a real desktop session are not verified yet. See [`superdoc/features/windows.md`](superdoc/features/windows.md).
+- **Windows:** open PowerShell (Start menu, type "PowerShell") and paste this one line. It installs the app, builds it
+  on your PC (the first time this downloads about 350 MB, needs about 5 GB of disk and takes several minutes) and puts
+  a shortcut on the Start Menu and the Desktop:
+
+  ```powershell
+  irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/master/win-install.ps1 | iex
+  ```
+
+  Run the same line again to update; it only rebuilds when the app itself changed. Remove the app and its build tools
+  (your settings stay) with:
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ritze03/simple-screensharing/master/win-install.ps1))) -Remove
+  ```
+
+  Close the app before installing, updating or removing. One step, installing Microsoft's Visual C++ runtime, may show a
+  Windows permission prompt, and only when that runtime is missing. Because you build the app yourself, Windows SmartScreen
+  does not warn about it. On Windows, audio sharing, webcam sharing and frame generation are not available (Linux only).
+  Details for developers: [`superdoc/features/windows.md`](superdoc/features/windows.md).
 - **Browser:** the client in `docs/` is meant to be served by GitHub Pages (not enabled yet).
   Locally: `node docs/dev/headless.mjs serve --port 8123`, see [`docs/dev/README.md`](docs/dev/README.md).
 
