@@ -595,7 +595,7 @@ async fn joining_a_bad_link_reports_inline_and_starts_nothing() {
 }
 
 /// The shell geometry the spec pins: sidebar 272, every band 56, the header over the whole central width, the
-/// centre taking the rest (no People panel and no action band since task I3), at the 800x600 minimum window
+/// centre taking the rest (no People panel and no action band since task I3), at the 800x600 design minimum
 /// (PR #4) and three common sizes; and with the sidebar hidden the header spans the window.
 #[tokio::test]
 async fn shell_regions_match_the_spec_sizes() {
@@ -1045,7 +1045,7 @@ async fn the_stage_layout_is_per_view_and_set_through_actions() {
     assert!(app.shell.stage.hide_own && app.shell.stage.always_names && app.shell.stage.show_stats);
 }
 
-/// The control bar, an open menu and stage fullscreen draw at the 800 px minimum window and bigger ones; stage
+/// The control bar, an open menu and stage fullscreen draw at the 800 px design minimum and bigger ones; stage
 /// fullscreen draws the stage alone (no sidebar, no header) over the whole window and ends with the stage.
 #[tokio::test]
 async fn the_stage_bar_menus_and_fullscreen_draw_at_every_window_size() {
@@ -1079,6 +1079,61 @@ async fn the_stage_bar_menus_and_fullscreen_draw_at_every_window_size() {
     app.nav.view = View::Welcome;
     frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
     assert!(app.nav.stage_fullscreen.is_none());
+}
+
+/// The window may be as narrow as 100 px (a tiling compositor's thin column). Nothing has to be usable there, but no
+/// view, menu or modal may panic (an inverted `clamp`, a negative size), with the sidebar shown or hidden.
+#[tokio::test]
+async fn every_view_menu_and_modal_draws_in_a_very_narrow_window() {
+    use super::modals::SettingsTab;
+    use super::stage::BarMenu;
+    let _home = isolated_home();
+    let a = unreachable_join_string(1);
+    let mut app = app_with_rooms(&[("Alpha", a.clone())]);
+    app.state.start_connect(a.clone(), false).unwrap();
+    let ctx = ctx();
+    let room = RoomHandle(1);
+    for w in [100.0, 180.0, 272.0, 320.0, 500.0] {
+        let size = egui::vec2(w, 600.0);
+        let anchor = Rect::from_min_size(egui::pos2(w / 2.0, 540.0), egui::vec2(68.0, 40.0));
+        for _sidebar in 0..2 {
+            for view in [View::Welcome, View::Watching, View::Room(a.clone())] {
+                app.nav.view = view;
+                frame(&mut app, &ctx, size);
+                frame(&mut app, &ctx, size);
+                for menu in [BarMenu::Share, BarMenu::Audio, BarMenu::Webcam, BarMenu::Layout, BarMenu::Room, BarMenu::Invite] {
+                    app.apply(&ctx, UiAction::OpenPopover(Popover { kind: PopoverKind::Bar(menu), anchor }));
+                    frame(&mut app, &ctx, size);
+                    frame(&mut app, &ctx, size);
+                    app.apply(&ctx, UiAction::ClosePopover);
+                }
+                for modal in [
+                    Modal::CreateJoin,
+                    Modal::ChooseName,
+                    Modal::AudioSettings { room },
+                    Modal::WebcamSettings { room },
+                    Modal::LeaveConfirm { room },
+                    Modal::SharePick { room, auto: false, nodes: Vec::new() },
+                    Modal::ForgetConfirm { room: a.clone() },
+                    Modal::Rename { room: a.clone() },
+                ] {
+                    app.apply(&ctx, UiAction::OpenModal(modal));
+                    frame(&mut app, &ctx, size);
+                    frame(&mut app, &ctx, size);
+                    app.apply(&ctx, UiAction::CloseModal);
+                }
+                for tab in [SettingsTab::Profile, SettingsTab::Interface, SettingsTab::Playback, SettingsTab::Diagnostics] {
+                    app.apply(&ctx, UiAction::OpenModal(Modal::Settings));
+                    frame(&mut app, &ctx, size);
+                    app.modals.settings_tab = tab;
+                    frame(&mut app, &ctx, size);
+                    frame(&mut app, &ctx, size);
+                    app.apply(&ctx, UiAction::CloseModal);
+                }
+            }
+            app.apply(&ctx, UiAction::ToggleSidebar);
+        }
+    }
 }
 
 /// Task I7: the audio settings menu draws; the exclusion list is saved, hides matching sources from every list, and

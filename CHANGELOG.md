@@ -47,6 +47,7 @@ All notable user-facing changes, newest first. Categories:
 - **Remembered choice**: turn frame generation on or off once, and streams you watch later start
   the same way.
 - **Slow screens**: the menu now says so when your screen is too slow for frame generation.
+- **Narrow windows**: the app window can now be made much narrower than before.
 
 ### Fixed
 - **Still pictures turning black**: a shared picture that stands still no longer turns black for
