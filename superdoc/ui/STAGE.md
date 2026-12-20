@@ -14,7 +14,12 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
   than the cell and the painter's clip crops it), **Floating** one window per stream. The grid shape depends only on the
   tile count `n` and the orientation (`geom::grid_counts`): `k = ceil(sqrt(n))`; landscape (`w >= h`) has `k` columns,
   portrait `ceil(n / k)` columns; rows fill in order from the top, only the last may be short (its cells stretch).
-  So 4 is always 2x2 (a "window"), 3 is 2+1, 5 is 3+2 / 2+2+1, 6 is 3+3 / 2+2+2, 9 is 3x3. Webcams folded into a
+  So 4 is always 2x2 (a "window"), 3 is 2+1, 5 is 3+2 / 2+2+1, 6 is 3+3 / 2+2+2, 9 is 3x3. **Past 4 tiles** a
+  landscape arena also takes the portrait shape (one more row) when that gives larger 16:9 pictures, i.e. when it is
+  narrower than 16:9 (an app on half a monitor: 5 is 2+2+1, 6 is 2+2+2; a tie keeps fewer rows). Only the two even shapes
+  compete, so no "T". *Why (user request 2026-12-20):* "when more than 4 cameras/screenshares are on the screen and the
+  app is on half a monitor or less the space would be used more evenly with a third row instead of the fixed two rows";
+  3+2 in a ~950x900 arena letterboxed every picture to a third of the width. 4 and fewer are unchanged. Webcams folded into a
   screen tile are not tiles. The browser uses the same rule. *Why not maximise picture area (the rule until 2026-11-12):*
   on a tall half-monitor window it put 4 streams in a lopsided "T" (2 / 1 / 1); the user: "It should prefer an even
   split, instead of maximizing the filled area. So 4 shared should always look like a 'window'. Both in split and crop

@@ -7,6 +7,14 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## [Unreleased]
+
+### Fixed
+
+- Split / Crop with more than 4 streams in a narrow window (half a monitor): the grid now adds a third row
+  (5 streams: 2+2+1, 6: 2+2+2) when that gives bigger pictures, instead of always two rows of small letterboxed tiles.
+  4 streams are still a 2x2 window.
+
 ## [0.2.0] – 2026-12-16
 
 ### Added

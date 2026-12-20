@@ -1982,7 +1982,7 @@ const centerOf = (p, bar) => {
   return G.barCenter(bar, b.rect);
 };
 
-test("stage geometry: gridCounts depends only on the count and the orientation", () => {
+test("stage geometry: gridCounts depends only on the count and the arena shape", () => {
   const L = (n) => G.gridCounts(n, 1600, 900);
   const Pt = (n) => G.gridCounts(n, 600, 1000);
   eq(L(1), [1]); eq(Pt(1), [1]);
@@ -1994,6 +1994,17 @@ test("stage geometry: gridCounts depends only on the count and the orientation",
   eq(L(9), [3, 3, 3]);
   eq(G.gridCounts(4, 800, 800), [2, 2], "a square arena is landscape");
   eq(G.gridCounts(0, 800, 300), []);
+  // Past 4, a landscape arena narrower than 16:9 (half a monitor) takes the extra row when its pictures are larger.
+  const half = (n) => G.gridCounts(n, 940, 900);
+  eq(half(5), [2, 2, 1]); eq(half(6), [2, 2, 2]); eq(half(9), [3, 3, 3]);
+  eq(G.gridCounts(6, 1400, 900), [2, 2, 2]);
+  eq(G.gridCounts(6, 1700, 900), [3, 3], "wider than 16:9 keeps two rows");
+  eq(G.gridCounts(6, 1600, 900), [3, 3], "exactly 16:9 is a tie: fewer rows");
+  eq(G.gridCounts(10, 1200, 900), [3, 3, 3, 1]);
+  for (const [w, h] of [[940, 900], [1000, 300]]) {
+    eq(G.gridCounts(4, w, h), [2, 2], "four stays a window");
+    eq(G.gridCounts(2, w, h), [2]); eq(G.gridCounts(3, w, h), [2, 1]);
+  }
 });
 
 test("stage geometry: contain letterboxes and centres; cells tile the arena with gaps", () => {
