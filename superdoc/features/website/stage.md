@@ -42,7 +42,8 @@ A 400 ms poll re-lays-out an arena when a stream's picture changes shape, so a f
 **Grid shape** (Split and Crop; `stage-geom.js` `gridCounts(n, w, h)`, pure, tested in `dev/tests.js`; mirrors native `geom.rs`, row 188): the shape depends only on the
 stream count `n` and whether the arena is landscape (`w >= h`) or portrait. `k = ceil(sqrt(n))`; landscape `cols = k`, `rows = ceil(n / k)`; portrait `rows = k`,
 `cols = ceil(n / k)`. Rows fill in order, the last holds the remainder (its cells share the full width). 1 -> 1x1; 2 -> one row of 2 (portrait: 2 rows of 1); 3 -> 2+1;
-**4 -> always 2x2**; 5 -> 3+2 (portrait 2+2+1); 6 -> 3+3 (portrait 2+2+2); 9 -> 3x3. Resize bars, double-click-to-even and Reset sizes work on this grid as before
+**4 -> always 2x2**; 5 -> 3+2 (portrait 2+2+1); 6 -> 3+3 (portrait 2+2+2); 9 -> 3x3. Past 4 a landscape arena narrower than
+16:9 (half a monitor) takes the portrait shape too when its 16:9 pictures are larger (5 -> 2+2+1; user request 2026-12-20, same in native, see `ui/STAGE.md`). Resize bars, double-click-to-even and Reset sizes work on this grid as before
 (`vg.grid` is rebuilt whenever the counts change); webcam-in-picture folding happens before the count.
 Why: the old rule picked the per-row counts that maximised the filled picture area, which on a tall half-monitor window turned 4 streams into a 2/1/1 "T".
 The user wanted an even, predictable "window" (2 top, 2 bottom) over the last bit of filled area (user request 2026-11-12; parity with native, row 189).

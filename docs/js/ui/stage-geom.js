@@ -28,12 +28,17 @@ export function contain(cell, ar) {
   return { x: cell.x + (cell.w - w) / 2, y: cell.y + (cell.h - h) / 2, w, h };
 }
 
-/** Tiles per row for `n` tiles in a `w` x `h` arena. The shape depends only on `n` and the orientation: k = ceil(sqrt(n));
- *  landscape (w >= h) k columns, portrait k rows; rows fill in order, the last holds the remainder. So 4 is always 2x2. */
+/** Tiles per row for `n` tiles in a `w` x `h` arena. The shape depends only on `n` and the arena's shape: k = ceil(sqrt(n));
+ *  landscape (w >= h) k columns, portrait k rows; rows fill in order, the last holds the remainder. So 4 is always 2x2.
+ *  Past 4 tiles a landscape arena narrower than 16:9 (half a monitor) also takes the portrait shape (one more row) when that
+ *  gives larger 16:9 pictures: 5 is 2+2+1 instead of 3+2. Mirrors native `geom.rs` `grid_counts`. */
 export function gridCounts(n, w, h) {
   if (n <= 0) return [];
   const k = Math.ceil(Math.sqrt(n) - 1e-9);
-  const cols = w >= h ? k : Math.ceil(n / k);
+  const tall = Math.ceil(n / k);
+  // Width of a 16:9 picture with `c` columns (gaps ignored: the shape must not flip on a few pixels).
+  const picW = (c) => Math.min(w / c, (h / Math.ceil(n / c)) * 16 / 9);
+  const cols = w < h || (n > 4 && picW(tall) > picW(k) * 1.001) ? tall : k;
   const counts = [];
   for (let left = n; left > 0; left -= cols) counts.push(Math.min(cols, left));
   return counts;

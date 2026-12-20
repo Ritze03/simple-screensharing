@@ -31,20 +31,32 @@ pub fn contain(cell: Rect, ar: f32) -> Rect {
     Rect::from_center_size(cell.center(), vec2(w.max(0.0), h.max(0.0)))
 }
 
-/// Tiles per row for `n` tiles in `w` x `h`. The shape depends only on `n` and the orientation: with
+/// Tiles per row for `n` tiles in `w` x `h`. The shape depends only on `n` and the arena's shape: with
 /// `k = ceil(sqrt(n))`, a landscape arena (`w >= h`) has `k` columns, a portrait one has `ceil(n / k)`
 /// columns; rows fill in order, only the last may be short. 4 is always 2x2, 3 always 2+1.
+///
+/// Past 4 tiles a landscape arena narrower than the pictures' 16:9 (an app on half a monitor) also takes the
+/// portrait shape (`ceil(n / k)` columns, one more row) when that gives larger 16:9 pictures: 5 becomes 2+2+1
+/// instead of 3+2 with letterboxed tiles. Only those two even shapes compete, so there is never a lopsided "T".
 pub fn grid_counts(n: usize, w: f32, h: f32) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
     }
     let k = (n as f32).sqrt().ceil() as usize;
-    let cols = if w >= h { k } else { n.div_ceil(k) };
+    let tall = n.div_ceil(k);
+    let cols = if w < h || (n > 4 && pic_w(n, tall, w, h) > pic_w(n, k, w, h) * 1.001) { tall } else { k };
     let mut counts = vec![cols; n / cols];
     if n % cols > 0 {
         counts.push(n % cols);
     }
     counts
+}
+
+/// Width of a 16:9 picture in an even grid of `n` tiles in `cols` columns in `w` x `h` (gaps ignored: the
+/// shape must not flip on a few pixels).
+fn pic_w(n: usize, cols: usize, w: f32, h: f32) -> f32 {
+    let rows = n.div_ceil(cols) as f32;
+    (w / cols as f32).min(h / rows * 16.0 / 9.0)
 }
 
 /// The grid's rows and the share of the free height / width each row / column takes.
@@ -533,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_shape_depends_only_on_the_count_and_the_orientation() {
+    fn grid_shape_depends_only_on_the_count_and_the_arena_shape() {
         let (l, p) = ((1600.0, 900.0), (600.0, 1000.0));
         let c = |n, (w, h): (f32, f32)| grid_counts(n, w, h);
         assert_eq!(c(1, l), vec![1]);
@@ -554,6 +566,20 @@ mod tests {
         assert_eq!(c(9, p), vec![3, 3, 3]);
         assert_eq!(c(7, l), vec![3, 3, 1]);
         assert_eq!(c(2, (500.0, 500.0)), vec![2], "square counts as landscape");
+        // Past 4, a landscape arena narrower than 16:9 (half a monitor) takes the extra row when its pictures are larger.
+        let half = (940.0, 900.0);
+        assert_eq!(c(5, half), vec![2, 2, 1]);
+        assert_eq!(c(6, half), vec![2, 2, 2]);
+        assert_eq!(c(6, (1400.0, 900.0)), vec![2, 2, 2]);
+        assert_eq!(c(6, (1700.0, 900.0)), vec![3, 3], "wider than 16:9 keeps two rows");
+        assert_eq!(c(6, (1600.0, 900.0)), vec![3, 3], "exactly 16:9 is a tie: fewer rows");
+        assert_eq!(c(10, (1200.0, 900.0)), vec![3, 3, 3, 1]);
+        assert_eq!(c(9, half), vec![3, 3, 3]);
+        for sz in [half, (1000.0, 300.0)] {
+            assert_eq!(c(4, sz), vec![2, 2], "four stays a window");
+            assert_eq!(c(2, sz), vec![2], "two is unchanged");
+            assert_eq!(c(3, sz), vec![2, 1], "three is unchanged");
+        }
         assert!(c(0, l).is_empty());
         for n in 1..40 {
             assert_eq!(c(n, l).iter().sum::<usize>(), n);
