@@ -19,7 +19,7 @@
   (%APPDATA%\simple-screensharing) are never touched.
 
   "Up to date": the installed build already contains the branch's newest commit that changes what the app
-  is built from (client/, protocol/, framegen/, third_party/, Cargo.toml, Cargo.lock). A docs-only commit
+  is built from (client/, protocol/, framegen/, third_party/, vendor/, Cargo.toml, Cargo.lock). A docs-only commit
   does not trigger a rebuild. Format and rules: superdoc/features/windows.md.
 
   Parameters for the app's own update button (the app copies this script to a temp folder first):
@@ -82,7 +82,7 @@ function Invoke-SssInstall {
   $Mingw = @{ Url = "https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z"; Sha = "db014a73b71907c6c778fd1c938056cddcae9023f89f8dfff7783d9e45baf975"; Name = "winlibs-gcc-16.2.0-ucrt-r3.7z" }
   $SevenZip = @{ Url = "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe"; Sha = "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc"; Name = "7zr.exe" }
   $Gst = @{ Url = "https://gstreamer.freedesktop.org/data/pkg/windows/1.26.9/msvc/gstreamer-1.0-msvc-x86_64-1.26.9.msi"; Sha = "ef56a1e9077c6cadcf8384369d1e435a0f3bc0d5a26594773256cffe79f40ecb"; Name = "gstreamer-1.0-msvc-x86_64-1.26.9.msi" }
-  $BuildPaths = @("client/", "protocol/", "framegen/", "third_party/")
+  $BuildPaths = @("client/", "protocol/", "framegen/", "third_party/", "vendor/")
   $BuildFiles = @("Cargo.toml", "Cargo.lock")
   # gst libraries the exe links against (the DLL file is NAME-0.dll; the linker wants libNAME.dll)
   $GstLibs = @{ "GSTREAMER_1_0" = "gstreamer-1.0"; "GSTREAMER_BASE_1_0" = "gstbase-1.0"; "GSTREAMER_APP_1_0" = "gstapp-1.0"; "GSTREAMER_VIDEO_1_0" = "gstvideo-1.0"; "GSTREAMER_ALLOCATORS_1_0" = "gstallocators-1.0"; "GLIB_2_0" = "glib-2.0"; "GOBJECT_2_0" = "gobject-2.0"; "GIO_2_0" = "gio-2.0"; "GMODULE_2_0" = "gmodule-2.0" }

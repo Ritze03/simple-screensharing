@@ -263,7 +263,8 @@ would without its own rule.
 **The whole stage can pop out** (task I3, `stage::show_windows`): the bar's pop-out button moves the stage (streams, strip and
 bar) into its own OS window, an **immediate viewport** that runs the same `stage::show` with `Host::Window`, while the main window
 shows "The stage is open in its own window" and **Bring it back**; the window's button, its close button or a vanished room bring
-it back. Fullscreen there is the window's own (`ViewportCommand::Fullscreen`, F11 / Escape). *Why immediate, not deferred like the
+it back. While it is out, the main window presents without waiting for the screen (Mailbox), so a hidden main window
+cannot stall the pop-out (#13, `features/presentation-modes.md`). Fullscreen there is the window's own (`ViewportCommand::Fullscreen`, F11 / Escape). *Why immediate, not deferred like the
 per-stream pop-outs:* a deferred closure is `Send + Sync + 'static` and cannot hold `Cx` and the video views; an immediate one runs
 inside our own frame, so there is no `Shared` round trip. **A reconnect** (2026-11-04, I5): while a room is suspended the window
 is away and the stage stays popped (`AppState::reconnects` holds the same `RoomHandle`); it opens again with the room. *Why:* D1,

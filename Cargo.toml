@@ -1,6 +1,8 @@
 [workspace]
 members = ["client", "protocol", "server", "framegen", "setup"]
 resolver = "3"
+# The patched crate below is a dependency, not a workspace member.
+exclude = ["vendor/egui-wgpu"]
 
 [workspace.package]
 version = "0.2.2"
@@ -14,3 +16,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# egui-wgpu 0.33.3 with our patch for GitHub #13; see vendor/egui-wgpu/PATCHED.md.
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }

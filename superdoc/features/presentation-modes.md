@@ -58,6 +58,25 @@ stream faster than the monitor refresh, the windows starve each other on one thr
 measured then). Users who watch very fast streams in a pop-out can switch back to Mailbox in Settings; they lose frame
 generation, and the migration never moves them again. Accepted by the user for frame generation.
 
+### A hidden window stalls every window (GitHub #13, fixed for the popped-out stage)
+
+With Vsync, a window the compositor shows no frames for (another workspace) can stall all of the app's windows. Seen in
+the headless rig (sway, Mesa RADV): a popped-out stage dropped from 60 fps to no frames at all with the main window
+hidden, the one UI thread blocked in `vkQueuePresentKHR` of the hidden surface, waiting for a frame callback. niri sends
+hidden windows about one callback a second, which fits the reported ~5 fps.
+
+- **The fix:** while the stage is popped out, the **main** window presents with Mailbox, so presenting it never waits
+  (`stage::show_windows` calls `set_root_mailbox`, a patch in `vendor/egui-wgpu/`, see its `PATCHED.md`). The pop-out
+  keeps Vsync, so frame generation still works there. When the stage comes back, the main window returns to Vsync. A
+  surface without Mailbox keeps the configured mode. *Why the main window:* while the stage is out it normally shows only
+  the "stage is in its own window" note, which needs no Vsync. Anything else it shows meanwhile (another room, settings)
+  is also presented with Mailbox, so frame generation in the **main** window is not vsync-paced during that time.
+- **Not fixed:** the reverse case (a hidden pop-out stalls the main window) and single-stream pop-outs.
+- **Why a patched library:** eframe 0.33.3 has one present mode for every surface, cannot skip the paint of a viewport,
+  and Wayland (winit 0.30) reports no "occluded" event. A deferred stage pop-out would not help: single-stream pop-outs
+  are deferred and stall the same way, because the hidden main window still repaints itself on the same thread. The user
+  approved vendoring the patch (2026-12-27).
+
 ## Why Mailbox was the default (2026-10-14; still true on Windows)
 
 eframe presents its viewports **serially on one thread**, and with `Fifo` (what `AutoVsync`

@@ -82,7 +82,7 @@ two renames is **restored** at the next start (`Restore-HalfSwap`). A failed upd
 working (`old_ok`). Uninstall always deletes the build tools; rooms and settings stay.
 
 A commit that only touches `setup/` is **not an update**: the script's `BuildPaths` are `client/`, `protocol/`,
-`framegen/`, `third_party/` (plus `Cargo.toml`, `Cargo.lock`, which do count). The script builds
+`framegen/`, `third_party/`, `vendor/` (plus `Cargo.toml`, `Cargo.lock`, which do count). The script builds
 `cargo build --locked -p simple-screensharing-client`, so it never compiles `setup`.
 
 ## Language

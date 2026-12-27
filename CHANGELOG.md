@@ -14,6 +14,9 @@ All notable user-facing changes, newest first. Categories:
 - **Grid direction**: in the Layout menu you can now put all streams side by side in one row
   or stacked in one column, in Split and Crop, in the app and on the website.
 
+### Fixed
+- **Popped-out stage**: it stays smooth when the main window is on another workspace.
+
 ## [0.2.1] – 2026-12-20
 
 ### Fixed

@@ -992,6 +992,9 @@ pub fn show_windows(ctx: &egui::Context, cx: &mut Cx, st: &mut StageState, modal
             st.popped.remove(&view);
         }
     }
+    // While a stage is out, the main window presents without waiting for the screen: a hidden main window would
+    // otherwise block the one UI thread, and the pop-out with it (#13, `vendor/egui-wgpu/PATCHED.md`).
+    eframe::egui_wgpu::winit::set_root_mailbox(!st.popped.is_empty());
 }
 
 /// The viewport id of a popped-out stage's window.
