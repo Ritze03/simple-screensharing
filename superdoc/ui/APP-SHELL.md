@@ -70,9 +70,12 @@ call, not in side panels.
 - **The call buttons sit in the control bar** (as tall as the button groups; before I3 Leave was in the room header): a green
   **Pick up** while the room is not in the call, and the red button, which is **Leave call** (hang up, room stays connected) in the
   call and **Disconnect** outside it. *Why:* the replica's call; they are room-level actions, so not in the Share group. `STAGE.md`.
-- **Narrow windows (800 px minimum, a ~528 px stage when the sidebar shows).** *Why 800 (PR #4, 2026-11-03; 960
-  before):* so the window half-tiles on a 1920 px screen. The control bar degrades in a fixed order (`stage::bar::arrange`,
-  pure, tested): the **Copy invite link label** goes first, then the bar takes **two rows** (the middle part on top, the
+- **Narrow windows (designed down to 800 px, a ~528 px stage when the sidebar shows; the window itself goes down to
+  100 px).** *Why 800 (PR #4, 2026-11-03; 960 before):* so the window half-tiles on a 1920 px screen. *Why the window
+  minimum is 100 (2026-12-15):* scrolling and tiling compositors (niri) honour the declared minimum, and a window rule
+  can raise it but not lower it, so 800 blocked thinner columns. Below 800 px nothing is laid out specially: content is
+  cut off, but it must not panic (`ui::tests::every_view_menu_and_modal_draws_in_a_very_narrow_window`).
+  The control bar degrades in a fixed order (`stage::bar::arrange`, pure, tested): the **Copy invite link label** goes first, then the bar takes **two rows** (the middle part on top, the
   side buttons under it, 104 px instead of 72); the middle part (two groups and Leave, ~500 px) still fits 528 px with 8 px
   side padding. Icons never move into a menu. The hover card and the menus clamp to the window. The header drops its meta
   line when it does not fit (never half-cut), a long room name truncates. Stage tiles: the name tag drops the stats

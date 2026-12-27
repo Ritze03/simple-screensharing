@@ -3,7 +3,7 @@ members = ["client", "protocol", "server", "framegen", "setup"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 
 # The setup program (`setup/`) is what a friend downloads, so its release exe is built small:
 # `cargo build --profile setup --target x86_64-pc-windows-gnu -p simple-screensharing-setup` (see `setup/build-release.sh`).

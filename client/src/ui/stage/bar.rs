@@ -12,7 +12,7 @@
 //!   Webcam (I8): one click starts the camera (the saved one, in its saved mode), the next stops it; its arrow only
 //!   offers the cameras and "All webcam settings…" (`share::webcam_menu`, the modal is `webcam_settings.rs`). It is
 //!   disabled, with the reason as its tooltip, while there is no `v4l2src`, no camera, or off Linux.
-//! - **Narrow windows** (800 px minimum, a ~528 px stage): the label of Copy invite link goes first, then the
+//! - **Narrow windows** (designed down to 800 px, a ~528 px stage): the label of Copy invite link goes first, then the
 //!   bar takes two rows (the middle part on top, the side buttons under it); with the Level loudness button the
 //!   middle part no longer fits 528 px (548 + 16), so Leave moves to the second row between the side buttons. Icons never move into a menu.
 //!   Pure rule: [`arrange`]. Check en and de.

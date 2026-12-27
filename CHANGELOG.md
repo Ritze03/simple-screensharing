@@ -7,6 +7,11 @@ All notable user-facing changes, newest first. Categories:
 **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## [0.2.2] – 2026-12-27
+
+### Added
+- **Narrow windows**: the app window can now be made much narrower than before.
+
 ## [0.2.1] – 2026-12-20
 
 ### Fixed
