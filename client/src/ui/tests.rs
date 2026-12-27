@@ -1043,6 +1043,16 @@ async fn the_stage_layout_is_per_view_and_set_through_actions() {
     assert!(!app.shell.stage.show_stats, "stats are off until switched on");
     app.apply(&ctx, UiAction::SetShowStats(true));
     assert!(app.shell.stage.hide_own && app.shell.stage.always_names && app.shell.stage.show_stats);
+    // The grid direction is per view too: Auto until changed, saved with the view.
+    assert_eq!(app.shell.stage.direction(&a), GridDirection::Auto);
+    app.apply(&ctx, UiAction::SetGridDirection { view: a.clone(), direction: GridDirection::Horizontal });
+    app.apply(&ctx, UiAction::SetGridDirection { view: StageView::Watched, direction: GridDirection::Vertical });
+    assert_eq!(app.shell.stage.direction(&a), GridDirection::Horizontal);
+    assert_eq!(app.shell.stage.direction(&b), GridDirection::Auto);
+    assert_eq!(app.shell.stage.direction(&StageView::Watched), GridDirection::Vertical);
+    assert_eq!(app.shell.stage.layout(&a), StageLayout::Floating, "the direction leaves the layout alone");
+    let saved = simple_screensharing_client::rooms::AppSettings::load().stage;
+    assert_eq!(saved.views[simple_screensharing_client::rooms::WATCHED_KEY].direction, GridDirection::Vertical);
 }
 
 /// The control bar, an open menu and stage fullscreen draw at the 800 px design minimum and bigger ones; stage

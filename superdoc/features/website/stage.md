@@ -25,7 +25,7 @@ reconnecting, not connected) keeps the scrolling body with its banner and a `⋯
 | module | |
 | --- | --- |
 | `stage.js` | the stage: tiles (watched video, idle "X is sharing Y", own share), arena layout, resize bars and drags, the people strip and hover card, the viewers dropdown, fullscreen + its auto-hiding chrome, the window listeners |
-| `stage-state.js` | what a view shows (`collect`) and the per-view layout (`vg`: order, z, floating rects, grid; UI-private, per session, not persisted), keyed by `stableKey`. The Layout switches (layout Split / Crop / Float per view, Webcam in picture per view, Hide own, Always show names, Show stats) are different: they live in `S.stage` and are saved (`store.js` `persistStage` into `settings.stage`, keyed by saved room) |
+| `stage-state.js` | what a view shows (`collect`) and the per-view layout (`vg`: order, z, floating rects, grid; UI-private, per session, not persisted), keyed by `stableKey`. The Layout switches (layout Split / Crop / Float per view, grid Direction per view, Webcam in picture per view, Hide own, Always show names, Show stats) are different: they live in `S.stage` and are saved (`store.js` `persistStage` into `settings.stage`, keyed by saved room) |
 | `stage-geom.js` | the pure maths, a line-for-line port of native `stage/geom.rs` (`gridCounts`, `place`, `dragBar`, `fitFloat`, `resizeFloat`, `cardKeeps`), same tests |
 | `chrome.js` | the pure fullscreen auto-hide rule, a port of native `stage/chrome.rs`, same tests |
 | `bar.js` | the control bar (split buttons, groups, Pick up / Leave call / Disconnect, pop out, fullscreen; out of the call only Pick up, Disconnect and the Room menu, see `pick-up.md`) |
@@ -45,6 +45,10 @@ stream count `n` and whether the arena is landscape (`w >= h`) or portrait. `k =
 **4 -> always 2x2**; 5 -> 3+2 (portrait 2+2+1); 6 -> 3+3 (portrait 2+2+2); 9 -> 3x3. Past 4 a landscape arena narrower than
 16:9 (half a monitor) takes the portrait shape too when its 16:9 pictures are larger (5 -> 2+2+1; user request 2026-12-20, same in native, see `ui/STAGE.md`). Resize bars, double-click-to-even and Reset sizes work on this grid as before
 (`vg.grid` is rebuilt whenever the counts change); webcam-in-picture folding happens before the count.
+**Direction** (issue #14, 2026-12-27; same in native, `ui/STAGE.md`): the Layout menu's segmented Auto / Horizontal / Vertical (hidden in Floating) feeds
+`gridCountsFor(n, w, h, direction)`: `"auto"` is `gridCounts` unchanged, `"horizontal"` one row of all `n`, `"vertical"` one column (`stage-state.js` `directionOf` / `setDirection`,
+`S.stage.directions`: view key -> direction, absent = auto; saved per view in `settings.stage.views[key].direction`). Why one row / column and not a direction-filled grid: it is what
+"side by side" / "stacked" ask for, and a filled grid is 2+1 for 3 streams either way, so the choice would do nothing there.
 Why: the old rule picked the per-row counts that maximised the filled picture area, which on a tall half-monitor window turned 4 streams into a 2/1/1 "T".
 The user wanted an even, predictable "window" (2 top, 2 bottom) over the last bit of filled area (user request 2026-11-12; parity with native, row 189).
 

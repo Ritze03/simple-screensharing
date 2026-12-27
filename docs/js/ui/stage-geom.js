@@ -44,6 +44,16 @@ export function gridCounts(n, w, h) {
   return counts;
 }
 
+/** `gridCounts` for the Layout menu's direction: "auto" is `gridCounts` unchanged, "horizontal" one row of all `n` tiles, "vertical" one
+ *  column. Why one row / column and not a grid that fills in that direction (issue #14): it is what "side by side" / "stacked" ask for, and
+ *  a direction-filled grid is the same shape as Auto for 3 tiles (2+1), so the choice would do nothing there. Mirrors native `grid_counts_for`. */
+export function gridCountsFor(n, w, h, direction) {
+  if (n <= 0) return [];
+  if (direction === "horizontal") return [n];
+  if (direction === "vertical") return Array(n).fill(1);
+  return gridCounts(n, w, h);
+}
+
 /** Equal rows, equal columns: `{ counts, rowFr, colFr }` (shares of the free height / width). */
 export function evenGrid(counts) {
   const rows = Math.max(counts.length, 1);

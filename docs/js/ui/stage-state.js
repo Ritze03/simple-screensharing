@@ -42,6 +42,18 @@ export const pipPos = (key, camId) => (vg(key).pip[camId] ??= defaultPip());
 export const pipOn = (key) => !S.stage.pipOff.has(key);
 // ponytail: Floating (drag/resize windows) makes no sense on a phone: it is not offered there and a saved "float" shows as Split.
 export const layoutOf = (key) => (PHONE.matches && S.stage.layouts[key] === "float" ? "split" : S.stage.layouts[key] || "split");
+/** The Split / Crop grid's direction in this view: "auto" (the default), "horizontal" (one row) or "vertical" (one column). */
+export const directionOf = (key) => S.stage.directions[key] || "auto";
+export const DIRECTIONS = [
+  ["auto", "ui.stage.direction_auto", "ui.stage.direction_auto_sub"],
+  ["horizontal", "ui.stage.direction_horizontal", "ui.stage.direction_horizontal_sub"],
+  ["vertical", "ui.stage.direction_vertical", "ui.stage.direction_vertical_sub"],
+];
+export function setDirection(key, direction) {
+  if (direction === "auto") delete S.stage.directions[key];
+  else S.stage.directions[key] = direction;
+  persistStage();
+}
 export const LAYOUTS = [
   ["split", "grid_view", "ui.stage.layout_split", "ui.stage.layout_split_sub"],
   ["crop", "crop", "ui.stage.layout_crop", "ui.stage.layout_crop_sub"],

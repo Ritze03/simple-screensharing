@@ -2007,6 +2007,31 @@ test("stage geometry: gridCounts depends only on the count and the arena shape",
   }
 });
 
+test("stage geometry: gridCountsFor makes one row or one column; auto is gridCounts unchanged (mirrors native)", () => {
+  for (const [w, h] of [[1600, 900], [600, 1000], [940, 900]]) {
+    for (let n = 0; n < 12; n++) {
+      eq(G.gridCountsFor(n, w, h, "auto"), G.gridCounts(n, w, h));
+      eq(G.gridCountsFor(n, w, h, undefined), G.gridCounts(n, w, h), "no choice is auto");
+      eq(G.gridCountsFor(n, w, h, "horizontal"), n ? [n] : [], `n=${n}: one row`);
+      eq(G.gridCountsFor(n, w, h, "vertical"), Array(n).fill(1), `n=${n}: one column`);
+    }
+  }
+  eq(G.gridCountsFor(3, 1600, 900, "horizontal"), [3], "three side by side: the shape auto cannot give");
+  eq(G.gridCountsFor(3, 600, 1000, "vertical"), [1, 1, 1]);
+  // The bars of a single row / column: only vertical bars in a row, only horizontal ones in a column, and they drag.
+  const ars = [16 / 9, 16 / 9, 16 / 9];
+  const row = G.evenGrid(G.gridCountsFor(3, 1200, 600, "horizontal"));
+  const rp = G.place(row, ars, 1200, 600, false);
+  eq(rp.bars.length, 2); ok(rp.bars.every(({ bar }) => bar.t === "v" && bar.row === 0));
+  const col = G.evenGrid(G.gridCountsFor(3, 600, 1200, "vertical"));
+  const cp = G.place(col, ars, 600, 1200, false);
+  eq(cp.bars.length, 2); ok(cp.bars.every(({ bar }) => bar.t === "h"));
+  const bar = { t: "h", row: 0 };
+  const moved = G.dragBar(col, bar, cp.bars.find((b) => G.sameBar(b.bar, bar)).rect.y + G.BAR_HIT / 2 + 60, ars, 600, 1200, false);
+  ok(moved.rowFr[0] > col.rowFr[0], "dragging a bar down grows the first row");
+  eq(moved.counts, col.counts);
+});
+
 test("stage geometry: contain letterboxes and centres; cells tile the arena with gaps", () => {
   let r = G.contain(R(10, 20, 400, 400), AR);
   near(r.w, 400); near(r.h, 225); near(r.x + r.w / 2, 210); near(r.y + r.h / 2, 220);

@@ -20,7 +20,16 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
   compete, so no "T". *Why (user request 2026-12-20):* "when more than 4 cameras/screenshares are on the screen and the
   app is on half a monitor or less the space would be used more evenly with a third row instead of the fixed two rows";
   3+2 in a ~950x900 arena letterboxed every picture to a third of the width. 4 and fewer are unchanged. Webcams folded into a
-  screen tile are not tiles. The browser uses the same rule. *Why not maximise picture area (the rule until 2026-11-12):*
+  screen tile are not tiles. The browser uses the same rule.
+  **Direction (issue #14, 2026-12-27):** the Layout menu's **Direction** (segmented Auto / Horizontal / Vertical, under the
+  layouts, hidden in Floating) picks the grid's shape for Split and Crop, per view: **Auto** is the rule above, unchanged;
+  **Horizontal** puts every stream in one row, side by side (`[n]`); **Vertical** in one column, stacked (`[1; n]`)
+  (`geom::grid_counts_for`, `rooms::GridDirection`, `UiAction::SetGridDirection`, dump rect `menu.direction`). Resize bars (only
+  vertical ones in a row, only horizontal ones in a column), double-click-to-even and Reset sizes work as before: the grid is
+  rebuilt when the counts change, and webcam-in-picture folding happens before the count. *Why a single row / column and not a
+  grid that fills in that direction (the answer to the issue's open question):* it is literally what the issue asked ("side
+  by side" / "stacked"), and a direction-filled grid has the same shape as Auto for 3 streams (2+1 either way), so the choice
+  would do nothing there. *Why per view and not global:* it belongs to the layout, which is per view (as Webcam in picture). *Why not maximise picture area (the rule until 2026-11-12):*
   on a tall half-monitor window it put 4 streams in a lopsided "T" (2 / 1 / 1); the user: "It should prefer an even
   split, instead of maximizing the filled area. So 4 shared should always look like a 'window'. Both in split and crop
   mode (2 top, 2 bottom)." (row 188). *Why one grid for Split and
@@ -61,7 +70,7 @@ The room view of the desktop client: the black stage with its tiles, layouts, pe
     and stats belong to the stream (`StreamKey`) and are shared by every view; the layout state is per view
     (`StageState::views`, UI-private, per session, **not persisted**). It is never pruned, so a stream that comes
     back keeps its place. The layout choice and the two options sit in `Shell::stage` (`StageSettings`) because the
-    Layout menu is another screen: `UiAction::SetStageLayout { view, layout }`, `SetHideOwnStreams`,
+    Layout menu is another screen: `UiAction::SetStageLayout { view, layout }`, `SetGridDirection { view, direction }`, `SetHideOwnStreams`,
     `SetAlwaysShowNames`, `SetShowStats`; `Cx::stage_view()` / `Cx::stage_layout()` read them.
   - **Resize bars (Split, Crop):** with the pointer between streams, **including the black space around a
     picture**, every bar shows dark grey (`BORDER`); over a stream they hide; the bar under the pointer is blue
@@ -214,7 +223,7 @@ camera in its saved mode, into the room the bar acts on, **in addition to** any 
 arrow opens **only** the camera list (name and `/dev/video0` under it, the current one ticked; a new camera resets the
 mode) and "All webcam settings…" (`share::webcam_menu`, `BarMenu::Webcam`). It is disabled with the reason as its tooltip
 when there is no `v4l2src` plugin, no camera ("Looking for cameras…" while the first listing runs) or off Linux, and a
-running webcam lights it green. Layout menu: Split / Crop / Floating (two-line items), **Webcam in picture** (per view, on by default),
+running webcam lights it green. Layout menu: Split / Crop / Floating (two-line items), **Direction** (Auto / Horizontal / Vertical, Split and Crop only), **Webcam in picture** (per view, on by default),
 Always show names, **Show stats** (numbers on every stream's name tag while hovered), Hide my own streams (removes your screen and webcam, in-picture webcam included, from your stage only,
 others still see them), **Hide when unfocused** (on by default: your own screen's live preview stops while the window is unfocused; off keeps it running; your webcam never stops; `features/self-preview.md`, user request 2026-11-11), Reset sizes and positions (also forgets the PIP spots and sizes). Room settings menu: header, Auto-connect, Rename, Copy invite link, Copy browser direct link (the web client's address with the invite link in its `#join=` fragment, `ui/direct_link.rs`; `architecture/protocol-spec.md` §11.4; browser twin: `features/website/direct-link.md`), Pick up / Leave call (joined rooms), Disconnect, Forget room (the modals
 the old header used). Bar layout and narrow windows: see "Narrow windows" in `APP-SHELL.md`.
@@ -445,26 +454,26 @@ the main window and not a new viewport:* the pop-out already exists for "own win
 
 ## Layout menu settings are saved (2026-11-04, #131)
 
-Everything the Layout menu sets survives a restart, in both clients: the layout (Split / Crop / Floating), Webcam in
+Everything the Layout menu sets survives a restart, in both clients: the layout (Split / Crop / Floating), the grid Direction, Webcam in
 picture, Always show names, Hide my own streams, Show stats, Hide when unfocused (native only, stored inverted as `preview_unfocused`). Defaults for a fresh install, or a view with no saved value:
-**Split, Webcam in picture on, Hide when unfocused on, the other three off.** *Why:* the user: "Layout settings should save, with these being the
+**Split, Direction Auto, Webcam in picture on, Hide when unfocused on, the other three off.** *Why:* the user: "Layout settings should save, with these being the
 defaults." (with a screenshot of the menu: Split, Webcam in picture checked, the rest unchecked).
 
 - **Native** (`AppSettings::stage: StagePrefs` in `settings.toml`, `#[serde(default)]`, so an older file loads with the
-  defaults). The three switches are global booleans `hide_own`, `always_names`, `show_stats`. Layout and Webcam in
+  defaults). The three switches are global booleans `hide_own`, `always_names`, `show_stats`. Layout, Direction and Webcam in
   picture are **per view** ("each room and Watched keep their own"): `[stage.views."<key>"]` with `layout =
-  "split"|"crop"|"floating"` and `pip = true|false`, the key being `"watched"` or the room's `room_identity` (server +
+  "split"|"crop"|"floating"`, `direction = "auto"|"horizontal"|"vertical"` and `pip = true|false`, the key being `"watched"` or the room's `room_identity` (server +
   room id + key, no cert hash: "Saved-room identity" in `APP-SHELL.md`), because a `RoomHandle` does not survive a restart. Only
   views that differ from the defaults have an entry (so `pip` defaulting to on costs nothing in the file). A room
   joined by a link that is not saved is saved here by its identity too (nothing extra to do, harmless).
 - `StageSettings` (`ui/stage/mod.rs`) keeps the session's choices by `StageView` as before and learns each joined
   room's key (`sync_rooms`, every frame and before a change); a room's saved values are seeded when its key is first
   learnt, Watched at start (`StageSettings::from_saved`, `Shell` built in `App::with_state`). The actions `SetStageLayout`,
-  `SetHideOwnStreams`, `SetAlwaysShowNames`, `SetShowStats` and `SetStagePip` write the file (`ui/apply.rs`).
+  `SetGridDirection`, `SetHideOwnStreams`, `SetAlwaysShowNames`, `SetShowStats` and `SetStagePip` write the file (`ui/apply.rs`).
 - **Not saved** (per session, as before): tile order, grid sizes, floating window rects and z-order, the webcam's
   spot and size, the strip, the sidebar, pop-outs.
 - **Browser** (`docs/js/ui/store.js`): `settings.stage = { hideOwn, alwaysNames, showStats, views: { "room:<id>" |
-  "watched": { layout, pip } } }` in the `sss.settings.v1` localStorage entry, normalized on load, only non-default views
+  "watched": { layout, direction, pip } } }` in the `sss.settings.v1` localStorage entry, normalized on load, only non-default views
   stored; `S.stage` is built from it and `persistStage()` writes it after every Layout-menu change (`menus.js`,
   `setLayout`). The room id is the saved room's (`<roomIdHex>@<server>`), stable across reloads. `S.stage.pip` (the set of
   views with it on) became `S.stage.pipOff`.

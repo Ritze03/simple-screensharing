@@ -11,6 +11,8 @@ All notable user-facing changes, newest first. Categories:
 
 ### Added
 - **Narrow windows**: the app window can now be made much narrower than before.
+- **Grid direction**: in the Layout menu you can now put all streams side by side in one row
+  or stacked in one column, in Split and Crop, in the app and on the website.
 
 ## [0.2.1] – 2026-12-20
 

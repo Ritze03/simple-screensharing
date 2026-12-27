@@ -87,15 +87,17 @@ function normalizeWebcam(w) {
 }
 
 const STAGE_LAYOUTS = ["split", "crop", "float"];
-/** The Layout menu's saved choices (native `rooms::StagePrefs`): three global switches, and per view key ("room:<id>" | "watched") its layout
- *  and "Webcam in picture" (on by default). `views` holds only views that differ from the defaults (Split, picture on). */
+export const STAGE_DIRECTIONS = ["auto", "horizontal", "vertical"];
+/** The Layout menu's saved choices (native `rooms::StagePrefs`): three global switches, and per view key ("room:<id>" | "watched") its layout,
+ *  the Split / Crop grid direction and "Webcam in picture" (on by default). `views` holds only views that differ from the defaults (Split, Auto, picture on). */
 function normalizeStage(st) {
   st = st && typeof st === "object" ? st : {};
   const views = {};
   for (const [k, v] of Object.entries(st.views && typeof st.views === "object" ? st.views : {})) {
     const layout = v && STAGE_LAYOUTS.includes(v.layout) ? v.layout : "split";
+    const direction = v && STAGE_DIRECTIONS.includes(v.direction) ? v.direction : "auto";
     const pip = !(v && v.pip === false);
-    if (layout !== "split" || !pip) views[k] = { layout, pip };
+    if (layout !== "split" || direction !== "auto" || !pip) views[k] = { layout, direction, pip };
   }
   return { hideOwn: st.hideOwn === true, alwaysNames: st.alwaysNames === true, showStats: st.showStats === true, hideUnfocused: st.hideUnfocused !== false, views };
 }
@@ -149,6 +151,7 @@ export const saveRoomList = (rooms) => write(K_ROOMS, rooms.map((r) => ({ id: r.
 /* ---- shared UI state ---- */
 const initialSettings = loadSettings();
 const stageLayouts = () => Object.fromEntries(Object.entries(initialSettings.stage.views).filter(([, v]) => v.layout !== "split").map(([k, v]) => [k, v.layout]));
+const stageDirections = () => Object.fromEntries(Object.entries(initialSettings.stage.views).filter(([, v]) => v.direction !== "auto").map(([k, v]) => [k, v.direction]));
 const stagePipOff = () => new Set(Object.entries(initialSettings.stage.views).filter(([, v]) => !v.pip).map(([k]) => k));
 /** A phone-sized screen: narrow (portrait) or short and touch (landscape). The SAME query is in css/app.css `@media`; change both together. ponytail: one breakpoint, no tablet tier. */
 export const PHONE_Q = "(max-width: 760px), (max-height: 500px) and (pointer: coarse)";
@@ -170,6 +173,7 @@ export const S = {
   // the choices the Layout menu and the bar set; they are saved (`persistStage`, `settings.stage`, keyed by saved room: #131) and loaded here.
   stage: {
     layouts: stageLayouts(), // view key ("room:<id>" | "watched") -> "split" | "crop" | "float"
+    directions: stageDirections(), // view key -> "horizontal" | "vertical" (absent = "auto"): the Split / Crop grid's direction
     hideOwn: initialSettings.stage.hideOwn,
     pipOff: stagePipOff(), // view keys with "Webcam in picture" switched off (on until then: native `StageSettings::pip`)
     alwaysNames: initialSettings.stage.alwaysNames,
@@ -224,8 +228,8 @@ export const persistSettings = () => saveSettings(S.settings);
 /** Save the Layout menu's choices (`S.stage`) into `settings.stage`. */
 export function persistStage() {
   const st = S.stage;
-  const keys = new Set([...Object.keys(st.layouts), ...st.pipOff]);
-  S.settings.stage = normalizeStage({ hideOwn: st.hideOwn, alwaysNames: st.alwaysNames, showStats: st.showStats, hideUnfocused: st.hideUnfocused, views: Object.fromEntries([...keys].map((k) => [k, { layout: st.layouts[k] || "split", pip: !st.pipOff.has(k) }])) });
+  const keys = new Set([...Object.keys(st.layouts), ...Object.keys(st.directions), ...st.pipOff]);
+  S.settings.stage = normalizeStage({ hideOwn: st.hideOwn, alwaysNames: st.alwaysNames, showStats: st.showStats, hideUnfocused: st.hideUnfocused, views: Object.fromEntries([...keys].map((k) => [k, { layout: st.layouts[k] || "split", direction: st.directions[k] || "auto", pip: !st.pipOff.has(k) }])) });
   persistSettings();
 }
 export const persistRooms = () => saveRoomList(S.rooms);

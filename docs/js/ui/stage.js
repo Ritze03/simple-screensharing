@@ -19,7 +19,7 @@ import { previewFor } from "./capture.js";
 import { pipEl, placePip, pipPointerMove, pipPointerUp, pipDragging } from "./pip.js";
 import * as G from "./stage-geom.js";
 import { chromeStart, chromeStep, chromeRemaining } from "./chrome.js";
-import { vg, panPos, viewKey, viewOf, layoutOf, collect, visibleItems, itemAspect, audibleFor, peopleOf, itemNumbers, watchFps, watchKbps, watchRes } from "./stage-state.js";
+import { vg, panPos, viewKey, viewOf, layoutOf, directionOf, collect, visibleItems, itemAspect, audibleFor, peopleOf, itemNumbers, watchFps, watchKbps, watchRes } from "./stage-state.js";
 import { renderBar } from "./bar.js";
 import { noteInput } from "./origin.js";
 import { openTileMenu, renderMenu, positionMenu, closeMenu } from "./menus.js";
@@ -370,7 +370,7 @@ export function layoutArena(ar) {
   const H = ar.clientHeight;
   if (W < 8 || H < 8) return;
   const ars = ids.map((id) => parseFloat(tiles.get(id).style.getPropertyValue("--ar")) || 16 / 9);
-  const counts = G.gridCounts(ars.length, W, H);
+  const counts = G.gridCountsFor(ars.length, W, H, directionOf(m.key));
   if (!g.grid || !sameCounts(g.grid.counts, counts)) g.grid = G.evenGrid(counts);
   const placed = G.place(g.grid, ars, W, H, crop);
   const split = crop ? G.place(g.grid, ars, W, H, false).pics : placed.pics;

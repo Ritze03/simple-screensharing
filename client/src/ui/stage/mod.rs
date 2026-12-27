@@ -84,7 +84,7 @@ pub enum StageView {
     Watched,
 }
 
-pub use simple_screensharing_client::rooms::StageLayout;
+pub use simple_screensharing_client::rooms::{GridDirection, StageLayout};
 
 /// The stage choices the Layout menu sets (`Shell::stage`; changed only through `UiAction`s). Saved in
 /// `settings.toml` (`AppSettings::stage`, #131): per stage the layout and webcam in picture, keyed by the room's
@@ -178,6 +178,15 @@ impl StageSettings {
 
     pub(super) fn set_layout(&mut self, view: StageView, layout: StageLayout) {
         self.update(view, |p| p.layout = layout);
+    }
+
+    /// The Split / Crop grid direction of `view` (Auto until it is changed).
+    pub fn direction(&self, view: &StageView) -> GridDirection {
+        self.prefs(view).direction
+    }
+
+    pub(super) fn set_direction(&mut self, view: StageView, direction: GridDirection) {
+        self.update(view, |p| p.direction = direction);
     }
 
     /// Whether `view` puts webcams in their owner's picture (on until switched off).
@@ -461,6 +470,7 @@ fn draw_arena(ui: &mut Ui, cx: &mut Cx, st: &mut StageState, view: &StageView, i
     };
     let (hide_own, always_names, show_stats) = (cx.shell.stage.hide_own, cx.shell.stage.always_names, cx.shell.stage.show_stats);
     let layout = cx.shell.stage.layout(view);
+    let direction = cx.shell.stage.direction(view);
     let pip_on = cx.shell.stage.pip(view);
     let cxr: &Cx = cx;
     let StageState { views, drag, .. } = st;
@@ -503,7 +513,7 @@ fn draw_arena(ui: &mut Ui, cx: &mut Cx, st: &mut StageState, view: &StageView, i
     let (w, h) = (arena.width(), arena.height());
     let ars: Vec<f32> = vis.iter().map(|i| i.ar).collect();
     let (crop, float) = (layout == StageLayout::Crop, layout == StageLayout::Floating);
-    let counts = geom::grid_counts(ars.len(), w, h);
+    let counts = geom::grid_counts_for(ars.len(), w, h, direction);
     if geom.grid.as_ref().is_none_or(|g| g.counts != counts) {
         geom.grid = Some(Grid::even(counts));
     }

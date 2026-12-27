@@ -16,7 +16,7 @@ import {
   screens, audioInRoom, startAudio, stopWebcam, cameras, camChoice, camsListing, useCamera,
 } from "./capture.js";
 import { A } from "./actions.js";
-import { viewOf, viewKey, itemById, layoutOf, setLayout, resetView, pipOn, shareTargets, LAYOUTS, codecName } from "./stage-state.js";
+import { viewOf, viewKey, itemById, layoutOf, setLayout, directionOf, setDirection, DIRECTIONS, resetView, pipOn, shareTargets, LAYOUTS, codecName } from "./stage-state.js";
 import { popoutMode } from "./popout.js";
 
 export const FPS_LIST = [15, 30, 60, 90, 120, 144, 165, 240];
@@ -208,6 +208,13 @@ function layoutMenu() {
   return [
     label(t("ui.stage.layout_heading")),
     ...LAYOUTS.filter(([k]) => !(PHONE.matches && k === "float")).map(([k, icon, name, sub]) => menuItem({ icon, label: t(name), sub: t(sub), on: cur === k, onclick: done(() => setLayout(key, k)) })),
+    // Direction of the Split / Crop grid; Floating has no grid, so the choice is not shown there (native: the same).
+    ...(cur === "float" ? [] : [
+      sep(),
+      label(t("ui.stage.direction_heading")),
+      h("div", { class: "mrow" }, seg(DIRECTIONS.map(([k, name, sub]) => [k, t(name), false, t(sub)]), directionOf(key), (v) => stay(() => setDirection(key, v))())),
+      h("div", { class: "mrow cap", text: t(DIRECTIONS.find(([k]) => k === directionOf(key))[2]) }),
+    ]),
     sep(),
     checkRow(t("ui.stage.pip"), pipOn(key), stay(() => { pipOn(key) ? S.stage.pipOff.add(key) : S.stage.pipOff.delete(key); persistStage(); }), t("ui.stage.pip_tip_menu")),
     checkRow(t("ui.stage.always_names"), S.stage.alwaysNames, stay(() => { S.stage.alwaysNames = !S.stage.alwaysNames; persistStage(); }), t("ui.stage.always_names_tip")),

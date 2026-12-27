@@ -9,11 +9,11 @@ use egui::{Align, Margin, Rect, Ui, vec2};
 
 use super::bar::{BarMenu, layout_name};
 use super::tile;
-use super::{Item, Kind, StageLayout, StageState, StageView};
+use super::{GridDirection, Item, Kind, StageLayout, StageState, StageView};
 use crate::theme::{self, Weight, font};
 use crate::ui::share::{self, MENU_W};
 use crate::ui::{ConnState, Cx, Modal, Popover, PopoverKind, UiAction, drive_dump, menu, popover, share_label, tr, tr_with};
-use crate::widgets::{self, PopItem};
+use crate::widgets::{self, FILL, HBox, PopItem};
 
 /// Draw the open menu of this stage, if it is one of ours; also runs the audio list's level meters.
 pub(super) fn show(ctx: &egui::Context, cx: &mut Cx, st: &mut StageState, view: &StageView, items: &[Item]) {
@@ -129,6 +129,27 @@ fn layout_menu(ui: &mut Ui, cx: &Cx, view: &StageView, out: &mut Vec<UiAction>, 
             out.push(UiAction::SetStageLayout { view: view.clone(), layout });
             *close = true;
         }
+    }
+    // Direction of the Split / Crop grid; Floating has no grid, so it shows nothing there.
+    if cur != StageLayout::Floating {
+        share::pop_sep(ui);
+        share::pop_heading(ui, &tr("ui.stage.direction_heading", "Direction"));
+        let mut dir = cx.shell.stage.direction(view);
+        let (auto, horizontal, vertical) = (tr("ui.stage.direction_auto", "Auto"), tr("ui.stage.direction_horizontal", "Horizontal"), tr("ui.stage.direction_vertical", "Vertical"));
+        let r = egui::Frame::NONE.inner_margin(Margin::symmetric(theme::S2 as i8, 2)).show(ui, |ui| {
+            widgets::segmented(ui, &mut dir, &[(GridDirection::Auto, &auto), (GridDirection::Horizontal, &horizontal), (GridDirection::Vertical, &vertical)])
+        });
+        drive_dump::rect(|| "menu.direction".into(), r.response.rect);
+        if r.inner {
+            out.push(UiAction::SetGridDirection { view: view.clone(), direction: dir });
+        }
+        let cap = match dir {
+            GridDirection::Auto => tr("ui.stage.direction_auto_sub", "Follows the stream count and the window shape"),
+            GridDirection::Horizontal => tr("ui.stage.direction_horizontal_sub", "All streams in one row, side by side"),
+            GridDirection::Vertical => tr("ui.stage.direction_vertical_sub", "All streams in one column, stacked"),
+        };
+        let row = HBox::new("layout_direction_caption", 18.0).pad(theme::S2, theme::S2).slots(&[FILL]).show(ui);
+        row.text(ui, 0, &cap, font(Weight::Regular, theme::FS_TINY), theme::TEXT_DIM, Align::Min);
     }
     share::pop_sep(ui);
     let pad = Margin::symmetric(8, 0);

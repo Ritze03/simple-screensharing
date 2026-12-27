@@ -11,6 +11,7 @@
 //!   ([`fit_float`]); [`resize_float`] moves the corner to the nearest point of the window's diagonal.
 
 use egui::{Rect, Vec2, pos2, vec2};
+use simple_screensharing_client::rooms::GridDirection;
 
 /// Gap between tiles (`--tile-gap`); also the resize bars' resting width.
 pub const GAP: f32 = crate::theme::TILE_GAP;
@@ -50,6 +51,21 @@ pub fn grid_counts(n: usize, w: f32, h: f32) -> Vec<usize> {
         counts.push(n % cols);
     }
     counts
+}
+
+/// [`grid_counts`] for the Layout menu's direction: Auto is [`grid_counts`] unchanged, Horizontal is one row of all `n`
+/// tiles, Vertical one column.
+///
+/// Why one row / one column and not a grid that fills in that direction (issue #14): it is what
+/// "side by side" / "stacked" literally ask for, and a direction-filled grid is the same shape as Auto for 3 tiles
+/// (2+1), so the choice would do nothing there.
+pub fn grid_counts_for(n: usize, w: f32, h: f32, direction: GridDirection) -> Vec<usize> {
+    match direction {
+        GridDirection::Auto => grid_counts(n, w, h),
+        GridDirection::Horizontal if n == 0 => Vec::new(),
+        GridDirection::Horizontal => vec![n],
+        GridDirection::Vertical => vec![1; n],
+    }
 }
 
 /// Width of a 16:9 picture in an even grid of `n` tiles in `cols` columns in `w` x `h` (gaps ignored: the
@@ -585,6 +601,41 @@ mod tests {
             assert_eq!(c(n, l).iter().sum::<usize>(), n);
             assert_eq!(c(n, p).iter().sum::<usize>(), n);
         }
+    }
+
+    #[test]
+    fn direction_makes_one_row_or_one_column_and_auto_is_unchanged() {
+        let sizes = [(1600.0, 900.0), (600.0, 1000.0), (940.0, 900.0)];
+        for n in 0..12 {
+            for (w, h) in sizes {
+                assert_eq!(grid_counts_for(n, w, h, GridDirection::Auto), grid_counts(n, w, h));
+                let row = grid_counts_for(n, w, h, GridDirection::Horizontal);
+                assert_eq!(row, if n == 0 { vec![] } else { vec![n] }, "n={n}: one row");
+                assert_eq!(grid_counts_for(n, w, h, GridDirection::Vertical), vec![1; n], "n={n}: one column");
+            }
+        }
+        // Three streams: the shape Auto cannot give (it is 2+1 in either orientation).
+        assert_eq!(grid_counts_for(3, 1600.0, 900.0, GridDirection::Horizontal), vec![3]);
+        assert_eq!(grid_counts_for(3, 600.0, 1000.0, GridDirection::Vertical), vec![1, 1, 1]);
+    }
+
+    /// The single row / column keeps the bars working: only vertical bars in a row, only horizontal ones in a column,
+    /// and dragging one moves the pair's split.
+    #[test]
+    fn a_single_row_or_column_has_bars_that_drag() {
+        let ars = [AR; 3];
+        let row = Grid::even(grid_counts_for(3, 1200.0, 600.0, GridDirection::Horizontal));
+        let placed = place(&row, &ars, 1200.0, 600.0, false);
+        assert_eq!(placed.bars.len(), 2);
+        assert!(placed.bars.iter().all(|(b, _)| matches!(b, Bar::V { row: 0, .. })));
+        let col = Grid::even(grid_counts_for(3, 600.0, 1200.0, GridDirection::Vertical));
+        let placed = place(&col, &ars, 600.0, 1200.0, false);
+        assert_eq!(placed.bars.len(), 2);
+        assert!(placed.bars.iter().all(|(b, _)| matches!(b, Bar::H { .. })));
+        let bar = Bar::H { row: 0 };
+        let start_center = center_of(&placed, bar);
+        let dragged = drag_bar(&col, bar, start_center + 60.0, &ars, 600.0, 1200.0, false);
+        assert!(dragged.row_fr[0] > col.row_fr[0] && dragged.counts == col.counts);
     }
 
     #[test]

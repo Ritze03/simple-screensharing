@@ -508,11 +508,25 @@ pub enum StageLayout {
     Floating,
 }
 
+/// Which way the Split / Crop grid runs (the Layout menu's "Direction"): Auto picks the shape from the tile count and
+/// the arena (`ui::stage::geom::grid_counts`), Horizontal puts every stream in one row, Vertical in one column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GridDirection {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
 /// One stage's saved choices ([`StagePrefs::views`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPrefs {
     #[serde(default)]
     pub layout: StageLayout,
+    /// The Split / Crop grid's direction; Auto by default (a file from before the choice gets Auto).
+    #[serde(default)]
+    pub direction: GridDirection,
     /// "Webcam in picture"; on by default.
     #[serde(default = "ViewPrefs::default_pip")]
     pub pip: bool,
@@ -526,13 +540,13 @@ impl ViewPrefs {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        Self { layout: StageLayout::default(), pip: true }
+        Self { layout: StageLayout::default(), direction: GridDirection::default(), pip: true }
     }
 }
 
-/// What the Layout menu remembers ([`AppSettings::stage`]). The three switches are global; layout and webcam in
+/// What the Layout menu remembers ([`AppSettings::stage`]). The three switches are global; layout, grid direction and webcam in
 /// picture are per stage: `views` maps `"watched"` (the Watched view) or a room's `room_identity` to its choices,
-/// and holds only stages that differ from the defaults (Split, webcam in picture on). Sizes, positions and order
+/// and holds only stages that differ from the defaults (Split, Auto direction, webcam in picture on). Sizes, positions and order
 /// are not saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagePrefs {
@@ -1281,15 +1295,17 @@ mod tests {
         let old: AppSettings = toml::from_str("language = \"en\"\n").unwrap();
         assert_eq!(old.stage, StagePrefs::default());
         assert!(!old.stage.hide_own && !old.stage.always_names && !old.stage.show_stats);
-        assert_eq!(ViewPrefs::default(), ViewPrefs { layout: StageLayout::Split, pip: true });
+        assert_eq!(ViewPrefs::default(), ViewPrefs { layout: StageLayout::Split, direction: GridDirection::Auto, pip: true });
         let mut s = AppSettings::default();
         s.stage.show_stats = true;
-        s.stage.views.insert(link("relay:4433", 1, None), ViewPrefs { layout: StageLayout::Crop, pip: false });
-        s.stage.views.insert(WATCHED_KEY.into(), ViewPrefs { layout: StageLayout::Floating, pip: true });
+        s.stage.views.insert(link("relay:4433", 1, None), ViewPrefs { layout: StageLayout::Crop, direction: GridDirection::Vertical, pip: false });
+        s.stage.views.insert(WATCHED_KEY.into(), ViewPrefs { layout: StageLayout::Floating, direction: GridDirection::Horizontal, pip: true });
         let back: AppSettings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back.stage, s.stage);
         let part: AppSettings = toml::from_str("[stage.views.watched]\nlayout = \"crop\"\n").unwrap();
-        assert_eq!(part.stage.views[WATCHED_KEY], ViewPrefs { layout: StageLayout::Crop, pip: true });
+        assert_eq!(part.stage.views[WATCHED_KEY], ViewPrefs { layout: StageLayout::Crop, direction: GridDirection::Auto, pip: true });
+        let dir: AppSettings = toml::from_str("[stage.views.watched]\ndirection = \"horizontal\"\n").unwrap();
+        assert_eq!(dir.stage.views[WATCHED_KEY].direction, GridDirection::Horizontal);
     }
 
     /// Task I8: a file from before the webcam menu loads with the defaults, and a file that names only a camera

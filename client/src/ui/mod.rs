@@ -115,7 +115,7 @@ pub mod direct_link;
 mod video;
 pub mod webcam_settings;
 
-pub use stage::{StageLayout, StageSettings, StageView};
+pub use stage::{GridDirection, StageLayout, StageSettings, StageView};
 pub use video::{StreamKey, VideoViews};
 
 /// Idle-fallback repaint cadence while connecting/connected, so presence
@@ -482,6 +482,8 @@ pub enum UiAction {
     // --- stage --------------------------------------------------------------
     /// The Layout menu: show `view`'s streams as Split, Crop or Floating (per view, see [`StageSettings`]).
     SetStageLayout { view: StageView, layout: StageLayout },
+    /// The Layout menu's "Direction": `view`'s Split / Crop grid runs Auto, in one row or in one column (per view).
+    SetGridDirection { view: StageView, direction: GridDirection },
     /// "Hide my own streams": your own share gets no tile on any stage.
     SetHideOwnStreams(bool),
     /// "Always show names": watched streams show their name tag without hovering.

@@ -571,6 +571,11 @@ impl App {
                 self.shell.stage.set_layout(view, layout);
                 self.shell.stage.save();
             }
+            UiAction::SetGridDirection { view, direction } => {
+                self.sync_stage_keys();
+                self.shell.stage.set_direction(view, direction);
+                self.shell.stage.save();
+            }
             UiAction::SetHideOwnStreams(on) => {
                 self.shell.stage.hide_own = on;
                 self.shell.stage.save();
