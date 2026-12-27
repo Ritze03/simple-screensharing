@@ -324,7 +324,7 @@ environment changes into the session (everything is set process-scoped and resto
 2. **Up to date?** `install.json` in the install folder holds `{"branch","commit","checked","built","format":1}`.
    `commit` = the commit that was built, `checked` = the newest commit known to need no rebuild. Rule: with the same
    branch, up to date means `checked == newest`, or `GET /compare/<checked>...<newest>` lists **no changed file** under
-   `client/`, `protocol/`, `framegen/`, `third_party/` and not `Cargo.toml` / `Cargo.lock`. A docs-only commit therefore
+   `client/`, `protocol/`, `framegen/`, `third_party/`, `vendor/` and not `Cargo.toml` / `Cargo.lock`. A docs-only commit therefore
    only moves `checked` (rewritten in place), no rebuild. A compare that fails, or lists 300 or more files (the API
    cap), counts as changed. A different `-Branch` than recorded always rebuilds. `-CheckOnly` prints the verdict and
    exits 0 (up to date) or 10 (update available); the app uses that ("In-app update prompt" section).
